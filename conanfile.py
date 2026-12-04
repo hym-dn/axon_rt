@@ -1,0 +1,92 @@
+from conan import ConanFile
+from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
+
+
+class AxonRtConan(ConanFile):
+    name = "axon_rt"
+    version = "0.1.0"
+    license = "Apache-2.0"
+    description = "Open-source automotive SOA middleware runtime (Linux / QNX)"
+    topics = ("automotive", "soa", "middleware", "ipc", "someip", "cpp17")
+
+    settings = "os", "compiler", "build_type", "arch"
+    options = {
+        "shared": [True, False],
+        "fPIC": [True, False],
+        "with_tests": [True, False],
+        "with_examples": [True, False],
+        # Optional third-party backends enabled progressively by phase
+        "with_fmt": [True, False],
+        "with_json": [True, False],
+        "with_zmq": [True, False],
+        "with_openssl": [True, False],
+        "with_zstd": [True, False],
+    }
+    default_options = {
+        "shared": True,
+        "fPIC": True,
+        "with_tests": True,
+        "with_examples": True,
+        "with_fmt": False,
+        "with_json": False,
+        "with_zmq": False,
+        "with_openssl": False,
+        "with_zstd": False,
+    }
+
+    exports_sources = (
+        "CMakeLists.txt",
+        "cmake/*",
+        "modules/*",
+        "tests/*",
+        "examples/*",
+        "LICENSE",
+    )
+
+    def config_options(self):
+        if self.settings.os == "Windows":
+            self.options.rm_safe("fPIC")
+
+    def configure(self):
+        if self.options.shared:
+            self.options.rm_safe("fPIC")
+
+    def layout(self):
+        cmake_layout(self)
+
+    def requirements(self):
+        if self.options.with_fmt:
+            self.requires("fmt/11.0.2")
+        if self.options.with_json:
+            self.requires("nlohmann_json/3.11.3")
+        if self.options.with_zmq:
+            self.requires("zeromq/4.3.5")
+        if self.options.with_openssl:
+            self.requires("openssl/3.3.2")
+        if self.options.with_zstd:
+            self.requires("zstd/1.5.6")
+
+    def generate(self):
+        deps = CMakeDeps(self)
+        deps.generate()
+
+        tc = CMakeToolchain(self)
+        tc.cache_variables["AXON_BUILD_SHARED_LIBS"] = bool(self.options.shared)
+        tc.cache_variables["AXON_BUILD_TESTS"] = bool(self.options.with_tests)
+        tc.cache_variables["AXON_BUILD_EXAMPLES"] = bool(self.options.with_examples)
+        tc.generate()
+
+    def build(self):
+        cmake = CMake(self)
+        cmake.configure()
+        cmake.build()
+
+    def package(self):
+        cmake = CMake(self)
+        cmake.install()
+
+    def package_info(self):
+        self.cpp_info.set_property("cmake_file_name", "axon_rt")
+        self.cpp_info.set_property("cmake_target_name", "axon::rt")
+        self.cpp_info.components["base"].set_property("cmake_target_name", "axon::base")
+        self.cpp_info.components["base"].includedirs = ["include"]

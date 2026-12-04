@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+*.o
+*.obj
+*.so
+*.so.*
+*.a
+*.dll
+*.lib
+*.exe
+
+# IDE & Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Python caches (for skills/tools scripts)
+__pycache__/
+*.pyc
+.pytest_cache/

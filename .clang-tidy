@@ -1,0 +1,39 @@
+# AxonRT 车载 C++17 静态分析配置（对齐 MISRA C++:2023 / AUTOSAR C++14 核心安全子集）
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  cert-*,
+  -cert-err58-cpp,
+  cppcoreguidelines-*,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-owning-memory,
+  misc-*,
+  -misc-non-private-member-variables-in-classes,
+  modernize-*,
+  -modernize-use-trailing-return-type,
+  performance-*,
+  readability-braces-around-statements,
+  readability-const-return-type,
+  readability-else-after-return,
+  readability-implicit-bool-conversion,
+  readability-redundant-control-flow
+
+WarningsAsErrors: ''
+HeaderFilterRegex: '^.*axon_rt[/\\]modules[/\\].*$'
+FormatStyle: file
+
+CheckOptions:
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.ClassCase
+    value: CamelCase
+  - key: readability-identifier-naming.StructCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumConstantPrefix
+    value: k
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: _

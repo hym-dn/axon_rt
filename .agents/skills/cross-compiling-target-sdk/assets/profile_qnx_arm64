@@ -1,0 +1,19 @@
+# QNX Neutrino ARM64 (如高通 SA8295) Conan 2 Host Profile 模板
+# 使用前请先 source QNX SDP 环境脚本（qnxsdp-env.sh）以设置 QNX_HOST / QNX_TARGET
+
+[settings]
+os=Neutrino
+os.version=7.1
+arch=armv8
+compiler=qcc
+compiler.version=8.3
+compiler.libcxx=cxx
+compiler.cppstd=17
+build_type=RelWithDebInfo
+
+[buildenv]
+CC=qcc -Vgcc_ntoaarch64le
+CXX=q++ -Vgcc_ntoaarch64le_cxx
+
+[conf]
+tools.cmake.cmaketoolchain:generator=Ninja

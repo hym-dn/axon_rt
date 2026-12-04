@@ -1,0 +1,16 @@
+# Android NDK (AAOS 智能座舱 ARM64) Conan 2 Host Profile 模板
+# 使用前请将 tools.android:ndk_path 替换为本机 Android NDK 实际路径
+
+[settings]
+os=Android
+os.api_level=31
+arch=armv8
+compiler=clang
+compiler.version=17
+compiler.libcxx=c++_shared
+compiler.cppstd=17
+build_type=RelWithDebInfo
+
+[conf]
+tools.android:ndk_path=/path/to/android-ndk-r26d
+tools.cmake.cmaketoolchain:generator=Ninja

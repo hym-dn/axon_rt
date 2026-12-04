@@ -1,0 +1,20 @@
+# ARM64 Linux (aarch64-linux-gnu) Conan 2 Host Profile 模板
+# 使用前请根据本机交叉编译工具链路径调整 CC / CXX
+
+[settings]
+os=Linux
+arch=armv8
+compiler=gcc
+compiler.version=11
+compiler.libcxx=libstdc++11
+compiler.cppstd=17
+build_type=RelWithDebInfo
+
+[buildenv]
+CC=aarch64-linux-gnu-gcc
+CXX=aarch64-linux-gnu-g++
+AR=aarch64-linux-gnu-ar
+STRIP=aarch64-linux-gnu-strip
+
+[conf]
+tools.cmake.cmaketoolchain:generator=Ninja
