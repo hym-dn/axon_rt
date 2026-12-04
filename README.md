@@ -97,3 +97,12 @@ conan build .
 ## 开源协议
 
 本项目采用 [Apache License 2.0](LICENSE) 开源。
+
+---
+
+## 核心文档导航
+
+- [架构设计总览](docs/architecture.md)：分层架构、模块职责与单向依赖规则
+- [演进路线与当前进展](docs/roadmap.md)：Phase 0 ~ Phase 5 里程碑、验收标准与近期行动项
+- [车载 C++/C 编程规范](docs/coding-standard.md)：AUTOSAR AP 对齐、MISRA 安全子集与中文 Doxygen 注释规范
+- [Agent Skills 架构说明](docs/agent-skills.md)：AI 协作分层、9 个内置 Skill 全景与扩展规范

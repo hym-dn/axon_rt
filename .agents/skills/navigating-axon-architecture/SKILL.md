@@ -11,20 +11,20 @@ description: >-
 
 ## 快速开始
 
-需要快速定位代码归属、核对分层依赖或向协作者解释 `axon_rt` 整体设计时，按需查阅 [references/directory-layout.md](references/directory-layout.md) 与 `docs/architecture.md`，不要凭猜测放置新文件。
+需要快速定位代码归属、核对分层依赖或向协作者解释 `axon_rt` 整体设计时，直接查阅 `docs/architecture.md` 与 `docs/roadmap.md`，不要凭猜测放置新文件。
 
 ## 执行步骤
 
 1. **判定定位与归属**：
-   - 查阅 [references/directory-layout.md](references/directory-layout.md)，确认目标内容属于**开发面库**（`modules/`）、**运行面守护进程与配置**（`runtime/`）、**工具链**（`tools/`）还是**验证/示例**（`tests/`、`examples/`）。
+   - 查阅 `docs/architecture.md` 的顶层目录职责表，确认目标内容属于**开发面库**（`modules/`）、**运行面守护进程与配置**（`runtime/`）、**工具链**（`tools/`）还是**验证/示例**（`tests/`、`examples/`）。
    - 若为新模块，依据分层图确认其唯一所属层（`core` / `serialization` / `comm` / `soa` / `platform` / `hal`）。
 2. **核对单向依赖红线**：
-   - 验证依赖方向严格遵循 `soa -> platform/comm -> serde -> io -> osal -> base`，禁止跨层反向引用或循环依赖。
-   - 验证平台差异（Linux / QNX 系统调用）仅收敛在 `axon_osal` 与 `axon_hal`。
+   - 依据 `docs/architecture.md` 的单向依赖矩阵，验证禁止跨层反向引用或循环依赖（注意 `axon_serde` 仅依赖 `axon_base`，不依赖 `axon_io`）。
+   - 验证平台差异（Linux / QNX / Win32 系统调用）仅收敛在 `axon_osal` 与 `axon_hal`。
 3. **输出架构/目录说明**：
    - 结合 `docs/architecture.md` 与实际目录树，用清晰的表格或分层图向用户解释模块边界、接口流向与当前阶段状态。
 4. **同步维护架构文档**：
-   - 每当新增、重命名或移动模块目录时，同步更新 `README.md`、`docs/architecture.md`、`docs/roadmap.md` 以及 [references/directory-layout.md](references/directory-layout.md)，保持文档与真实目录树一致。
+   - 每当新增、重命名或移动模块目录时，同步更新 `README.md`、`docs/architecture.md` 与 `docs/roadmap.md`，保持文档与真实目录树一致。
 
 ## 红线与约束
 
@@ -34,5 +34,5 @@ description: >-
 
 ## 参考资料
 
-- 完整目录结构说明与各目录职责手册：[references/directory-layout.md](references/directory-layout.md)
-- 项目架构总览与演进路线：`docs/architecture.md`、`docs/roadmap.md`
+- 项目架构总览、目录职责与单向依赖矩阵：`docs/architecture.md`
+- 演进路线与模块当前进度：`docs/roadmap.md`

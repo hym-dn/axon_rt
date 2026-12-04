@@ -33,3 +33,4 @@ description: >-
 ## 参考资料
 
 - 车载中间件专项 Code Review 清单：[references/review-checklist.md](references/review-checklist.md)
+- 车载 C++/C 编程规范与中文 Doxygen 细则：`docs/coding-standard.md`

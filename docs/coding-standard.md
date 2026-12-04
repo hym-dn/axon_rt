@@ -1,8 +1,14 @@
 # AxonRT 车载 C++/C 编程规范与 AUTOSAR AP 对齐细则
 
-本参考文档面向 `modules/` 与 `runtime/` 核心代码，汇总了 **AUTOSAR AP 架构对齐** 以及 **MISRA C++:2023 / AUTOSAR C++14 / MISRA C:2012** 核心安全子集的落地细则。
+> 本文档为 AxonRT 全仓库的**唯一编码规范来源（Single Source of Truth）**。  
+> 分级执行策略：核心运行库（`modules/`、`runtime/`）严格遵循 **MISRA C++:2023 / AUTOSAR C++14 / MISRA C:2012 核心安全子集**；单元测试、示例与第三方适配器（`tests/`、`examples/`、`tools/`）允许在边界处适当放宽。
 
-## 1. AUTOSAR AP 对齐清单
+---
+
+## 1. AUTOSAR AP 架构对齐原则
+
+- **架构范式强对齐**：SOA（Proxy / Skeleton、Method / Event / Field、Service Discovery）、无异常核心返回类型（`Result<T, E>` / `ErrorDomain`）、应用生命周期管理（Execution Manifest）、DLT 日志、IAM 鉴权、gPTP 时钟同步均对标 AUTOSAR Adaptive Platform 的工程范式。
+- **内核命名空间解耦**：核心库统一使用现代 C++17 的 `axon::*` 命名空间，不直接硬绑定标准外部命名空间；如需兼容 AP 生态，通过独立的可选适配模块（如 `axon_ap_compat`）在上层桥接。
 
 | 维度 | AUTOSAR AP 范式 | AxonRT 落地方式 |
 | :--- | :--- | :--- |
@@ -13,33 +19,44 @@
 | 身份鉴权 | IAM 策略拦截 | `axon::iam` + `axon::soa::IAuthInterceptor` 拦截链 |
 | 时钟同步 | gPTP / StbM 同步时间源 | `axon::tsync` 提供单调时钟与全局同步时钟抽象 |
 
+---
+
 ## 2. 核心 C++17 安全规则（MISRA C++:2023 / AUTOSAR C++14 子集）
 
 ### 2.1 错误与异常
-- **强制**：核心库公开函数不得抛出 C++ 异常，统一返回 `axon::core::Result<T, ErrorCode>`。
+- **强制**：核心库公开函数不得抛出 C++ 异常，统一返回 `[[nodiscard]] axon::core::Result<T, ErrorCode>`，并对 `-fno-exceptions` / `-fno-rtti` 保持友好。
 - **强制**：调用返回 `Result` 或 `ErrorCode` 的函数时必须显式检查，不得丢弃返回值。
 - **适配器边界**：调用第三方库（可能抛异常）时，必须在适配器 `.cpp` 内部 `try { ... } catch (...)` 并转换为对应的 `ErrorCode`。
 
 ### 2.2 内存与对象生命周期
-- **禁止**裸 `new` / `delete`、`malloc` / `free`；所有资源必须由 RAII 对象持有。
-- **热路径零隐式分配**：`Encode`/`Decode`、消息发送、回调分发路径中不得隐式构造 `std::string` 或扩容 `std::vector`，优先使用调用方传入的固定缓冲区或预分配对象池。
+- **禁止**裸 `new` / `delete`、`malloc` / `free`；所有资源（内存、锁、FD、线程）必须由 RAII 对象持有。
+- **热路径零隐式分配**：`Encode`/`Decode`、消息发送、回调分发路径中不得隐式构造 `std::string` 或扩容 `std::vector`，优先使用调用方传入的栈缓冲、固定容量容器或预分配对象池。
 - **显式所有权**：类若管理独占资源，显式 `= delete` 拷贝构造与拷贝赋值，按需提供移动语义（遵循 Rule of Five / Rule of Zero）。
 
 ### 2.3 类型安全与控制流
 - 协议与跨进程结构体统一使用 `<cstdint>` 定宽类型（`std::uint8_t`、`std::uint16_t`、`std::uint32_t`、`std::uint64_t` 等）。
-- 禁止 C 风格强转 `(int)x`；统一使用 `static_cast` / `reinterpret_cast`，使用 `reinterpret_cast` 时必须附注释说明内存对齐与别名安全性。
+- 禁止 C 风格强转 `(int)x`；统一使用 `static_cast` / `reinterpret_cast`，使用 `reinterpret_cast` 时必须附中文注释说明内存对齐与别名安全性。
 - 禁止隐式有符号/无符号整数比较与算术混算。
-- 所有 `if`/`else`/`for`/`while` 语句体必须使用花括号 `{}`；`switch` 必须包含 `default:` 分支；所有成员变量与局部变量声明时初始化。
+- 所有 `if`/`else`/`for`/`while` 语句体必须使用花括号 `{}`；`switch` 必须包含 `default:` 分支；所有成员变量与局部变量声明时初始化；缓冲区访问必须显式校验长度。
 
 ### 2.4 并发与实时确定性
-- 严禁调用 `std::thread::detach()`；所有工作线程必须在组件 `Stop()` 或析构中显式唤醒并 `join()`。
+- 严禁调用 `std::thread::detach()` 产生孤儿线程；所有工作线程必须在组件 `Stop()` 或析构中显式唤醒、排空并 `join()`。
 - 锁的持有范围最小化，禁止在持锁状态下调用外部用户回调（防死锁与优先级反转）。
+
+### 2.5 头文件、宏与静态门禁
+- 禁止用宏定义常量或带副作用的类函数宏，改用 `constexpr` 或 `inline` 函数。
+- 头文件统一使用 `#pragma once` 且保证自包含，禁止在头文件中出现 `using namespace`。
+- 代码格式以根目录 `.clang-format` 为准，静态检查以 `.clang-tidy` 与编译器高严格告警（零 Warning）为准。
+
+---
 
 ## 3. C 语言边界安全规则（MISRA C:2012 子集，适用于 `axon_osal` / `axon_hal`）
 
 - 必须检查所有 POSIX / QNX 系统调用（`open`、`mmap`、`shm_open`、`pthread_*`、`socket`、`ioctl`）的返回值与 `errno`。
 - 禁用不安全字符串/内存函数：`strcpy`、`strcat`、`sprintf`、`gets`、`scanf("%s")`；统一使用 `snprintf`、`memcpy`（调用前校验目标容量与非空指针）。
-- 禁止用宏定义常量或带副作用的类函数宏，改用 `constexpr` 或 `static inline` 函数。
+- 严禁未判空解引用。
+
+---
 
 ## 4. 注释与 Doxygen 文档规范（中文）
 

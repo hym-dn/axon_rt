@@ -38,11 +38,41 @@ Application / SWC
    axon_soa  ──→  axon_platform (log / iam / datacollect / tsync / vm)
        ↓                  ↓
    axon_comm ─────────────┘
-       ↓
-   axon_serde
-       ↓
-   axon_io  ──→  axon_osal  ──→  axon_base
+    ↓      ↓
+axon_serde axon_io ──→ axon_osal ──→ axon_base
+    └───────────────────────────────────↗
+                 axon_hal ──→ axon_osal ──→ axon_base
 ```
 
 - **禁止反向依赖**：底层模块绝不允许引用上层模块头文件。
-- **跨平台隔离**：任何 `#ifdef __QNX__` 或 POSIX 特有系统调用必须收敛在 `axon_osal` 或 `axon_hal` 中，禁止散落到 `axon_comm`、`axon_soa` 等上层模块。
+- **跨平台隔离**：任何 `#ifdef __QNX__` 或 POSIX / Win32 特有系统调用必须收敛在 `axon_osal` 或 `axon_hal` 中，禁止散落到 `axon_comm`、`axon_soa` 等上层模块。
+
+### 单向依赖矩阵
+
+| 模块 | 允许依赖 | 严禁依赖 |
+| :--- | :--- | :--- |
+| `axon::base` | 仅 C++17 标准库 | 其他任何 `axon::*` 或三方库 |
+| `axon::osal` | `axon::base`、OS 原生接口（POSIX/QNX/Win32） | `io` 及以上各层 |
+| `axon::io` | `axon::base`、`axon::osal` | `serde`、`comm`、`soa` |
+| `axon::serde` | `axon::base` | `io`、`comm`、`soa`、`platform` |
+| `axon::comm` | `axon::base`、`axon::osal`、`axon::io`、`axon::serde` | `soa` |
+| `axon::soa` | `axon::comm`、`axon::serde`、`axon::io`、`axon::platform`（可选接口） | 直接引用具体传输后端头文件 |
+| `axon::platform/*` | `axon::base`、`axon::osal`、`axon::io`、`axon::comm` | `soa` 业务应用层 |
+| `axon::hal` | `axon::base`、`axon::osal` | `comm`、`soa` |
+
+---
+
+## 4. 顶层目录职责边界
+
+| 目录 / 文件 | 类别 | 核心职责 | 放置原则 |
+| :--- | :--- | :--- | :--- |
+| `modules/` | 开发面（SDK） | 全部一方 C++ 核心库源码与对外头文件 | 按分层组织，每个模块独立 `CMakeLists.txt`，对外暴露 `axon::<name>` |
+| `runtime/` | 运行面（Target） | 目标板运行的系统守护进程源码与部署配置模板 | 存放路由进程、日志引擎、IAM 服务、时钟同步等守护程序及配置 |
+| `cmake/` | 构建基础设施 | 公共 CMake 宏、工具链配置与打包辅助脚本 | 统一由 `AxonModule.cmake` 管控编译选项与导出规范 |
+| `conanfile.py` | 依赖与打包 | Conan 2 配方、第三方依赖开关、跨平台 Profile 适配 | 所有三方开源库必须在此声明，禁止手动拷贝三方源码入库 |
+| `tools/` | 开发工具链 | IDL 代码生成器、协议调试与开发脚本 | 独立于目标板运行时，仅用于主机开发与 CI |
+| `docs/` | 设计与规范文档 | 架构总览（`architecture.md`）、演进路线（`roadmap.md`）、编码规范（`coding-standard.md`）、技能架构（`agent-skills.md`）与模块设计（`docs/modules/`） | 全仓唯一事实来源，与代码同步演进 |
+| `tests/` | 质量验证 | 单元测试、集成测试、并发压测与基准测试 | 允许在断言边界适度放宽核心库无异常约束 |
+| `examples/` | 使用示例 | 端到端 Pub/Sub、RPC、SOA 服务调用示例 | 面向外部开源用户，保持最小依赖与可运行 |
+| `.agents/skills/` | AI 协作技能 | 遵循 Agent Skills 规范的项目专属工作流与脚本 | 渐进披露，主 `SKILL.md` 精简，按需加载资源 |
+| `AGENTS.md` | AI 全局宪章 | 洁净室红线、核心编码红线摘要、构建与提交约定 | 仅保留高频常驻规则，细则指向 `docs/` |
