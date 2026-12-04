@@ -12,6 +12,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(MSVC)
+    # 强制 MSVC 按 UTF-8 解析源码与执行字符集，确保中文 Doxygen 注释在 Windows 下无 C4819 告警
+    add_compile_options(/utf-8)
+endif()
+
 option(AXON_BUILD_SHARED_LIBS "Build AxonRT modules as shared libraries" ON)
 option(AXON_BUILD_TESTS       "Build unit and integration tests" ON)
 option(AXON_BUILD_EXAMPLES    "Build example applications" ON)

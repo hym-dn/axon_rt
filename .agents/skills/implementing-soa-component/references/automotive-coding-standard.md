@@ -40,3 +40,29 @@
 - 必须检查所有 POSIX / QNX 系统调用（`open`、`mmap`、`shm_open`、`pthread_*`、`socket`、`ioctl`）的返回值与 `errno`。
 - 禁用不安全字符串/内存函数：`strcpy`、`strcat`、`sprintf`、`gets`、`scanf("%s")`；统一使用 `snprintf`、`memcpy`（调用前校验目标容量与非空指针）。
 - 禁止用宏定义常量或带副作用的类函数宏，改用 `constexpr` 或 `static inline` 函数。
+
+## 4. 注释与 Doxygen 文档规范（中文）
+
+- **统一使用中文**：所有文档注释与代码说明均使用简体中文（技术专有名词、类型名、参数名与 Doxygen 命令保持英文）。
+- **强制覆盖范围**：`modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）必须具备完整的 Doxygen 注释：
+  - **文件头**：使用 `@file` 与 `@brief` 说明文件职责。
+  - **类 / 结构体 / 枚举 / 常量**：使用 `@brief` 说明用途；枚举值与公开成员变量使用 `///` 或 `///<` 注释。
+  - **公开函数 / 方法**：使用 `@brief`、`@tparam`（如有模板参数）、`@param`（如有入参）、`@return`（如有返回值，须说明关键错误码语义）；涉及线程安全、所有权转移或热路径约束时，使用 `@note` 或 `@warning` 显式标注。
+- **实现文件注释**：`.cpp` 内部避免逐行复述代码，重点在并发锁序、内存对齐、状态机迁移、协议字段偏移及非直观边界条件处补充中文说明。
+- **标准示例**：
+
+```cpp
+/**
+ * @file sample.hpp
+ * @brief 示例接口声明。
+ */
+
+/**
+ * @brief 向目标通道发送一帧定长数据。
+ *
+ * @param payload 待发送的只读字节视图，不能为空。
+ * @return 成功返回 `Result<void>::Ok()`；缓冲区不足或通道未就绪时返回对应 `ErrorCode`。
+ * @note 线程安全，热路径无隐式堆内存分配。
+ */
+[[nodiscard]] axon::core::Result<void> Send(Span<const std::uint8_t> payload) noexcept;
+```

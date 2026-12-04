@@ -29,6 +29,7 @@
 6. **C 语言边界安全（`axon_osal` / `axon_hal`）**：检查所有系统调用返回值；禁用 `strcpy`/`sprintf`/`strcat`，改用带长度上限的 `snprintf`/`memcpy`；严禁未判空解引用。
 7. **宏与头文件纪律**：禁止用宏定义常量或函数（改用 `constexpr` / `inline`）；头文件使用 `#pragma once` 且自包含，禁止在头文件中 `using namespace`。
 8. **自动化静态门禁**：代码风格以 `.clang-format` 为准，静态检查以 `.clang-tidy` 与编译器高严格告警为准。
+9. **Doxygen 中文注释规范**：公开头文件（`include/axon/**`）的文件头、类/结构体、枚举、常量与公开接口必须使用**中文 Doxygen 格式**注释（`/** ... */` 或 `///`，规范使用 `@file`、`@brief`、`@tparam`、`@param`、`@return`、`@note`/`@warning` 说明职责、错误码语义、所有权与线程安全性）；实现文件在复杂算法、并发锁序与边界处理处补充中文注释。
 
 ## 4. 构建与依赖管理
 
