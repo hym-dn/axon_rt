@@ -5,6 +5,7 @@ description: >-
   CMakeLists.txt、对外头文件、源文件与单元测试占位。当需要在 axon_rt 中
   新增模块、库或分层组件（如 osal、io、serde、comm、soa、log、iam、
   datacollect 或 hal）时使用本技能。
+compatibility: Requires python3.
 ---
 
 # 创建 AxonRT 模块骨架
@@ -24,7 +25,7 @@ python .agents/skills/scaffolding-axon-module/scripts/new_module.py \
 
 1. **确认分层位置**：查阅 `docs/architecture.md`，确认目标模块所属层级（`core`、`serialization`、`comm`、`soa`、`platform` 或 `hal`），确保不破坏单向无环依赖。
 2. **生成模块骨架**：运行 [scripts/new_module.py](scripts/new_module.py) 并传入 `--layer`、`--name`、`--namespace`（或参照 [assets/](assets/) 中的模板手动创建）。
-3. **注册到顶层 CMake**：在 `axon_rt/CMakeLists.txt` 中按依赖顺序添加或取消注释 `add_subdirectory(modules/<layer>/<name>)`。
+3. **注册到顶层 CMake**：在 `axon_rt/CMakeLists.txt` 中按依赖顺序添加或取消注释对应的 `add_subdirectory(...)`（`core`/`platform` 层为 `modules/<layer>/<name>`，其余单模块层为 `modules/<layer>`）。
 4. **添加单元测试**：在 `axon_rt/tests/CMakeLists.txt` 中新增测试目标并链接 `axon::<name>`。
 5. **合规与构建验证**：执行洁净室扫描与 Conan + CMake 构建验证（见 `verifying-axon-quality`）。
 

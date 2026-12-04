@@ -4,6 +4,7 @@ description: >-
   通过自动化洁净室标识符扫描、Conan 2 + CMake 构建以及 CTest 单元测试，
   全面验证 AxonRT 的代码合规性与可编译性。当新增或修改模块后、准备提交
   代码前，或用户要求构建、测试、审计、校验 axon_rt 时使用本技能。
+compatibility: Requires python3, conan (>=2.0), cmake (>=3.20), and ctest; optional clang-format and clang-tidy.
 ---
 
 # AxonRT 构建与洁净室质量验证

@@ -5,6 +5,7 @@ description: >-
   Conan 2 交叉编译 Profile、工具链配置以及开发面 SDK 与目标板 Runtime 镜像打包。
   当需要交叉编译、配置目标平台 Profile、适配跨 OS 构建或打包发布 SDK/Runtime 时
   使用本技能。
+compatibility: Requires conan (>=2.0), cmake (>=3.20), and the target cross-compilation toolchain (ARM64 GCC, QNX SDP, or Android NDK).
 ---
 
 # AxonRT 跨平台交叉编译与目标包构建

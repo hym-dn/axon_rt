@@ -24,7 +24,7 @@ description: >-
 3. **输出架构/目录说明**：
    - 结合 `docs/architecture.md` 与实际目录树，用清晰的表格或分层图向用户解释模块边界、接口流向与当前阶段状态。
 4. **同步维护架构文档**：
-   - 每当新增、重命名或移动模块目录时，同步更新 `README.md`、`docs/architecture.md` 以及 [references/directory-layout.md](references/directory-layout.md)，保持文档与真实目录树一致。
+   - 每当新增、重命名或移动模块目录时，同步更新 `README.md`、`docs/architecture.md`、`docs/roadmap.md` 以及 [references/directory-layout.md](references/directory-layout.md)，保持文档与真实目录树一致。
 
 ## 红线与约束
 
@@ -35,4 +35,4 @@ description: >-
 ## 参考资料
 
 - 完整目录结构说明与各目录职责手册：[references/directory-layout.md](references/directory-layout.md)
-- 项目架构总览与演进路线：`docs/architecture.md`
+- 项目架构总览与演进路线：`docs/architecture.md`、`docs/roadmap.md`
