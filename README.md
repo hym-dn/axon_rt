@@ -63,7 +63,7 @@ axon_rt/
 | :--- | :--- | :--- |
 | 项目名 | `AxonRT` / 仓库名 `axon_rt` | `axon_rt` |
 | C++ 命名空间 | `axon::<layer>` | `axon::core`、`axon::comm`、`axon::soa` |
-| 头文件路径 | `<axon/<module>/<header>.hpp>` | `#include <axon/core/result.hpp>` |
+| 头文件路径 | `<axon/<module>/<header>.h>` | `#include <axon/core/result.h>` |
 | CMake Target | `axon::<module>` | `axon::base`、`axon::comm`、`axon::soa` |
 | 共享库名 | `libaxon_<module>.so` | `libaxon_comm.so` |
 | 环境变量前缀 | `AXON_*` | `AXON_ROOT_PATH`、`AXON_ECU_NAME` |

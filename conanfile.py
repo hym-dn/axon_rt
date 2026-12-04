@@ -88,5 +88,14 @@ class AxonRtConan(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "axon_rt")
         self.cpp_info.set_property("cmake_target_name", "axon::rt")
+
         self.cpp_info.components["base"].set_property("cmake_target_name", "axon::base")
         self.cpp_info.components["base"].includedirs = ["include"]
+
+        self.cpp_info.components["osal"].set_property("cmake_target_name", "axon::osal")
+        self.cpp_info.components["osal"].libs = ["axon_osal"]
+        self.cpp_info.components["osal"].requires = ["base"]
+
+        self.cpp_info.components["io"].set_property("cmake_target_name", "axon::io")
+        self.cpp_info.components["io"].libs = ["axon_io"]
+        self.cpp_info.components["io"].requires = ["base", "osal"]

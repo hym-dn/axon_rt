@@ -26,7 +26,7 @@ python .agents/skills/scaffolding-axon-module/scripts/new_module.py \
 1. **确认分层位置**：查阅 `docs/architecture.md`，确认目标模块所属层级（`core`、`serialization`、`comm`、`soa`、`platform` 或 `hal`），确保不破坏单向无环依赖。
 2. **生成模块骨架**：运行 [scripts/new_module.py](scripts/new_module.py) 并传入 `--layer`、`--name`、`--namespace`（或参照 [assets/](assets/) 中的模板手动创建）。
 3. **注册到顶层 CMake**：在 `axon_rt/CMakeLists.txt` 中按依赖顺序添加或取消注释对应的 `add_subdirectory(...)`（`core`/`platform` 层为 `modules/<layer>/<name>`，其余单模块层为 `modules/<layer>`）。
-4. **添加单元测试**：在 `axon_rt/tests/CMakeLists.txt` 中新增测试目标并链接 `axon::<name>`。
+4. **添加单元测试**：在 `axon_rt/tests/unit/<layer>/<name>/` 下新增 `test_<name>.cpp`，并在 `axon_rt/tests/unit/CMakeLists.txt` 中注册测试目标与 `add_test(...)`。
 5. **合规与构建验证**：执行洁净室扫描与 Conan + CMake 构建验证（见 `verifying-axon-quality`）。
 
 ## 红线与约束
@@ -38,5 +38,5 @@ python .agents/skills/scaffolding-axon-module/scripts/new_module.py \
 ## 参考资料
 
 - CMake 模块模板：[assets/CMakeLists.txt.tpl](assets/CMakeLists.txt.tpl)
-- 对外头文件模板：[assets/module_header.hpp.tpl](assets/module_header.hpp.tpl)
+- 对外头文件模板：[assets/module_header.h.tpl](assets/module_header.h.tpl)
 - 脚手架生成脚本：[scripts/new_module.py](scripts/new_module.py)

@@ -1,5 +1,5 @@
 /**
- * @file error_code.hpp
+ * @file error_code.h
  * @brief 定义 AxonRT 统一的错误域、状态码与值语义错误码结构体。
  */
 

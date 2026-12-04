@@ -8,7 +8,7 @@
 - **严禁引入原厂标识**：代码、注释、文件名、CMake Target、环境变量、日志标签中**禁止**出现原厂或闭源平台前缀（如 `zkos`、`zeekr`、`zkac`、`zmessage`、`zmsg`、`zkrt`、`ara::` 等）。
 - **统一使用 AxonRT 命名**：
   - 命名空间：`axon::core`、`axon::osal`、`axon::io`、`axon::serde`、`axon::comm`、`axon::soa`、`axon::log`、`axon::iam`、`axon::dc`、`axon::hal`
-  - 头文件：`include/axon/<module>/<file>.hpp`
+  - 头文件：`include/axon/<module>/<file>.h`
   - 环境变量：`AXON_*`
   - CMake Target：`axon::<module>`（真实库名 `axon_<module>`）
 

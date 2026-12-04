@@ -52,16 +52,16 @@ def main() -> int:
         return text
 
     cmake_path = mod_dir / "CMakeLists.txt"
-    header_path = inc_dir / f"{lower_name}.hpp"
+    header_path = inc_dir / f"{lower_name}.h"
     source_path = src_dir / f"{lower_name}.cpp"
 
     if not cmake_path.exists():
         cmake_path.write_text(render("CMakeLists.txt.tpl"), encoding="utf-8")
     if not header_path.exists():
-        header_path.write_text(render("module_header.hpp.tpl"), encoding="utf-8")
+        header_path.write_text(render("module_header.h.tpl"), encoding="utf-8")
     if not source_path.exists():
         source_path.write_text(
-            f'#include <axon/{lower_name}/{lower_name}.hpp>\n\n'
+            f'#include <axon/{lower_name}/{lower_name}.h>\n\n'
             f'namespace {args.namespace} {{\n\n'
             f'axon::core::Result<void> {class_name}::Initialize() noexcept {{\n'
             f'    return axon::core::Result<void>::Ok();\n'

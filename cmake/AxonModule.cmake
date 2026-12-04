@@ -35,6 +35,7 @@ function(axon_add_library)
             VERSION ${PROJECT_VERSION}
             SOVERSION ${PROJECT_VERSION_MAJOR}
             CXX_VISIBILITY_PRESET default
+            WINDOWS_EXPORT_ALL_SYMBOLS ON
         )
 
         target_include_directories(${target_name} PUBLIC

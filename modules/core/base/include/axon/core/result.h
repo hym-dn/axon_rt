@@ -1,11 +1,12 @@
 /**
- * @file result.hpp
+ * @file result.h
  * @brief 定义无异常核心返回类型 `Result<T, E>` 及其 `void` 特化版本。
  */
 
 #pragma once
 
-#include <axon/core/error_code.hpp>
+#include <axon/core/assert.h>
+#include <axon/core/error_code.h>
 
 #include <type_traits>
 #include <utility>
@@ -61,33 +62,49 @@ public:
      * @brief 获取有效值的可变左值引用。
      *
      * @return 有效值的引用。
-     * @warning 调用前必须确保 `HasValue() == true`。
+     * @warning 调用前必须确保 `HasValue() == true`，否则触发契约断言中止。
      */
-    [[nodiscard]] T& Value() & { return std::get<T>(storage_); }
+    [[nodiscard]] T& Value() & noexcept {
+        T* ptr = std::get_if<T>(&storage_);
+        AXON_ASSERT(ptr != nullptr);
+        return *ptr;
+    }
 
     /**
      * @brief 获取有效值的只读左值引用。
      *
      * @return 有效值的常量引用。
-     * @warning 调用前必须确保 `HasValue() == true`。
+     * @warning 调用前必须确保 `HasValue() == true`，否则触发契约断言中止。
      */
-    [[nodiscard]] const T& Value() const& { return std::get<T>(storage_); }
+    [[nodiscard]] const T& Value() const& noexcept {
+        const T* ptr = std::get_if<T>(&storage_);
+        AXON_ASSERT(ptr != nullptr);
+        return *ptr;
+    }
 
     /**
      * @brief 以右值引用方式移出有效值。
      *
      * @return 有效值的右值引用。
-     * @warning 调用前必须确保 `HasValue() == true`。
+     * @warning 调用前必须确保 `HasValue() == true`，否则触发契约断言中止。
      */
-    [[nodiscard]] T&& Value() && { return std::get<T>(std::move(storage_)); }
+    [[nodiscard]] T&& Value() && noexcept {
+        T* ptr = std::get_if<T>(&storage_);
+        AXON_ASSERT(ptr != nullptr);
+        return std::move(*ptr);
+    }
 
     /**
      * @brief 获取错误对象的只读引用。
      *
      * @return 错误对象的常量引用。
-     * @warning 调用前必须确保 `HasValue() == false`。
+     * @warning 调用前必须确保 `HasValue() == false`，否则触发契约断言中止。
      */
-    [[nodiscard]] const E& Error() const& { return std::get<E>(storage_); }
+    [[nodiscard]] const E& Error() const& noexcept {
+        const E* ptr = std::get_if<E>(&storage_);
+        AXON_ASSERT(ptr != nullptr);
+        return *ptr;
+    }
 
     /**
      * @brief 获取有效值；若当前为错误状态则返回指定默认值。
@@ -98,8 +115,9 @@ public:
      */
     template <typename U>
     [[nodiscard]] T ValueOr(U&& default_value) const& {
-        if (HasValue()) {
-            return std::get<T>(storage_);
+        const T* ptr = std::get_if<T>(&storage_);
+        if (ptr != nullptr) {
+            return *ptr;
         }
         return static_cast<T>(std::forward<U>(default_value));
     }

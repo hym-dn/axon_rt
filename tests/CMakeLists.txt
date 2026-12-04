@@ -1,3 +1,6 @@
-add_executable(axon_base_test test_result.cpp)
-target_link_libraries(axon_base_test PRIVATE axon::base)
-add_test(NAME axon_base_test COMMAND axon_base_test)
+# AxonRT 测试入口：按单元测试 / 集成测试 / 性能基准分层组织
+add_subdirectory(unit)
+
+# 后续按阶段启用：
+# add_subdirectory(integration)
+# add_subdirectory(benchmarks)

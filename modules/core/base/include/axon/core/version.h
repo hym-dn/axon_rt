@@ -1,5 +1,5 @@
 /**
- * @file version.hpp
+ * @file version.h
  * @brief 定义 AxonRT 编译期语义化版本常量。
  */
 

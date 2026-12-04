@@ -45,7 +45,7 @@
 
 ### 2.5 头文件、宏与静态门禁
 - 禁止用宏定义常量或带副作用的类函数宏，改用 `constexpr` 或 `inline` 函数。
-- 头文件统一使用 `#pragma once` 且保证自包含，禁止在头文件中出现 `using namespace`。
+- **头文件命名与纪律**：按车规 C/C++ 工程习惯，所有公开与内部头文件统一使用 **`.h`** 后缀（禁止使用 `.hpp`）；头文件统一使用 `#pragma once` 且保证自包含，禁止在头文件中出现 `using namespace`。
 - 代码格式以根目录 `.clang-format` 为准，静态检查以 `.clang-tidy` 与编译器高严格告警（零 Warning）为准。
 
 ---
@@ -70,7 +70,7 @@
 
 ```cpp
 /**
- * @file sample.hpp
+ * @file sample.h
  * @brief 示例接口声明。
  */
 

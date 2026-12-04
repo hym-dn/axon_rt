@@ -7,13 +7,13 @@
 
 ## 1. 当前状态总览
 
-- **当前阶段**：**Phase 1 — 核心基础层（进行中）**
+- **当前阶段**：**Phase 1 — 核心基础层（已完成，待评审收口） → 准备进入 Phase 2**
 - **最近完成**：
-  - Phase 0 工程骨架、Conan 2 + CMake 构建体系、代码风格与静态检查配置（`.clang-format` / `.clang-tidy`）、协作规范（`AGENTS.md`）及 Agent Skills 初始化完成。
-  - `axon::base` 最小可用雏形落地（`ErrorCode`、`Result<T, E>`、`Version` 及基础单元测试通过）。
+  - Phase 0 工程骨架、Conan 2 + CMake 构建体系、中文 Doxygen 编码规范（`docs/coding-standard.md`）及 Agent Skills 架构梳理完成。
+  - **Phase 1 全部核心基础层落地**：`axon::base`、`axon::osal`、`axon::io` 均已完成洁净室设计文档、跨平台实现与单元测试（3/3 套件通过）。
 - **当前聚焦**：
-  1. 补强 `axon::base` 基础组件并完善无异常（`-fno-exceptions`）兼容性与单元测试体系。
-  2. 产出 `axon::osal` 与 `axon::io` 模块设计文档并完成 Phase 1 实现。
+  1. 完成 Phase 1 车载级 Code Review 并合并收口。
+  2. 启动 Phase 2：`docs/modules/serde.md` 与 `docs/modules/comm.md` 设计及最小垂直闭环 Demo。
 
 ---
 
@@ -24,9 +24,9 @@
 | 阶段 | 模块 | CMake Target | 命名空间 | 设计文档 | 代码实现 | 单元测试 | 当前状态 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | 工程骨架 / 构建 / 规范 | — | — | `docs/architecture.md` | 已完成 | — | **已完成** |
-| **Phase 1** | `modules/core/base` | `axon::base` | `axon::core` | — | 雏形完成 | 基础用例 | **进行中** |
-| **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md`（待写） | 未开始 | 未开始 | **待设计** |
-| **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md`（待写） | 未开始 | 未开始 | **待设计** |
+| **Phase 1** | `modules/core/base` | `axon::base` | `axon::core` | — | 已完成 | 已通过 | **已完成** |
+| **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
+| **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -56,27 +56,29 @@
 
 #### 1.1 `axon::base`（`modules/core/base`）
 - [x] `ErrorCode` / `ErrorDomain` / `StatusCode` 与 `Result<T, E>`、`Result<void, E>`
-- [x] 版本信息常量（`version.hpp`）
-- [ ] `Result<T, E>` 适配 `-fno-exceptions`（使用 `std::get_if` + 契约断言替代可能抛异常的 `std::get`）
-- [ ] 补充高频基础工具：`Span<T>`（C++17 非拥有视图）、固定容量容器（`StaticVector` / `RingBuffer`）、`NonCopyable`、`ScopeGuard`、字节序转换工具
-- [ ] 在 `conanfile.py` 中按需引入单元测试框架（如 `gtest`）并补全边界/静态契约测试
+- [x] 版本信息常量（`version.h`）
+- [x] `Result<T, E>` 适配 `-fno-exceptions`（使用 `std::get_if` + 契约断言替代可能抛异常的 `std::get`）
+- [x] 补充高频基础工具：`Span<T>`（C++17 非拥有视图）、固定容量容器（`StaticVector` / `RingBuffer`）、`NonCopyable`/`NonMovable`、`ScopeGuard`、字节序转换工具
+- [x] 补全边界、对象生命周期与静态契约单元测试
 
 #### 1.2 `axon::osal`（`modules/core/osal`）
-- [ ] 输出洁净室设计文档 `docs/modules/osal.md`
-- [ ] 确定后端隔离目录（`posix/` 覆盖 Linux 与 QNX，`win32/` 支撑本机开发与单测）
-- [ ] 实现 MVP 能力集：
+- [x] 输出洁净室设计文档 `docs/modules/osal.md`
+- [x] 确定后端隔离实现（POSIX/QNX 与 Win32 后端完全隔离在 `src/`）
+- [x] 实现 MVP 能力集：
   - 平台探测与单调时钟（`MonotonicClock`）
   - 线程封装（线程名、优先级、显式 `Stop`/`Join` RAII，禁止 `detach`）
-  - 互斥锁、读写锁与条件变量（支持相对超时 `TryLockFor` / `WaitFor`）
-  - 句柄 RAII（`UniqueFd`）、跨进程共享内存（`SharedMemory`）与基础 Socket 抽象
-- [ ] 同步更新顶层 `CMakeLists.txt`、`conanfile.py` 的 `components` 声明与单元测试
+  - 互斥锁、超时互斥锁、读写锁（`RwLock`）与条件变量（支持单调相对超时）
+  - 跨进程共享内存（`SharedMemory`）
+  - 文件与路径操作（RAII `File` 含 `Sync` 断电刷盘、`FileExists`、`RemoveFile`、`CreateDirectories`）
+  - 环境变量读写（`env.h`）与进程/线程 ID 及优雅退出信号（`process.h`）
+- [x] 同步更新顶层 `CMakeLists.txt`、`conanfile.py` 的 `components` 声明与单元测试
 
 #### 1.3 `axon::io`（`modules/core/io`）
-- [ ] 输出洁净室设计文档 `docs/modules/io.md`
-- [ ] 实现事件循环 `EventLoop / Reactor`（支持代际句柄防误删、跨线程唤醒）
-- [ ] 实现定时器调度器（单次/周期定时、安全取消）
-- [ ] 实现线程池 `ThreadPool`（固定/弹性容量、优先级任务队列、析构前排空停机）
-- [ ] 编写并发与生命周期安全单元测试
+- [x] 输出洁净室设计文档 `docs/modules/io.md`
+- [x] 实现事件循环 `EventLoop`（单线程调度、跨线程唤醒与代际句柄定时器）
+- [x] 实现单次与周期定时器调度及安全取消
+- [x] 实现线程池 `ThreadPool`（优先级任务队列、背压保护、析构前排空停机）
+- [x] 编写并发、优先级与生命周期安全单元测试
 
 **Phase 1 验收标准（DoD）**：
 - `axon::base`、`axon::osal`、`axon::io` 均通过单向依赖检查、高严格编译告警（零 Warning）与全部单元测试。
@@ -159,7 +161,6 @@
 
 ## 5. 近期行动项（Next Up）
 
-1. **[P0]** 完善 `axon::base`：修复 `Result` 的无异常访问路径，补充 `Span<T>`、`StaticVector`/`RingBuffer`、`ScopeGuard` 并完善单元测试。
-2. **[P0]** 编写 `docs/modules/osal.md`：确定 `axon::osal` 的 MVP API、跨平台后端拆分与错误处理契约。
-3. **[P1]** 实现 `modules/core/osal` 与对应单元测试，接入顶层 `CMakeLists.txt` 与 `conanfile.py`。
-4. **[P1]** 编写 `docs/modules/io.md` 并启动 `axon::io`（Reactor / Timer / ThreadPool）实现。
+1. **[P0]** 编写 `docs/modules/serde.md` 并实现 `axon::serde`（零堆分配 `BufferWriter`/`BufferReader` 与 SOME/IP / 二进制编解码）。
+2. **[P0]** 编写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 传输后端）。
+3. **[P1]** 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例，跑通 Phase 1 + Phase 2 垂直切片。

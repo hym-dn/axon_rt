@@ -79,7 +79,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- |
 | **导航与设计** | `navigating-axon-architecture` | 解读目录结构与单向分层依赖、判定新文件归属；目录变更后同步维护 `README.md`、`docs/architecture.md`、`docs/roadmap.md` | 无 | 直接复用 `docs/architecture.md`、`docs/roadmap.md` |
 | **导航与设计** | `designing-cleanroom-architecture` | 以两阶段洁净室隔离方式提炼工程需求，产出 `docs/modules/<module>.md` 模块详细设计文档 | 无 | `references/module-mapping.md` |
-| **脚手架与契约** | `scaffolding-axon-module` | 一键生成符合规范的新模块目录、`CMakeLists.txt`、中文 Doxygen 头文件模板与源文件骨架 | `python3` | `scripts/new_module.py`<br/>`assets/CMakeLists.txt.tpl`<br/>`assets/module_header.hpp.tpl` |
+| **脚手架与契约** | `scaffolding-axon-module` | 一键生成符合规范的新模块目录、`CMakeLists.txt`、中文 Doxygen 头文件模板与源文件骨架 | `python3` | `scripts/new_module.py`<br/>`assets/CMakeLists.txt.tpl`<br/>`assets/module_header.h.tpl` |
 | **脚手架与契约** | `authoring-idl-and-codegen` | 遵循 Contract-First 编写/评审 SOA IDL，检查主/次版本兼容性，驱动 `tools/` 生成强类型 Proxy/Skeleton | 无 | `references/idl-evolution-rules.md` |
 | **核心实现** | `implementing-axon-module` | 按 `docs/coding-standard.md`（无异常 `Result<T>`、热路径零堆分配、中文 Doxygen）实现全部分层模块（`core`/`serde`/`comm`/`soa`/`platform`/`hal`） | 无 | `references/layer-contracts.md` |
 | **评审与门禁** | `reviewing-automotive-code` | 对变更集执行量产级 Code Review，按 Blocker / Warning / Suggestion 输出结构化报告 | 无 | `references/review-checklist.md` |

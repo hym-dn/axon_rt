@@ -3,7 +3,7 @@ axon_add_library(
     SOURCES
         src/{{MODULE_NAME}}.cpp
     HEADERS
-        include/axon/{{MODULE_NAME}}/{{MODULE_NAME}}.hpp
+        include/axon/{{MODULE_NAME}}/{{MODULE_NAME}}.h
     PUBLIC_DEPS
         axon::base
 )

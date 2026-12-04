@@ -1,11 +1,11 @@
 /**
- * @file {{MODULE_NAME}}.hpp
+ * @file {{MODULE_NAME}}.h
  * @brief {{CLASS_NAME}} 模块对外接口声明。
  */
 
 #pragma once
 
-#include <axon/core/result.hpp>
+#include <axon/core/result.h>
 
 namespace {{NAMESPACE}} {
 

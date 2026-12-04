@@ -17,6 +17,11 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
+# 统一构建输出目录，确保 Windows 下共享库 (.dll) 与测试可执行文件同目录可直接运行
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
 option(AXON_BUILD_SHARED_LIBS "Build AxonRT modules as shared libraries" ON)
 option(AXON_BUILD_TESTS       "Build unit and integration tests" ON)
 option(AXON_BUILD_EXAMPLES    "Build example applications" ON)
@@ -27,10 +32,10 @@ include(AxonModule)
 
 # --- 核心基础层 ---
 add_subdirectory(modules/core/base)
+add_subdirectory(modules/core/osal)
+add_subdirectory(modules/core/io)
 
 # 后续按阶段启用：
-# add_subdirectory(modules/core/osal)
-# add_subdirectory(modules/core/io)
 # add_subdirectory(modules/serialization)
 # add_subdirectory(modules/comm)
 # add_subdirectory(modules/soa)

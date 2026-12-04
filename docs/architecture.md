@@ -72,7 +72,7 @@ axon_serde axon_io ──→ axon_osal ──→ axon_base
 | `conanfile.py` | 依赖与打包 | Conan 2 配方、第三方依赖开关、跨平台 Profile 适配 | 所有三方开源库必须在此声明，禁止手动拷贝三方源码入库 |
 | `tools/` | 开发工具链 | IDL 代码生成器、协议调试与开发脚本 | 独立于目标板运行时，仅用于主机开发与 CI |
 | `docs/` | 设计与规范文档 | 架构总览（`architecture.md`）、演进路线（`roadmap.md`）、编码规范（`coding-standard.md`）、技能架构（`agent-skills.md`）与模块设计（`docs/modules/`） | 全仓唯一事实来源，与代码同步演进 |
-| `tests/` | 质量验证 | 单元测试、集成测试、并发压测与基准测试 | 允许在断言边界适度放宽核心库无异常约束 |
+| `tests/` | 质量验证 | 按 `unit/<layer>/<module>/`（与 `modules/` 镜像）、`integration/`（跨进程/SOA 集成）、`benchmarks/`（延迟/吞吐基准）分层组织 | 允许在断言边界适度放宽核心库无异常约束 |
 | `examples/` | 使用示例 | 端到端 Pub/Sub、RPC、SOA 服务调用示例 | 面向外部开源用户，保持最小依赖与可运行 |
 | `.agents/skills/` | AI 协作技能 | 遵循 Agent Skills 规范的项目专属工作流与脚本 | 渐进披露，主 `SKILL.md` 精简，按需加载资源 |
 | `AGENTS.md` | AI 全局宪章 | 洁净室红线、核心编码红线摘要、构建与提交约定 | 仅保留高频常驻规则，细则指向 `docs/` |

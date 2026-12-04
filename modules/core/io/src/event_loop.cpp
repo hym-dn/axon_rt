@@ -1,0 +1,292 @@
+#include <axon/io/event_loop.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace axon::io {
+
+EventLoop::~EventLoop() noexcept {
+    Stop();
+}
+
+axon::core::Result<void> EventLoop::Start(std::string_view thread_name) noexcept {
+    using axon::core::ErrorDomain;
+    using axon::core::MakeError;
+    using axon::core::Result;
+    using axon::core::StatusCode;
+
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        if (running_) {
+            return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kAlreadyExists));
+        }
+        stop_requested_ = false;
+        running_ = true;
+    }
+
+    auto res = worker_.Start(axon::osal::ThreadConfig{thread_name, 0},
+                             [this]() noexcept { RunLoop(); });
+    if (!res.HasValue()) {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        running_ = false;
+        return Result<void>::Err(MakeError(ErrorDomain::kIo, res.Error().code));
+    }
+
+    return Result<void>::Ok();
+}
+
+void EventLoop::Stop() noexcept {
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        if (!running_ && !worker_.Joinable()) {
+            return;
+        }
+        stop_requested_ = true;
+    }
+    cv_.NotifyAll();
+
+    // 防止在回调线程内部自调用 Stop() 触发自汇合死锁
+    if (worker_.IsCurrentThread()) {
+        return;
+    }
+
+    // 必须在解锁后汇合线程，避免与 RunLoop 内加锁形成死锁
+    worker_.Join();
+
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        immediate_queue_.clear();
+        timers_.clear();
+        running_ = false;
+        stop_requested_ = false;
+    }
+}
+
+bool EventLoop::IsRunning() const noexcept {
+    axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+    return running_ && !stop_requested_;
+}
+
+axon::core::Result<void> EventLoop::Post(Task task) noexcept {
+    using axon::core::ErrorDomain;
+    using axon::core::MakeError;
+    using axon::core::Result;
+    using axon::core::StatusCode;
+
+    if (!task) {
+        return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kInvalidArgument));
+    }
+
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        if (!running_ || stop_requested_) {
+            return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kUnavailable));
+        }
+        try {
+            immediate_queue_.push_back(std::move(task));
+        } catch (...) {
+            return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kInternalError));
+        }
+    }
+
+    cv_.NotifyOne();
+    return Result<void>::Ok();
+}
+
+axon::core::Result<TimerHandle> EventLoop::ScheduleOnce(axon::osal::Nanoseconds delay,
+                                                        Task task) noexcept {
+    const auto clamped_delay = (delay.count() > 0) ? delay : axon::osal::Nanoseconds(0);
+    return ScheduleInternal(clamped_delay, axon::osal::Nanoseconds(0), false, std::move(task));
+}
+
+axon::core::Result<TimerHandle> EventLoop::SchedulePeriodic(axon::osal::Nanoseconds interval,
+                                                            Task task) noexcept {
+    if (interval.count() <= 0) {
+        return axon::core::Result<TimerHandle>::Err(
+            axon::core::MakeError(axon::core::ErrorDomain::kIo,
+                                  axon::core::StatusCode::kInvalidArgument));
+    }
+    return ScheduleInternal(interval, interval, true, std::move(task));
+}
+
+axon::core::Result<TimerHandle> EventLoop::ScheduleInternal(axon::osal::Nanoseconds delay,
+                                                            axon::osal::Nanoseconds interval,
+                                                            bool periodic,
+                                                            Task task) noexcept {
+    using axon::core::ErrorDomain;
+    using axon::core::MakeError;
+    using axon::core::Result;
+    using axon::core::StatusCode;
+
+    if (!task) {
+        return Result<TimerHandle>::Err(MakeError(ErrorDomain::kIo, StatusCode::kInvalidArgument));
+    }
+
+    TimerHandle handle{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        if (!running_ || stop_requested_) {
+            return Result<TimerHandle>::Err(MakeError(ErrorDomain::kIo, StatusCode::kUnavailable));
+        }
+
+        handle.id = next_timer_id_++;
+        handle.generation = next_generation_++;
+        if (next_generation_ == 0U) {
+            next_generation_ = 1U;
+        }
+
+        TimerEntry entry{};
+        entry.handle = handle;
+        entry.deadline = axon::osal::MonotonicNow() + delay;
+        entry.interval = interval;
+        entry.periodic = periodic;
+        entry.cancelled = false;
+        entry.callback = std::move(task);
+
+        try {
+            timers_.push_back(std::move(entry));
+        } catch (...) {
+            return Result<TimerHandle>::Err(
+                MakeError(ErrorDomain::kIo, StatusCode::kInternalError));
+        }
+        ++timer_epoch_;
+    }
+
+    cv_.NotifyOne();
+    return Result<TimerHandle>::Ok(handle);
+}
+
+axon::core::Result<void> EventLoop::CancelTimer(TimerHandle handle) noexcept {
+    using axon::core::ErrorDomain;
+    using axon::core::MakeError;
+    using axon::core::Result;
+    using axon::core::StatusCode;
+
+    if (!handle.Valid()) {
+        return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kNotFound));
+    }
+
+    bool found = false;
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
+        for (auto& entry : timers_) {
+            if (!entry.cancelled && entry.handle == handle) {
+                entry.cancelled = true;
+                found = true;
+                ++timer_epoch_;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kNotFound));
+    }
+
+    cv_.NotifyOne();
+    return Result<void>::Ok();
+}
+
+void EventLoop::RunLoop() noexcept {
+    std::vector<Task> ready_tasks;
+    try {
+        ready_tasks.reserve(32U);
+    } catch (...) {
+        // 预留失败不影响正确性
+    }
+
+    for (;;) {
+        ready_tasks.clear();
+
+        {
+            axon::osal::UniqueLock lock(mutex_);
+
+            // 清理已标记取消的定时器
+            timers_.erase(
+                std::remove_if(timers_.begin(), timers_.end(),
+                               [](const TimerEntry& e) noexcept { return e.cancelled; }),
+                timers_.end());
+
+            // 收集所有即时任务
+            while (!immediate_queue_.empty()) {
+                try {
+                    ready_tasks.push_back(std::move(immediate_queue_.front()));
+                } catch (...) {
+                    break;
+                }
+                immediate_queue_.pop_front();
+            }
+
+            // 收集所有已到期的定时任务
+            const auto now = axon::osal::MonotonicNow();
+            std::size_t idx = 0U;
+            while (idx < timers_.size()) {
+                auto& entry = timers_[idx];
+                if (entry.deadline <= now) {
+                    if (entry.periodic) {
+                        try {
+                            ready_tasks.push_back(entry.callback);
+                        } catch (...) {
+                            // 忽略内存不足时的单次投递
+                        }
+                        entry.deadline = now + entry.interval;
+                        ++idx;
+                    } else {
+                        try {
+                            ready_tasks.push_back(std::move(entry.callback));
+                        } catch (...) {
+                            // 忽略内存不足时的单次投递
+                        }
+                        timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(idx));
+                    }
+                } else {
+                    ++idx;
+                }
+            }
+
+            if (ready_tasks.empty()) {
+                if (stop_requested_) {
+                    break;
+                }
+
+                const std::uint64_t observed_epoch = timer_epoch_;
+                if (timers_.empty()) {
+                    cv_.Wait(lock, [this, observed_epoch]() noexcept {
+                        return stop_requested_ || !immediate_queue_.empty() ||
+                               timer_epoch_ != observed_epoch;
+                    });
+                } else {
+                    auto earliest = timers_.front().deadline;
+                    for (std::size_t i = 1U; i < timers_.size(); ++i) {
+                        if (timers_[i].deadline < earliest) {
+                            earliest = timers_[i].deadline;
+                        }
+                    }
+                    const auto current = axon::osal::MonotonicNow();
+                    if (earliest > current) {
+                        const auto wait_ns =
+                            std::chrono::duration_cast<axon::osal::Nanoseconds>(earliest - current);
+                        (void)cv_.WaitFor(lock, wait_ns, [this, observed_epoch]() noexcept {
+                            return stop_requested_ || !immediate_queue_.empty() ||
+                                   timer_epoch_ != observed_epoch;
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 锁已释放，安全执行所有就绪外部回调
+        for (auto& task : ready_tasks) {
+            if (task) {
+                try {
+                    task();
+                } catch (...) {
+                    // 外部回调异常在循环边界吞并，防止崩溃后台线程
+                }
+            }
+        }
+    }
+}
+
+}  // namespace axon::io
