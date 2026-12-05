@@ -65,9 +65,9 @@
 - [x] 输出洁净室设计文档 `docs/modules/osal.md`
 - [x] 确定后端隔离实现（POSIX/QNX 与 Win32 后端完全隔离在 `src/`）
 - [x] 实现 MVP 能力集：
-  - 平台探测与单调时钟（`MonotonicClock`）
+  - 平台探测与多时钟源（`Monotonic` / `Realtime` / `Boottime` / `MonotonicRaw`、分辨率查询、`SleepFor`/`SleepUntil`、零堆分配日历/ISO-8601 格式化、`Stopwatch`）
   - 线程封装（线程名、优先级、显式 `Stop`/`Join` RAII，禁止 `detach`）
-  - 互斥锁、超时互斥锁、读写锁（`RwLock`）与条件变量（支持单调相对超时）
+  - 互斥锁、超时互斥锁、读写锁（`RwLock`）与条件变量（支持单调相对超时；上板 Linux/QNX 时显式绑定 `CLOCK_MONOTONIC`）
   - 跨进程共享内存（`SharedMemory`）
   - 文件与路径操作（RAII `File` 含 `Sync` 断电刷盘、`FileExists`、`RemoveFile`、`CreateDirectories`）
   - 环境变量读写（`env.h`）与进程/线程 ID 及优雅退出信号（`process.h`）

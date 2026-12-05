@@ -23,10 +23,79 @@ void TestPlatformAndClock() {
     AXON_ASSERT(CurrentOs() != OsType::kUnknown);
     AXON_ASSERT(!CurrentOsName().empty());
 
+    // 1. 多时钟源读取与分辨率查询
     const std::uint64_t t1 = MonotonicNowNs();
     SleepFor(Milliseconds(10));
     const std::uint64_t t2 = MonotonicNowNs();
     AXON_ASSERT(t2 > t1);
+
+    AXON_ASSERT(SystemNowNs() > 0ULL);
+    AXON_ASSERT(SystemNowMs() > 0ULL);
+    AXON_ASSERT(BoottimeNowNs() > 0ULL);
+    AXON_ASSERT(MonotonicRawNowNs() > 0ULL);
+
+    const auto now_mono = NowNs(ClockId::kMonotonic);
+    const auto now_rt = NowNs(ClockId::kRealtime);
+    const auto now_boot = NowNs(ClockId::kBoottime);
+    const auto now_raw = NowNs(ClockId::kMonotonicRaw);
+    AXON_ASSERT(now_mono.HasValue() && now_mono.Value() >= t2);
+    AXON_ASSERT(now_rt.HasValue() && now_rt.Value() > 0ULL);
+    AXON_ASSERT(now_boot.HasValue() && now_boot.Value() > 0ULL);
+    AXON_ASSERT(now_raw.HasValue() && now_raw.Value() > 0ULL);
+
+    const auto res_mono = ClockResolutionNs(ClockId::kMonotonic);
+    const auto res_rt = ClockResolutionNs(ClockId::kRealtime);
+    const auto res_boot = ClockResolutionNs(ClockId::kBoottime);
+    const auto res_raw = ClockResolutionNs(ClockId::kMonotonicRaw);
+    AXON_ASSERT(res_mono.HasValue() && res_mono.Value() >= 1ULL);
+    AXON_ASSERT(res_rt.HasValue() && res_rt.Value() >= 1ULL);
+    AXON_ASSERT(res_boot.HasValue() && res_boot.Value() >= 1ULL);
+    AXON_ASSERT(res_raw.HasValue() && res_raw.Value() >= 1ULL);
+
+    // 2. SleepUntil（绝对单调休眠与过期截止点立即返回）
+    const SteadyTimePoint past = MonotonicNow() - Milliseconds(5);
+    SleepUntil(past);
+
+    const SteadyTimePoint target = MonotonicNow() + Milliseconds(10);
+    SleepUntil(target);
+    AXON_ASSERT(MonotonicNow() >= target);
+
+    // 3. Stopwatch 秒表测试
+    Stopwatch sw;
+    SleepFor(Milliseconds(10));
+    AXON_ASSERT(sw.ElapsedNs() > 0ULL);
+    AXON_ASSERT(sw.ElapsedUs() > 0ULL);
+    AXON_ASSERT(sw.ElapsedMs() >= 1ULL);
+    sw.Reset();
+    AXON_ASSERT(sw.Elapsed().count() >= 0);
+
+    // 4. 日历转换与零堆分配 ISO-8601 UTC 格式化
+    constexpr std::uint64_t kSampleEpochNs = 1700000000123456789ULL;  // 2023-11-14T22:13:20.123456789Z
+    const auto utc_res = ToUtcCalendar(kSampleEpochNs);
+    AXON_ASSERT(utc_res.HasValue());
+    const CalendarTime& utc = utc_res.Value();
+    AXON_ASSERT(utc.year == 2023);
+    AXON_ASSERT(utc.month == 11U);
+    AXON_ASSERT(utc.day == 14U);
+    AXON_ASSERT(utc.hour == 22U);
+    AXON_ASSERT(utc.minute == 13U);
+    AXON_ASSERT(utc.second == 20U);
+    AXON_ASSERT(utc.nanosecond == 123456789U);
+    AXON_ASSERT(utc.utc_offset_sec == 0);
+
+    const auto local_res = ToLocalCalendar(kSampleEpochNs);
+    AXON_ASSERT(local_res.HasValue());
+    AXON_ASSERT(local_res.Value().nanosecond == 123456789U);
+
+    std::array<char, 16U> small_buf{};
+    const auto small_res = FormatIso8601Utc(kSampleEpochNs, axon::core::Span<char>(small_buf));
+    AXON_ASSERT(!small_res.HasValue());
+    AXON_ASSERT(small_res.Error().code == axon::core::StatusCode::kBufferTooSmall);
+
+    std::array<char, kIso8601UtcMinBufferSize> iso_buf{};
+    const auto fmt_res = FormatIso8601Utc(kSampleEpochNs, axon::core::Span<char>(iso_buf));
+    AXON_ASSERT(fmt_res.HasValue() && fmt_res.Value() == 30U);
+    AXON_ASSERT(std::strcmp(iso_buf.data(), "2023-11-14T22:13:20.123456789Z") == 0);
 }
 
 void TestSyncAndThread() {

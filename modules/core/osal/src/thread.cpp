@@ -22,7 +22,6 @@ void ApplyCurrentThreadPriority(std::int32_t priority) noexcept {
     if (priority == 0) {
         return;
     }
-
 #if defined(_WIN32)
     int win_prio = THREAD_PRIORITY_NORMAL;
     if (priority >= 2) {
@@ -37,7 +36,7 @@ void ApplyCurrentThreadPriority(std::int32_t priority) noexcept {
     (void)SetThreadPriority(GetCurrentThread(), win_prio);
 #else
     int policy = 0;
-    struct sched_param param {};
+    struct sched_param param{};
     if (pthread_getschedparam(pthread_self(), &policy, &param) == 0) {
         const int min_p = sched_get_priority_min(policy);
         const int max_p = sched_get_priority_max(policy);
@@ -61,9 +60,8 @@ void SetCurrentThreadName(std::string_view name) noexcept {
 #if defined(_WIN32)
     std::array<wchar_t, 64U> wide_buf{};
     const int src_len = static_cast<int>(std::min<std::size_t>(name.size(), wide_buf.size() - 1U));
-    const int converted =
-        MultiByteToWideChar(CP_UTF8, 0, name.data(), src_len, wide_buf.data(),
-                            static_cast<int>(wide_buf.size() - 1U));
+    const int converted = MultiByteToWideChar(CP_UTF8, 0, name.data(), src_len, wide_buf.data(),
+                                              static_cast<int>(wide_buf.size() - 1U));
     if (converted > 0) {
         wide_buf[static_cast<std::size_t>(converted)] = L'\0';
         (void)SetThreadDescription(GetCurrentThread(), wide_buf.data());

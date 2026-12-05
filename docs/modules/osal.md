@@ -51,12 +51,23 @@ modules/core/osal/
 - `constexpr OsType CurrentOs() noexcept`
 - `constexpr std::string_view CurrentOsName() noexcept`
 
-### 3.2 单调时钟（`clock.h`）
-- `using SteadyTimePoint = std::chrono::steady_clock::time_point;`
-- `using Nanoseconds = std::chrono::nanoseconds;` / `Microseconds` / `Milliseconds`
-- `SteadyTimePoint MonotonicNow() noexcept`
-- `std::uint64_t MonotonicNowNs() noexcept`
-- `void SleepFor(Nanoseconds duration) noexcept`
+### 3.2 多时钟源、休眠与日历工具（`clock.h`）
+- 时间类型：`SteadyTimePoint`、`SystemTimePoint`、`Nanoseconds` / `Microseconds` / `Milliseconds` / `Seconds`
+- 时钟源枚举：`enum class ClockId : std::uint8_t { kMonotonic, kRealtime, kBoottime, kMonotonicRaw }`
+- 读取与分辨率查询：
+  - `MonotonicNow()` / `MonotonicNowNs()`（`CLOCK_MONOTONIC` / QPC）
+  - `SystemNow()` / `SystemNowNs()` / `SystemNowMs()`（`CLOCK_REALTIME` / UTC Unix Epoch）
+  - `BoottimeNowNs()`（Linux 走 `CLOCK_BOOTTIME` 感知 STR 休眠时长，其他平台回退 `kMonotonic`）
+  - `MonotonicRawNowNs()`（Linux 走 `CLOCK_MONOTONIC_RAW`，其他平台回退 `kMonotonic`）
+  - `NowNs(ClockId)`、`ClockResolutionNs(ClockId)`
+- 休眠原语：
+  - `SleepFor(Nanoseconds)`（POSIX/QNX 走 `clock_nanosleep(CLOCK_MONOTONIC, 0)` + `EINTR` 自动重试）
+  - `SleepUntil(SteadyTimePoint)`（POSIX/QNX 走 `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` 消除周期漂移）
+- 零堆分配日历与格式化：
+  - `CalendarTime`、`ToUtcCalendar(epoch_ns)`、`ToLocalCalendar(epoch_ns)`（线程安全 `gmtime_r`/`localtime_r` 与 `gmtime_s`/`localtime_s`）
+  - `FormatIso8601Utc(epoch_ns, Span<char>)`（输出 `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`，无堆分配，直接服务 `axon::log` / `axon::dc`）
+- 轻量秒表：`Stopwatch`（`Reset()`、`Elapsed()`、`ElapsedNs()`、`ElapsedUs()`、`ElapsedMs()`）
+- 后续演进预留：硬件 PHC / IEEE 802.1AS gPTP 跨域时钟抽象归属 Phase 4 `axon::tsync`；Linux/QNX 目标板交叉编译阶段将在 `sync.cpp` 中为 `ConditionVariable`/`TimedMutex` 显式绑定 `CLOCK_MONOTONIC`（`pthread_condattr_setclock` / `pthread_mutex_timedlock_monotonic`）。
 
 ### 3.3 同步原语（`sync.h`）
 - `class Mutex : private axon::core::NonMovable`：`Lock()`、`TryLock()`、`Unlock()`
