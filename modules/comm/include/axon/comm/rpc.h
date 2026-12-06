@@ -1,0 +1,408 @@
+/**
+ * @file rpc.h
+ * @brief 定义 RPC 服务端 `RpcServer`、客户端 `RpcClient`、调用上下文 `RpcContext` 及强类型模板辅助接口。
+ */
+
+#pragma once
+
+#include <axon/comm/frame.h>
+#include <axon/comm/transport.h>
+#include <axon/comm/types.h>
+#include <axon/core/non_copyable.h>
+#include <axon/core/result.h>
+#include <axon/core/span.h>
+#include <axon/osal/clock.h>
+#include <axon/serde/serializer.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace axon::io {
+class EventLoop;
+}  // namespace axon::io
+
+namespace axon::comm {
+
+namespace detail {
+struct RuntimeMetricsStore;
+}  // namespace detail
+
+/**
+ * @brief RPC 服务端单次请求上下文，用于读取请求载荷并回传正常或错误响应。
+ *
+ * @note 生命周期仅限于 `RpcMethodHandler` 执行期；每次请求应至多调用一次 `Reply` 或 `ReplyError`。
+ */
+class RpcContext : private axon::core::NonCopyable {
+public:
+    /**
+     * @brief 构造 RPC 请求上下文（供内部派发调用）。
+     *
+     * @param transport 底层传输指针。
+     * @param header 请求帧头。
+     * @param payload 剥离内部路由头后的纯业务请求载荷。
+     * @param reply_topic 响应回传通道主题名。
+     */
+    RpcContext(ITransport* transport,
+               const FrameHeader& header,
+               axon::core::ConstByteSpan payload,
+               std::string reply_topic) noexcept;
+
+    /// @brief 获取请求帧头元数据。
+    [[nodiscard]] const FrameHeader& RequestHeader() const noexcept { return header_; }
+
+    /// @brief 获取纯业务请求载荷只读视图。
+    [[nodiscard]] axon::core::ConstByteSpan RequestPayload() const noexcept { return payload_; }
+
+    /**
+     * @brief 回传正常 RPC 业务响应载荷（自动继承请求 `correlation_id`）。
+     *
+     * @param response_payload 响应载荷字节视图。
+     * @return 成功返回 `Result<void>::Ok()`；重复回传返回 `kAlreadyExists`，传输失败返回对应错误码。
+     */
+    [[nodiscard]] axon::core::Result<void> Reply(
+        axon::core::ConstByteSpan response_payload) noexcept;
+
+    /**
+     * @brief 回传 RPC 错误响应（将 `ErrorCode` 序列化后发回调用方）。
+     *
+     * @param error 业务或框架错误码。
+     * @return 成功返回 `Result<void>::Ok()`；重复回传返回 `kAlreadyExists`。
+     */
+    [[nodiscard]] axon::core::Result<void> ReplyError(axon::core::ErrorCode error) noexcept;
+
+    /// @brief 查询本次请求是否已发送过响应。
+    [[nodiscard]] bool HasReplied() const noexcept { return replied_; }
+
+private:
+    ITransport* transport_{nullptr};
+    FrameHeader header_{};
+    axon::core::ConstByteSpan payload_{};
+    std::string reply_topic_{};
+    bool replied_{false};
+};
+
+/// @brief RPC 服务端方法处理回调签名。
+using RpcMethodHandler = std::function<void(RpcContext& ctx)>;
+
+/// @brief RPC 客户端异步响应回调签名（成功携带响应字节视图，失败或超时携带错误码）。
+using RpcResponseCallback =
+    std::function<void(axon::core::Result<axon::core::ConstByteSpan> response)>;
+
+/**
+ * @brief RPC 服务端端点，负责管理同一服务下多个 Method 的注册与注销（RAII 自动停机）。
+ */
+class RpcServer : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空 RPC 服务端。
+    RpcServer() noexcept = default;
+
+    /// @brief 移动构造函数。
+    RpcServer(RpcServer&& other) noexcept;
+
+    /// @brief 移动赋值运算符。
+    RpcServer& operator=(RpcServer&& other) noexcept;
+
+    /// @brief 析构函数，自动调用 `Stop()` 注销全部方法。
+    ~RpcServer() noexcept;
+
+    /**
+     * @brief 注册一个 RPC 方法处理函数。
+     *
+     * @param method 方法名（不能为空）。
+     * @param handler 方法处理回调（不能为空）。
+     * @return 成功返回 `Result<void>::Ok()`；重复注册返回 `kAlreadyExists`，参数非法返回 `kInvalidArgument`。
+     */
+    [[nodiscard]] axon::core::Result<void> RegisterMethod(
+        std::string_view method, RpcMethodHandler handler) noexcept;
+
+    /**
+     * @brief 注销指定 RPC 方法并同步等待该方法的在途调用完成。
+     *
+     * @param method 待注销方法名。
+     * @return 成功返回 `Result<void>::Ok()`；未找到返回 `kNotFound`。
+     */
+    [[nodiscard]] axon::core::Result<void> UnregisterMethod(std::string_view method) noexcept;
+
+    /// @brief 停止服务端并注销全部已注册方法（幂等）。
+    void Stop() noexcept;
+
+    /// @brief 获取绑定的服务名称。
+    [[nodiscard]] std::string_view ServiceName() const noexcept;
+
+    /// @brief 获取当前端点状态。
+    [[nodiscard]] EndpointState State() const noexcept;
+
+    /// @brief 查询服务端是否就绪。
+    [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
+
+private:
+    friend class CommRuntime;
+    struct Impl;
+
+    [[nodiscard]] static axon::core::Result<RpcServer> Create(
+        ITransport* transport, std::string_view service, const QosPolicy& qos) noexcept;
+
+    explicit RpcServer(std::shared_ptr<Impl> impl) noexcept;
+
+    std::shared_ptr<Impl> impl_{};
+};
+
+/**
+ * @brief RPC 客户端端点，支持同步带超时调用与异步回调调用（RAII 自动停机）。
+ *
+ * @note 内部维护 `correlation_id` 挂起表与单调时钟超时保护：
+ *       - 同步返回错误时绝不触发异步回调（闭嘴原则）；
+ *       - 响应到达与超时触发原子竞争摘除同一挂起条目，严格保证有且仅有一次回调；
+ *       - 超时后到达的迟到响应安全丢弃并递增 `rpc_late_responses_dropped` 计数。
+ */
+class RpcClient : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空 RPC 客户端。
+    RpcClient() noexcept = default;
+
+    /// @brief 移动构造函数。
+    RpcClient(RpcClient&& other) noexcept;
+
+    /// @brief 移动赋值运算符。
+    RpcClient& operator=(RpcClient&& other) noexcept;
+
+    /// @brief 析构函数，自动调用 `Stop()` 取消在途请求并退订响应通道。
+    ~RpcClient() noexcept;
+
+    /**
+     * @brief 发起同步 RPC 调用，在单调时钟超时内等待响应并写入调用方提供的缓冲区。
+     *
+     * @param service 目标服务名（不能为空）。
+     * @param method 目标方法名（不能为空）。
+     * @param request 请求载荷只读字节视图。
+     * @param response_buffer 调用方预分配的响应接收缓冲区。
+     * @param timeout 最大等待时长（单调时钟，须大于 0）。
+     * @return 成功返回写入 `response_buffer` 的实际字节数；超时返回 `kTimeout`，
+     *         响应缓冲不足返回 `kBufferTooSmall`，服务端返回错误时透传该 `ErrorCode`。
+     */
+    [[nodiscard]] axon::core::Result<std::size_t> Call(
+        std::string_view service,
+        std::string_view method,
+        axon::core::ConstByteSpan request,
+        axon::core::ByteSpan response_buffer,
+        axon::osal::Milliseconds timeout) noexcept;
+
+    /**
+     * @brief 发起异步 RPC 调用。
+     *
+     * @param service 目标服务名（不能为空）。
+     * @param method 目标方法名（不能为空）。
+     * @param request 请求载荷只读字节视图。
+     * @param timeout 最大等待时长（单调时钟，须大于 0）。
+     * @param callback 响应或超时回调（不能为空）。
+     * @return 成功受理返回 `Result<void>::Ok()`；同步失败返回错误码且保证不触发 `callback`。
+     */
+    [[nodiscard]] axon::core::Result<void> AsyncCall(
+        std::string_view service,
+        std::string_view method,
+        axon::core::ConstByteSpan request,
+        axon::osal::Milliseconds timeout,
+        RpcResponseCallback callback) noexcept;
+
+    /**
+     * @brief 基于 `axon::serde` 的强类型同步 RPC 调用模板。
+     *
+     * @tparam Req 请求类型（支持 `axon::serde` 序列化）。
+     * @tparam Resp 响应类型（支持 `axon::serde` 反序列化，须可默认构造）。
+     * @param service 目标服务名。
+     * @param method 目标方法名。
+     * @param req 请求对象。
+     * @param timeout 最大等待时长。
+     * @return 成功返回反序列化后的 `Resp` 对象；失败返回对应 `ErrorCode`。
+     */
+    template <typename Req, typename Resp>
+    [[nodiscard]] axon::core::Result<Resp> TypedCall(
+        std::string_view service,
+        std::string_view method,
+        const Req& req,
+        axon::osal::Milliseconds timeout) noexcept {
+        if (!IsReady()) {
+            return axon::core::Result<Resp>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+
+        const axon::serde::CodecConfig& codec = Qos().codec;
+        auto req_size_res = axon::serde::CalcSerializedSize(req, codec);
+        if (!req_size_res.HasValue()) {
+            RecordSerializeError();
+            return axon::core::Result<Resp>::Err(req_size_res.Error());
+        }
+
+        constexpr std::size_t kStackBytes = 4096U;
+        std::array<std::uint8_t, kStackBytes> req_stack{};
+        std::vector<std::uint8_t> req_heap{};
+        axon::core::ConstByteSpan req_span{};
+
+        if (req_size_res.Value() <= kStackBytes) {
+            auto ser = axon::serde::SerializeTo(
+                req, axon::core::ByteSpan(req_stack.data(), req_size_res.Value()), codec);
+            if (!ser.HasValue()) {
+                RecordSerializeError();
+                return axon::core::Result<Resp>::Err(ser.Error());
+            }
+            req_span = axon::core::ConstByteSpan(req_stack.data(), ser.Value());
+        } else {
+            try {
+                req_heap.resize(req_size_res.Value());
+            } catch (const std::bad_alloc&) {
+                RecordSerializeError();
+                return axon::core::Result<Resp>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
+            auto ser = axon::serde::SerializeTo(
+                req, axon::core::ByteSpan(req_heap.data(), req_heap.size()), codec);
+            if (!ser.HasValue()) {
+                RecordSerializeError();
+                return axon::core::Result<Resp>::Err(ser.Error());
+            }
+            req_span = axon::core::ConstByteSpan(req_heap.data(), ser.Value());
+        }
+
+        std::array<std::uint8_t, kStackBytes> resp_stack{};
+        auto call_res = Call(
+            service,
+            method,
+            req_span,
+            axon::core::ByteSpan(resp_stack.data(), resp_stack.size()),
+            timeout);
+        if (!call_res.HasValue()) {
+            return axon::core::Result<Resp>::Err(call_res.Error());
+        }
+
+        Resp resp{};
+        auto de = axon::serde::DeserializeFrom(
+            axon::core::ConstByteSpan(resp_stack.data(), call_res.Value()), resp, codec);
+        if (!de.HasValue()) {
+            RecordSerializeError();
+            return axon::core::Result<Resp>::Err(de.Error());
+        }
+        return axon::core::Result<Resp>::Ok(std::move(resp));
+    }
+
+    /**
+     * @brief 基于 `axon::serde` 的强类型异步 RPC 调用模板。
+     *
+     * @tparam Req 请求类型。
+     * @tparam Resp 响应类型。
+     * @param service 目标服务名。
+     * @param method 目标方法名。
+     * @param req 请求对象。
+     * @param timeout 最大等待时长。
+     * @param callback 强类型结果回调。
+     * @return 成功受理返回 `Result<void>::Ok()`；同步失败返回错误码且不触发回调。
+     */
+    template <typename Req, typename Resp>
+    [[nodiscard]] axon::core::Result<void> TypedAsyncCall(
+        std::string_view service,
+        std::string_view method,
+        const Req& req,
+        axon::osal::Milliseconds timeout,
+        std::function<void(axon::core::Result<Resp>)> callback) noexcept {
+        if (!callback) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+        if (!IsReady()) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+
+        const axon::serde::CodecConfig codec = Qos().codec;
+        auto req_size_res = axon::serde::CalcSerializedSize(req, codec);
+        if (!req_size_res.HasValue()) {
+            RecordSerializeError();
+            return axon::core::Result<void>::Err(req_size_res.Error());
+        }
+
+        constexpr std::size_t kStackBytes = 4096U;
+        std::array<std::uint8_t, kStackBytes> req_stack{};
+        std::vector<std::uint8_t> req_heap{};
+        axon::core::ConstByteSpan req_span{};
+
+        if (req_size_res.Value() <= kStackBytes) {
+            auto ser = axon::serde::SerializeTo(
+                req, axon::core::ByteSpan(req_stack.data(), req_size_res.Value()), codec);
+            if (!ser.HasValue()) {
+                RecordSerializeError();
+                return axon::core::Result<void>::Err(ser.Error());
+            }
+            req_span = axon::core::ConstByteSpan(req_stack.data(), ser.Value());
+        } else {
+            try {
+                req_heap.resize(req_size_res.Value());
+            } catch (const std::bad_alloc&) {
+                RecordSerializeError();
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
+            auto ser = axon::serde::SerializeTo(
+                req, axon::core::ByteSpan(req_heap.data(), req_heap.size()), codec);
+            if (!ser.HasValue()) {
+                RecordSerializeError();
+                return axon::core::Result<void>::Err(ser.Error());
+            }
+            req_span = axon::core::ConstByteSpan(req_heap.data(), ser.Value());
+        }
+
+        auto wrapped = [cb = std::move(callback), codec](
+                           axon::core::Result<axon::core::ConstByteSpan> raw) noexcept {
+            if (!raw.HasValue()) {
+                cb(axon::core::Result<Resp>::Err(raw.Error()));
+                return;
+            }
+            Resp resp{};
+            auto de = axon::serde::DeserializeFrom(raw.Value(), resp, codec);
+            if (!de.HasValue()) {
+                cb(axon::core::Result<Resp>::Err(de.Error()));
+                return;
+            }
+            cb(axon::core::Result<Resp>::Ok(std::move(resp)));
+        };
+
+        return AsyncCall(service, method, req_span, timeout, std::move(wrapped));
+    }
+
+    /// @brief 显式停止客户端，取消全部挂起请求并退订响应通道（幂等）。
+    void Stop() noexcept;
+
+    /// @brief 获取当前端点状态。
+    [[nodiscard]] EndpointState State() const noexcept;
+
+    /// @brief 查询客户端是否就绪。
+    [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
+
+    /// @brief 获取客户端 QoS 策略。
+    [[nodiscard]] const QosPolicy& Qos() const noexcept;
+
+    /// @brief 记录一次序列化错误计数。
+    void RecordSerializeError() noexcept;
+
+private:
+    friend class CommRuntime;
+    struct Impl;
+
+    [[nodiscard]] static axon::core::Result<RpcClient> Create(
+        ITransport* transport,
+        axon::io::EventLoop* loop,
+        std::shared_ptr<detail::RuntimeMetricsStore> metrics,
+        std::uint64_t client_id,
+        const QosPolicy& qos) noexcept;
+
+    explicit RpcClient(std::shared_ptr<Impl> impl) noexcept;
+
+    std::shared_ptr<Impl> impl_{};
+};
+
+}  // namespace axon::comm

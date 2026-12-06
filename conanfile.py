@@ -103,3 +103,7 @@ class AxonRtConan(ConanFile):
         self.cpp_info.components["serde"].set_property("cmake_target_name", "axon::serde")
         self.cpp_info.components["serde"].libs = ["axon_serde"]
         self.cpp_info.components["serde"].requires = ["base"]
+
+        self.cpp_info.components["comm"].set_property("cmake_target_name", "axon::comm")
+        self.cpp_info.components["comm"].libs = ["axon_comm"]
+        self.cpp_info.components["comm"].requires = ["base", "osal", "io", "serde"]

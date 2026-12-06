@@ -29,7 +29,7 @@
 | **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md` | 已完成 | 已通过 | **已完成** |
-| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 未开始 | 未开始 | **进行中** |
+| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 进行中（`InProc` 已完成） | 已通过（`InProc`） | **进行中** |
 | **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 3** | `tools/`（IDL 与代码生成） | — | — | `docs/modules/idl-codegen.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/log` | `axon::log` | `axon::log` | `docs/modules/log.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -99,10 +99,10 @@
 
 #### 2.2 `axon::comm`（`modules/comm`）
 - [x] 输出设计文档 `docs/modules/comm.md`
-- [ ] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`）与可插拔 `ITransport` 接口（支持 `General` / `Direct` 双模式）
+- [x] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`）与可插拔 `ITransport` 接口（支持 `General` / `Direct` 双模式）
 - [ ] **Phase 2.2a（零三方依赖闭环）**：
-  1. `InProc`（进程内直接路由，全平台回归测试）
-  2. `SHM`（基于 `axon::osal::SharedMemory` 的跨进程无锁环形队列零拷贝后端）
+  1. [x] `InProc`（进程内直接路由，全平台回归测试）
+  2. [ ] `SHM`（基于 `axon::osal::SharedMemory` 的跨进程无锁环形队列零拷贝后端）
 - [ ] **Phase 2.2b（跨主机网络与首个三方插件）**：
   1. 在 `axon::osal` 补齐跨平台 `Socket` 后落地原生 `TCP` 后端及连接式 `Client`/`Server`
   2. 通过 `conanfile.py` 的 `with_zmq` 开关落地可选 `ZeroMQ` 插件，验证三方后端按需加载机制
@@ -123,7 +123,7 @@
 - [ ] 实现 `Proxy` / `Skeleton` 基类，支持 Method（同步/异步）、Event、Field 语义
 - [ ] 实现应用框架（Execution Manifest 解析、状态机转换、优雅退出）
 - [ ] 落地最小可用 IDL 定义格式与代码生成器原型（`tools/`），自动生成类型安全的 `Proxy` / `Skeleton` 与序列化代码
-- [ ] **SOME/IP 车载以太网后端（`with_someip` / `vsomeip3`）**：以 `Direct` 模式接入 `axon::comm`，与 `axon::serde` SOME/IP 线格式、`axon::soa` 服务发现（SD）及 `runtime/` 路由配置联动
+- [ ] **SOME/IP 与 FDBus 车载服务总线后端（`with_someip` / `with_fdbus`）**：以 `Direct` 模式接入 `axon::comm`，分别对接 `vsomeip3`（联动 `axon::serde` SOME/IP 线格式、`axon::soa` SD 及 `runtime/` 路由配置）与 `FDBus`（跨 Linux/QNX/Android 座舱分布式服务总线）
 
 **Phase 3 验收标准（DoD）**：
 - 可通过一份 IDL 文件自动生成服务双端代码，并基于 `axon::soa` 完成跨进程服务发现、事件订阅与 RPC 调用示例。
