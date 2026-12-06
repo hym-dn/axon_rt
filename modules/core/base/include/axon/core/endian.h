@@ -94,6 +94,36 @@ namespace axon::core {
     return HostToBig64(value);
 }
 
+/// @brief 将 16 位主机字节序整数转换为小端字节序。
+[[nodiscard]] inline std::uint16_t HostToLittle16(std::uint16_t value) noexcept {
+    return IsLittleEndian() ? value : ByteSwap16(value);
+}
+
+/// @brief 将 32 位主机字节序整数转换为小端字节序。
+[[nodiscard]] inline std::uint32_t HostToLittle32(std::uint32_t value) noexcept {
+    return IsLittleEndian() ? value : ByteSwap32(value);
+}
+
+/// @brief 将 64 位主机字节序整数转换为小端字节序。
+[[nodiscard]] inline std::uint64_t HostToLittle64(std::uint64_t value) noexcept {
+    return IsLittleEndian() ? value : ByteSwap64(value);
+}
+
+/// @brief 将 16 位小端字节序整数转换为主机字节序。
+[[nodiscard]] inline std::uint16_t LittleToHost16(std::uint16_t value) noexcept {
+    return HostToLittle16(value);
+}
+
+/// @brief 将 32 位小端字节序整数转换为主机字节序。
+[[nodiscard]] inline std::uint32_t LittleToHost32(std::uint32_t value) noexcept {
+    return HostToLittle32(value);
+}
+
+/// @brief 将 64 位小端字节序整数转换为主机字节序。
+[[nodiscard]] inline std::uint64_t LittleToHost64(std::uint64_t value) noexcept {
+    return HostToLittle64(value);
+}
+
 /**
  * @brief 将 16 位整数按大端字节序写入目标缓冲区。
  *
@@ -188,6 +218,102 @@ namespace axon::core {
     std::uint64_t be = 0U;
     std::memcpy(&be, src.Data(), sizeof(be));
     return Result<std::uint64_t>::Ok(BigToHost64(be));
+}
+
+/**
+ * @brief 将 16 位整数按小端字节序写入目标缓冲区。
+ *
+ * @param dst 目标可写字节视图，长度须不少于 2 字节。
+ * @param value 待写入的主机字节序值。
+ * @return 成功返回 `Result<void>::Ok()`；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<void> WriteLittleEndian16(ByteSpan dst, std::uint16_t value) noexcept {
+    if (dst.Size() < sizeof(std::uint16_t) || dst.Data() == nullptr) {
+        return Result<void>::Err(MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    const std::uint16_t le = HostToLittle16(value);
+    std::memcpy(dst.Data(), &le, sizeof(le));
+    return Result<void>::Ok();
+}
+
+/**
+ * @brief 将 32 位整数按小端字节序写入目标缓冲区。
+ *
+ * @param dst 目标可写字节视图，长度须不少于 4 字节。
+ * @param value 待写入的主机字节序值。
+ * @return 成功返回 `Result<void>::Ok()`；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<void> WriteLittleEndian32(ByteSpan dst, std::uint32_t value) noexcept {
+    if (dst.Size() < sizeof(std::uint32_t) || dst.Data() == nullptr) {
+        return Result<void>::Err(MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    const std::uint32_t le = HostToLittle32(value);
+    std::memcpy(dst.Data(), &le, sizeof(le));
+    return Result<void>::Ok();
+}
+
+/**
+ * @brief 将 64 位整数按小端字节序写入目标缓冲区。
+ *
+ * @param dst 目标可写字节视图，长度须不少于 8 字节。
+ * @param value 待写入的主机字节序值。
+ * @return 成功返回 `Result<void>::Ok()`；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<void> WriteLittleEndian64(ByteSpan dst, std::uint64_t value) noexcept {
+    if (dst.Size() < sizeof(std::uint64_t) || dst.Data() == nullptr) {
+        return Result<void>::Err(MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    const std::uint64_t le = HostToLittle64(value);
+    std::memcpy(dst.Data(), &le, sizeof(le));
+    return Result<void>::Ok();
+}
+
+/**
+ * @brief 从只读缓冲区按小端字节序读取 16 位无符号整数。
+ *
+ * @param src 源只读字节视图，长度须不少于 2 字节。
+ * @return 成功返回主机字节序值；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<std::uint16_t> ReadLittleEndian16(ConstByteSpan src) noexcept {
+    if (src.Size() < sizeof(std::uint16_t) || src.Data() == nullptr) {
+        return Result<std::uint16_t>::Err(
+            MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    std::uint16_t le = 0U;
+    std::memcpy(&le, src.Data(), sizeof(le));
+    return Result<std::uint16_t>::Ok(LittleToHost16(le));
+}
+
+/**
+ * @brief 从只读缓冲区按小端字节序读取 32 位无符号整数。
+ *
+ * @param src 源只读字节视图，长度须不少于 4 字节。
+ * @return 成功返回主机字节序值；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<std::uint32_t> ReadLittleEndian32(ConstByteSpan src) noexcept {
+    if (src.Size() < sizeof(std::uint32_t) || src.Data() == nullptr) {
+        return Result<std::uint32_t>::Err(
+            MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    std::uint32_t le = 0U;
+    std::memcpy(&le, src.Data(), sizeof(le));
+    return Result<std::uint32_t>::Ok(LittleToHost32(le));
+}
+
+/**
+ * @brief 从只读缓冲区按小端字节序读取 64 位无符号整数。
+ *
+ * @param src 源只读字节视图，长度须不少于 8 字节。
+ * @return 成功返回主机字节序值；缓冲区不足返回 `StatusCode::kBufferTooSmall`。
+ */
+[[nodiscard]] inline Result<std::uint64_t> ReadLittleEndian64(ConstByteSpan src) noexcept {
+    if (src.Size() < sizeof(std::uint64_t) || src.Data() == nullptr) {
+        return Result<std::uint64_t>::Err(
+            MakeError(ErrorDomain::kCore, StatusCode::kBufferTooSmall));
+    }
+    std::uint64_t le = 0U;
+    std::memcpy(&le, src.Data(), sizeof(le));
+    return Result<std::uint64_t>::Ok(LittleToHost64(le));
 }
 
 }  // namespace axon::core

@@ -1,6 +1,7 @@
 #include <axon/comm/rpc.h>
 
 #include <axon/comm/runtime.h>
+#include <axon/core/endian.h>
 #include <axon/io/event_loop.h>
 #include <axon/io/timer_handle.h>
 #include <axon/osal/clock.h>
@@ -21,30 +22,6 @@ namespace {
 
 constexpr std::size_t kReplyClientIdBytes = 8U;
 constexpr std::size_t kRpcErrorPayloadBytes = 4U;
-
-void WriteLe16(std::uint8_t* dst, std::uint16_t val) noexcept {
-    dst[0] = static_cast<std::uint8_t>(val & 0xFFU);
-    dst[1] = static_cast<std::uint8_t>((val >> 8U) & 0xFFU);
-}
-
-void WriteLe64(std::uint8_t* dst, std::uint64_t val) noexcept {
-    for (std::size_t i = 0U; i < 8U; ++i) {
-        dst[i] = static_cast<std::uint8_t>((val >> (i * 8U)) & 0xFFU);
-    }
-}
-
-[[nodiscard]] std::uint16_t ReadLe16(const std::uint8_t* src) noexcept {
-    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(src[0]) |
-                                      (static_cast<std::uint16_t>(src[1]) << 8U));
-}
-
-[[nodiscard]] std::uint64_t ReadLe64(const std::uint8_t* src) noexcept {
-    std::uint64_t out = 0U;
-    for (std::size_t i = 0U; i < 8U; ++i) {
-        out |= (static_cast<std::uint64_t>(src[i]) << (i * 8U));
-    }
-    return out;
-}
 
 [[nodiscard]] std::string BuildRpcRequestTopic(std::string_view service,
                                                std::string_view method) {
@@ -114,8 +91,11 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
     }
 
     std::array<std::uint8_t, kRpcErrorPayloadBytes> err_bytes{};
-    WriteLe16(err_bytes.data() + 0U, static_cast<std::uint16_t>(error.domain));
-    WriteLe16(err_bytes.data() + 2U, static_cast<std::uint16_t>(error.code));
+    const axon::core::ByteSpan err_span(err_bytes.data(), err_bytes.size());
+    (void)axon::core::WriteLittleEndian16(err_span.Subspan(0U, 2U),
+                                          static_cast<std::uint16_t>(error.domain));
+    (void)axon::core::WriteLittleEndian16(err_span.Subspan(2U, 2U),
+                                          static_cast<std::uint16_t>(error.code));
 
     FrameHeader resp_header{};
     resp_header.magic = kFrameMagic;
@@ -197,7 +177,8 @@ axon::core::Result<void> RpcServer::RegisterMethod(
             frame.payload.Size() < kReplyClientIdBytes) {
             return;
         }
-        const std::uint64_t reply_client_id = ReadLe64(frame.payload.Data());
+        const std::uint64_t reply_client_id =
+            axon::core::ReadLittleEndian64(frame.payload.First(kReplyClientIdBytes)).Value();
         const axon::core::ConstByteSpan user_payload = frame.payload.Subspan(kReplyClientIdBytes);
         try {
             RpcContext ctx(
@@ -369,10 +350,10 @@ struct RpcClient::Impl {
         if (frame.header.type == FrameType::kRpcError) {
             axon::core::ErrorCode remote_err = MakeCommError(axon::core::StatusCode::kInternalError);
             if (frame.payload.Size() >= kRpcErrorPayloadBytes) {
-                remote_err.domain =
-                    static_cast<axon::core::ErrorDomain>(ReadLe16(frame.payload.Data() + 0U));
-                remote_err.code =
-                    static_cast<axon::core::StatusCode>(ReadLe16(frame.payload.Data() + 2U));
+                remote_err.domain = static_cast<axon::core::ErrorDomain>(
+                    axon::core::ReadLittleEndian16(frame.payload.Subspan(0U, 2U)).Value());
+                remote_err.code = static_cast<axon::core::StatusCode>(
+                    axon::core::ReadLittleEndian16(frame.payload.Subspan(2U, 2U)).Value());
             }
             if (call.callback) {
                 call.callback(axon::core::Result<axon::core::ConstByteSpan>::Err(remote_err));
@@ -523,7 +504,8 @@ axon::core::Result<void> RpcClient::AsyncCall(
         }
     }
 
-    WriteLe64(wire_ptr, impl_->client_id);
+    (void)axon::core::WriteLittleEndian64(
+        axon::core::ByteSpan(wire_ptr, kReplyClientIdBytes), impl_->client_id);
     if (!request.Empty()) {
         std::memcpy(wire_ptr + kReplyClientIdBytes, request.Data(), request.Size());
     }

@@ -1,4 +1,5 @@
 #include <axon/core/assert.h>
+#include <axon/core/crc.h>
 #include <axon/core/endian.h>
 #include <axon/core/non_copyable.h>
 #include <axon/core/result.h>
@@ -84,6 +85,39 @@ void TestSpanAndEndian() {
     AXON_ASSERT(!small_write.HasValue() && small_write.Error().code == StatusCode::kBufferTooSmall);
     auto small_read = ReadBigEndian64(ConstByteSpan(writer).Last(4U));
     AXON_ASSERT(!small_read.HasValue() && small_read.Error().code == StatusCode::kBufferTooSmall);
+
+    // 小端读写校验
+    AXON_ASSERT(WriteLittleEndian16(writer.First(2U), 0x1234U).HasValue());
+    AXON_ASSERT(buf[0] == 0x34U && buf[1] == 0x12U);
+    auto lr16 = ReadLittleEndian16(ConstByteSpan(writer).First(2U));
+    AXON_ASSERT(lr16.HasValue() && lr16.Value() == 0x1234U);
+
+    AXON_ASSERT(WriteLittleEndian32(writer.Subspan(2U, 4U), 0xDEADBEEFUL).HasValue());
+    AXON_ASSERT(buf[2] == 0xEFU && buf[3] == 0xBEU && buf[4] == 0xADU && buf[5] == 0xDEU);
+    auto lr32 = ReadLittleEndian32(ConstByteSpan(writer).Subspan(2U, 4U));
+    AXON_ASSERT(lr32.HasValue() && lr32.Value() == 0xDEADBEEFUL);
+
+    AXON_ASSERT(WriteLittleEndian64(writer, 0x0102030405060708ULL).HasValue());
+    AXON_ASSERT(buf[0] == 0x08U && buf[7] == 0x01U);
+    auto lr64 = ReadLittleEndian64(ConstByteSpan(writer));
+    AXON_ASSERT(lr64.HasValue() && lr64.Value() == 0x0102030405060708ULL);
+
+    auto small_le_write = WriteLittleEndian32(writer.First(2U), 1U);
+    AXON_ASSERT(!small_le_write.HasValue() &&
+                small_le_write.Error().code == StatusCode::kBufferTooSmall);
+    auto small_le_read = ReadLittleEndian64(ConstByteSpan(writer).Last(4U));
+    AXON_ASSERT(!small_le_read.HasValue() &&
+                small_le_read.Error().code == StatusCode::kBufferTooSmall);
+
+    // CRC32 (IEEE 802.3) 与 CRC16-CCITT-FALSE 标准测试向量校验（"123456789"）
+    const std::array<std::uint8_t, 9U> vec{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    const ConstByteSpan vec_span(vec.data(), vec.size());
+    AXON_ASSERT(Crc32Ieee(vec_span) == 0xCBF43926UL);
+    // 流式分块计算与整块一致
+    const std::uint32_t part1 = Crc32IeeeUpdate(0U, vec_span.First(4U));
+    const std::uint32_t part2 = Crc32IeeeUpdate(part1, vec_span.Subspan(4U));
+    AXON_ASSERT(part2 == 0xCBF43926UL);
+    AXON_ASSERT(Crc16Ccitt(vec_span) == 0x29B1U);
 }
 
 void TestScopeGuardAndTraits() {
