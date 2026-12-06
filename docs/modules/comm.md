@@ -132,7 +132,7 @@ enum class TransportKind : std::uint8_t {
 
 enum class TransportMode : std::uint8_t {
     kGeneral = 0U,      ///< 通用封装模式：携带统一 FrameHeader（InProc / SHM / TCP / ZMQ）
-    kDirect = 1U,       ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / DDS）
+    kDirect = 1U,       ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / FDBus / DDS）
 };
 
 enum class EndpointState : std::uint8_t {
