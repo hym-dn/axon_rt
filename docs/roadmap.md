@@ -29,7 +29,7 @@
 | **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md` | 已完成 | 已通过 | **已完成** |
-| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md`（待写） | 未开始 | 未开始 | **规划中** |
+| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 未开始 | 未开始 | **进行中** |
 | **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 3** | `tools/`（IDL 与代码生成） | — | — | `docs/modules/idl-codegen.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/log` | `axon::log` | `axon::log` | `docs/modules/log.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -98,7 +98,7 @@
 - [x] 补充编解码往返测试、前向兼容测试与畸形/截断报文安全边界测试
 
 #### 2.2 `axon::comm`（`modules/comm`）
-- [ ] 输出设计文档 `docs/modules/comm.md`
+- [x] 输出设计文档 `docs/modules/comm.md`
 - [ ] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `Monitor`）与可插拔 `Transport` 接口
 - [ ] 按优先级分步落地 Transport 后端：
   1. `InProc` / 本地 Socket（零外部依赖，全平台可直接回归测试）
