@@ -35,8 +35,10 @@ add_subdirectory(modules/core/base)
 add_subdirectory(modules/core/osal)
 add_subdirectory(modules/core/io)
 
+# --- 序列化层（Phase 2）---
+add_subdirectory(modules/serialization)
+
 # 后续按阶段启用：
-# add_subdirectory(modules/serialization)
 # add_subdirectory(modules/comm)
 # add_subdirectory(modules/soa)
 # add_subdirectory(modules/platform)

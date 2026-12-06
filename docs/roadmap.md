@@ -7,13 +7,14 @@
 
 ## 1. 当前状态总览
 
-- **当前阶段**：**Phase 1 — 核心基础层（已完成，待评审收口） → 准备进入 Phase 2**
+- **当前阶段**：**Phase 2 — 序列化与统一通信层（进行中：`axon::serde` 已完成 → 推进 `axon::comm`）**
 - **最近完成**：
   - Phase 0 工程骨架、Conan 2 + CMake 构建体系、中文 Doxygen 编码规范（`docs/coding-standard.md`）及 Agent Skills 架构梳理完成。
-  - **Phase 1 全部核心基础层落地**：`axon::base`、`axon::osal`、`axon::io` 均已完成洁净室设计文档、跨平台实现与单元测试（3/3 套件通过）。
+  - **Phase 1 全部核心基础层落地**：`axon::base`、`axon::osal`、`axon::io` 均已完成洁净室设计文档、跨平台实现与单元测试。
+  - **Phase 2.1 `axon::serde` 落地**：完成 `docs/modules/serde.md`、零堆分配字节流、编译期结构体反射、SOME/IP 与 CompactBinary 双线格式及畸形报文安全测试（4/4 套件通过）。
 - **当前聚焦**：
-  1. 完成 Phase 1 车载级 Code Review 并合并收口。
-  2. 启动 Phase 2：`docs/modules/serde.md` 与 `docs/modules/comm.md` 设计及最小垂直闭环 Demo。
+  1. 撰写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 无锁环形队列后端）。
+  2. 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例。
 
 ---
 
@@ -27,7 +28,7 @@
 | **Phase 1** | `modules/core/base` | `axon::base` | `axon::core` | — | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
-| **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md`（待写） | 未开始 | 未开始 | **规划中** |
+| **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 3** | `tools/`（IDL 与代码生成） | — | — | `docs/modules/idl-codegen.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -91,10 +92,10 @@
 **阶段目标**：打通第一个垂直业务切片，跑通进程内与跨进程 Pub/Sub + RPC 端到端 Demo。
 
 #### 2.1 `axon::serde`（`modules/serialization`）
-- [ ] 输出设计文档 `docs/modules/serde.md`
-- [ ] 实现零堆分配 `BufferWriter` / `BufferReader`（定宽整数、大小端对齐、严格长度边界校验）
-- [ ] 实现编译期结构体反射/序列化 Trait，支持紧凑二进制线格式与 SOME/IP 线格式
-- [ ] 补充编解码往返测试、畸形/截断报文安全边界测试
+- [x] 输出设计文档 `docs/modules/serde.md`
+- [x] 实现零堆分配 `BufferWriter` / `BufferReader` / `SizingWriter`（定宽整数、大小端对齐、严格长度边界校验与 `Seek` 回填）
+- [x] 实现编译期结构体反射/序列化 Trait（侵入式 `AXON_SERDE_FIELDS` 与非侵入式 `AXON_SERDE_EXTERNAL_FIELDS`），支持紧凑二进制线格式与 SOME/IP 线格式
+- [x] 补充编解码往返测试、前向兼容测试与畸形/截断报文安全边界测试
 
 #### 2.2 `axon::comm`（`modules/comm`）
 - [ ] 输出设计文档 `docs/modules/comm.md`
@@ -161,6 +162,5 @@
 
 ## 5. 近期行动项（Next Up）
 
-1. **[P0]** 编写 `docs/modules/serde.md` 并实现 `axon::serde`（零堆分配 `BufferWriter`/`BufferReader` 与 SOME/IP / 二进制编解码）。
-2. **[P0]** 编写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 传输后端）。
-3. **[P1]** 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例，跑通 Phase 1 + Phase 2 垂直切片。
+1. **[P0]** 编写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 传输后端）。
+2. **[P1]** 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例，跑通 Phase 1 + Phase 2 垂直切片。
