@@ -20,8 +20,7 @@ namespace axon::comm {
  * @param code 通用状态码。
  * @return 归属于 `ErrorDomain::kComm` 的 `ErrorCode`。
  */
-[[nodiscard]] constexpr axon::core::ErrorCode MakeCommError(
-    axon::core::StatusCode code) noexcept {
+[[nodiscard]] constexpr axon::core::ErrorCode MakeCommError(axon::core::StatusCode code) noexcept {
     return axon::core::MakeError(axon::core::ErrorDomain::kComm, code);
 }
 
@@ -45,7 +44,8 @@ enum class TransportKind : std::uint8_t {
  */
 enum class TransportMode : std::uint8_t {
     kGeneral = 0U,  ///< 通用封装模式：携带统一 FrameHeader（InProc / SHM / TCP / ZMQ）
-    kDirect = 1U,   ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / FDBus / DDS）
+    kDirect =
+        1U,  ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / FDBus / DDS）
 };
 
 /**
@@ -111,13 +111,50 @@ struct CommConfig {
 };
 
 /**
+ * @brief 通用传输可靠性策略（跨 SHM / TCP / DDS / SOME/IP / FDBus 最小公倍数）。
+ */
+enum class ReliabilityKind : std::uint8_t {
+    kReliable = 0U,    ///< 可靠送达（默认，适合控制指令与 RPC）
+    kBestEffort = 1U,  ///< 尽力而为（适合高频传感器/图像流，允许丢弃旧帧换取低延迟）
+};
+
+/**
+ * @brief 通用数据持久性策略（决定晚加入的订阅者能否收到历史数据）。
+ */
+enum class DurabilityKind : std::uint8_t {
+    kVolatile = 0U,        ///< 仅接收订阅后新发布的数据（默认）
+    kTransientLocal = 1U,  ///< 缓存最近历史帧供晚加入订阅者立即获取（如车辆档位/配置状态）
+};
+
+/**
+ * @brief 通用历史缓存策略。
+ */
+enum class HistoryKind : std::uint8_t {
+    kKeepLast = 0U,  ///< 仅保留最近 `history_depth` 帧（默认）
+    kKeepAll = 1U,   ///< 尽量保留全部未消费帧（受限于底层队列/内存池上限）
+};
+
+/**
  * @brief 单个通信端点的 QoS 与序列化策略配置。
+ *
+ * @note 采用“通用便携 QoS + 后端配置 Profile 引用”两层设计：
+ *       - 本结构体仅承载跨传输层通用的最小公倍数参数，不绑定任何三方协议栈类型；
+ *       - DDS（XML QoS / Partition / Liveliness / Ownership 等）、SOME/IP（VLAN / SD）、
+ *         FDBus 与流控/内存池等深度参数统一通过 `transport_profile` 引用外部配置驱动装配。
  */
 struct QosPolicy {
-    DispatchMode dispatch_mode{DispatchMode::kEventLoop};                     ///< 回调派发模式
-    BackpressurePolicy backpressure{BackpressurePolicy::kReturnBusy};         ///< 背压策略
+    DispatchMode dispatch_mode{DispatchMode::kEventLoop};              ///< 回调派发模式
+    BackpressurePolicy backpressure{BackpressurePolicy::kReturnBusy};  ///< 背压策略
+    ReliabilityKind reliability{ReliabilityKind::kReliable};           ///< 可靠性策略
+    DurabilityKind durability{DurabilityKind::kVolatile};              ///< 持久性策略
+    HistoryKind history{HistoryKind::kKeepLast};                       ///< 历史缓存策略
+    std::uint32_t history_depth{16U};                                  ///< `kKeepLast` 保留深度
+    std::uint32_t deadline_ms{0U};  ///< 期望数据周期上限（0 表示不限）
+    std::uint32_t lifespan_ms{0U};  ///< 数据有效期上限（0 表示不限）
     axon::serde::CodecConfig codec{axon::serde::CodecConfig::CompactBinary()};  ///< 默认线格式
     std::size_t max_pending_rpc{256U};  ///< 单 RpcClient 最大并发在途请求数
+    std::string transport_profile{};  ///< 可选后端专属配置 Profile 名称（如 DDS XML Profile /
+                                      ///< SOME/IP 实例配置名）
 };
 
 /**

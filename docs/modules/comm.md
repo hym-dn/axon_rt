@@ -164,11 +164,33 @@ struct ShmTransportConfig {
     bool unlink_on_stop{false};             ///< 停止时是否清理共享内存段（单测/宿主进程可开启）
 };
 
+enum class ReliabilityKind : std::uint8_t {
+    kReliable = 0U,
+    kBestEffort = 1U,
+};
+
+enum class DurabilityKind : std::uint8_t {
+    kVolatile = 0U,
+    kTransientLocal = 1U,
+};
+
+enum class HistoryKind : std::uint8_t {
+    kKeepLast = 0U,
+    kKeepAll = 1U,
+};
+
 struct QosPolicy {
     DispatchMode dispatch_mode{DispatchMode::kEventLoop};
     BackpressurePolicy backpressure{BackpressurePolicy::kReturnBusy};
+    ReliabilityKind reliability{ReliabilityKind::kReliable};
+    DurabilityKind durability{DurabilityKind::kVolatile};
+    HistoryKind history{HistoryKind::kKeepLast};
+    std::uint32_t history_depth{16U};
+    std::uint32_t deadline_ms{0U};
+    std::uint32_t lifespan_ms{0U};
     axon::serde::CodecConfig codec{axon::serde::CodecConfig::CompactBinary()};
     std::size_t max_pending_rpc{256U};      ///< 单 RpcClient 最大并发在途请求数
+    std::string transport_profile{};        ///< 可选后端专属配置 Profile 名称（用于 DDS XML / SOME/IP / FDBus 深度调优）
 };
 
 struct CommMetrics {
@@ -400,7 +422,9 @@ stateDiagram-v2
 | `AXON_COMM_CONFIG` | 可选外部 JSON 配置文件路径（启用 `with_json` 时解析） | 空 |
 | `AXON_ECU_NAME` | 当前节点/ECU 逻辑标识 | `local_ecu` |
 
-### 7.2 可选 JSON 配置模板（未来与 `with_json` 对接）
+### 7.2 可选 JSON 配置模板（配置驱动装配与协议栈 Profile）
+
+> **两层 QoS 装配约定**：C++ `QosPolicy` 仅保留跨传输通用的最小公倍数参数，不引入 DDS/SOME/IP 等三方协议栈类型；协议栈深度参数（如 DDS 的 XML QoS Profile、Partition/Liveliness/Ownership、SOME/IP VLAN/SD 路由参数、FDBus Name Server 策略与流控参数）统一通过 `transport_profile` 或外部配置段按需装配，保证业务代码零修改。
 
 ```json
 {
@@ -418,6 +442,17 @@ stateDiagram-v2
       "max_payload_bytes": 4096,
       "spin_iterations": 200,
       "poll_sleep_us": 200
+    }
+  },
+  "profiles": {
+    "dds_camera_stream": {
+      "transport": "dds",
+      "native_profile_file": "configs/dds_profiles.xml",
+      "native_profile_name": "camera_best_effort"
+    },
+    "someip_body_ctrl": {
+      "transport": "someip",
+      "native_config_file": "configs/someip_vlan205.json"
     }
   }
 }

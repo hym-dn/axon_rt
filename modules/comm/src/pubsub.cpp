@@ -17,7 +17,7 @@ Publisher::Publisher(ITransport* transport,
       metrics_(std::move(metrics)),
       topic_(std::move(topic)),
       topic_hash_(ComputeEndpointHash(topic_)),
-      qos_(qos),
+      qos_(std::move(qos)),
       state_(transport != nullptr ? EndpointState::kReady : EndpointState::kStopped) {}
 
 Publisher::Publisher(Publisher&& other) noexcept
@@ -25,7 +25,7 @@ Publisher::Publisher(Publisher&& other) noexcept
       metrics_(std::move(other.metrics_)),
       topic_(std::move(other.topic_)),
       topic_hash_(other.topic_hash_),
-      qos_(other.qos_),
+      qos_(std::move(other.qos_)),
       seq_(other.seq_.load(std::memory_order_relaxed)),
       state_(other.state_) {
     other.transport_ = nullptr;
@@ -40,7 +40,7 @@ Publisher& Publisher::operator=(Publisher&& other) noexcept {
         metrics_ = std::move(other.metrics_);
         topic_ = std::move(other.topic_);
         topic_hash_ = other.topic_hash_;
-        qos_ = other.qos_;
+        qos_ = std::move(other.qos_);
         seq_.store(other.seq_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         state_ = other.state_;
 
