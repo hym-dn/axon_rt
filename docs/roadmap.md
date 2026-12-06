@@ -99,11 +99,13 @@
 
 #### 2.2 `axon::comm`（`modules/comm`）
 - [x] 输出设计文档 `docs/modules/comm.md`
-- [ ] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `Monitor`）与可插拔 `Transport` 接口
-- [ ] 按优先级分步落地 Transport 后端：
-  1. `InProc` / 本地 Socket（零外部依赖，全平台可直接回归测试）
-  2. `SHM`（共享内存零拷贝 RingBuffer）
-  3. 可选三方插件后端（ZeroMQ / SOME/IP / DDS / Iceoryx，通过 `conanfile.py` options 按需开关）
+- [ ] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`）与可插拔 `ITransport` 接口（支持 `General` / `Direct` 双模式）
+- [ ] **Phase 2.2a（零三方依赖闭环）**：
+  1. `InProc`（进程内直接路由，全平台回归测试）
+  2. `SHM`（基于 `axon::osal::SharedMemory` 的跨进程无锁环形队列零拷贝后端）
+- [ ] **Phase 2.2b（跨主机网络与首个三方插件）**：
+  1. 在 `axon::osal` 补齐跨平台 `Socket` 后落地原生 `TCP` 后端及连接式 `Client`/`Server`
+  2. 通过 `conanfile.py` 的 `with_zmq` 开关落地可选 `ZeroMQ` 插件，验证三方后端按需加载机制
 - [ ] 在 `examples/` 新增首个端到端 Pub/Sub + RPC 示例
 
 **Phase 2 验收标准（DoD）**：
@@ -121,6 +123,7 @@
 - [ ] 实现 `Proxy` / `Skeleton` 基类，支持 Method（同步/异步）、Event、Field 语义
 - [ ] 实现应用框架（Execution Manifest 解析、状态机转换、优雅退出）
 - [ ] 落地最小可用 IDL 定义格式与代码生成器原型（`tools/`），自动生成类型安全的 `Proxy` / `Skeleton` 与序列化代码
+- [ ] **SOME/IP 车载以太网后端（`with_someip` / `vsomeip3`）**：以 `Direct` 模式接入 `axon::comm`，与 `axon::serde` SOME/IP 线格式、`axon::soa` 服务发现（SD）及 `runtime/` 路由配置联动
 
 **Phase 3 验收标准（DoD）**：
 - 可通过一份 IDL 文件自动生成服务双端代码，并基于 `axon::soa` 完成跨进程服务发现、事件订阅与 RPC 调用示例。
@@ -145,6 +148,7 @@
 
 - [ ] **`axon::hal`**：抽象存储/OTA A/B 槽、网络路由/防火墙、外设（GPIO/SPI）与系统信息接口，提供 Mock 后端便于主机侧测试
 - [ ] **交叉编译与打包**：补齐 ARM64 Linux / QNX Conan Profile，完善 SDK（开发面）与 Runtime（运行面）分离打包脚本
+- [ ] **高性能扩展传输插件（按需启用）**：通过 `conanfile.py` 可选开关接入 **`Iceoryx`**（配合 `runtime/` 守护进程支撑图像/点云等超大帧零拷贝）与 **`DDS`（Fast-DDS）** 插件后端
 - [ ] **质量与性能门禁**：接入洁净室合规扫描、ASan/TSan/UBSan 回归、长稳压测与 P99/P999 延迟报告
 
 ---

@@ -16,7 +16,9 @@
 2. **与 `axon::serde` 两阶段零拷贝衔接**：发送路径通过 `SizingWriter` 预计算精确载荷长度 → 向 `ITransport` 申请发送槽位/缓冲 → 通过 `BufferWriter` 原地写入，消除多余中间拷贝与热路径隐式堆分配。
 3. **无异常与确定性生命周期**：全部公开 API 标记 `[[nodiscard]]` 与 `noexcept`，统一返回 `axon::core::Result<T, ErrorCode>`；遵守**“闭嘴原则”**（同步调用返回错误时绝不触发异步回调；`Stop()` / 析构返回后保证不再触发任何回调）。
 4. **跨平台零系统头泄漏**：所有线程、同步原语与共享内存操作均通过 `axon::osal` 与 `axon::io` 完成，`modules/comm/` 内部禁止直接出现 `#ifdef _WIN32` / `#ifdef __QNX__` 或原生系统调用。
-5. **渐进式后端扩展**：Phase 2.2 首期零三方依赖落地 **`InProc`（进程内）** 与 **`SHM`（跨进程共享内存零拷贝环形队列）** 两种内置后端；`LocalSocket`、`ZeroMQ`、`SOME/IP`、`DDS`、`Iceoryx` 均作为独立可选插件，通过 `conanfile.py` 的 `options` 按需启用。
+5. **渐进式后端扩展与双模式演进**：
+   - 支持 **`General`（通用封装模式）** 与 **`Direct`（协议栈直连模式）** 两种传输工作模式：内置后端（`InProc` / `SHM` / `TCP` / `ZeroMQ`）走 `General` 统一 `FrameHeader` 封装；未来接入原生自带服务发现与路由的协议栈（`SOME/IP` / `DDS`）时走 `Direct` 模式，绕过冗余帧头以获得最低延迟。
+   - 按阶段增量引入后端：Phase 2.2a 落地零三方依赖的 **`InProc` + `SHM`**；Phase 2.2b 补齐 **`TCP` + 可选 `ZeroMQ`**；Phase 3 后期配合 `axon::soa` 接入 **`SOME/IP`（`vsomeip3`）**；Phase 5 按需接入 **`Iceoryx`** 与 **`DDS`（Fast-DDS）**。全部三方后端通过 `conanfile.py` 的 `options` 开关隔离。
 
 ---
 
@@ -117,12 +119,19 @@ sequenceDiagram
 namespace axon::comm {
 
 enum class TransportKind : std::uint8_t {
-    kInProc = 0U,       ///< 进程内直接路由（零外部依赖）
-    kShm = 1U,          ///< 跨进程共享内存无锁环形队列
-    kLocalSocket = 2U,  ///< 本地套接字（预留）
-    kZmq = 3U,          ///< ZeroMQ 插件（可选）
-    kSomeIp = 4U,       ///< SOME/IP 插件（可选）
-    kDds = 5U,          ///< DDS 插件（可选）
+    kInProc = 0U,       ///< 进程内直接路由（Phase 2.2a，零外部依赖）
+    kShm = 1U,          ///< 跨进程共享内存无锁环形队列（Phase 2.2a，零外部依赖）
+    kTcp = 2U,          ///< 原生 TCP 跨主机传输（Phase 2.2b，依赖 axon::osal Socket）
+    kLocalSocket = 3U,  ///< 本地 Unix Domain / 命名套接字（预留）
+    kZmq = 4U,          ///< ZeroMQ 可选插件（Phase 2.2b，with_zmq）
+    kSomeIp = 5U,       ///< SOME/IP 可选插件（Phase 3 后期，with_someip / vsomeip3）
+    kIceoryx = 6U,      ///< Iceoryx 大帧零拷贝插件（Phase 5，with_iceoryx）
+    kDds = 7U,          ///< DDS 可选插件（Phase 5，with_dds / Fast-DDS）
+};
+
+enum class TransportMode : std::uint8_t {
+    kGeneral = 0U,      ///< 通用封装模式：携带统一 FrameHeader（InProc / SHM / TCP / ZMQ）
+    kDirect = 1U,       ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / DDS）
 };
 
 enum class EndpointState : std::uint8_t {
@@ -331,6 +340,19 @@ public:
 - **跨进程唤醒与 OSAL 缺口处理**：
   - **首期默认方案**：后台接收线程采用**自适应退避策略**（先自旋 `spin_iterations` 次 → `std::this_thread::yield()` → 空闲时 `axon::osal::SleepFor(Microseconds(poll_sleep_us))`），无需新增任何 OSAL 原语即可在 Windows / Linux / QNX 稳定运行。
   - **后续零空转扩展**：预留内部 `IShmWakeup` 抽象；后续可在 `axon::osal` 增量补充 `NamedSemaphore`（POSIX `sem_open` / Win32 `CreateSemaphoreW`）以替换空闲休眠，做到零 CPU 空转且微秒级唤醒，上层 `ShmTransport` 协议布局保持不变。
+
+### 5.3 后续传输后端与扩展能力预留
+
+为确保后续平滑演进且不破坏 Phase 2.2a 的公开 API，架构层面预留以下扩展点：
+
+| 扩展项 | 计划引入阶段 | Conan 开关 | 架构对接方式 |
+| :--- | :--- | :---: | :--- |
+| **`TcpTransport` + 连接式 `Client`/`Server`** | Phase 2.2b | 内置 | 先在 `axon::osal` 补齐跨平台 `Socket`，再于 `modules/comm` 补充 `connection.h`（`StreamClient` / `StreamServer`）与 `TcpTransport`（`kGeneral` 模式，支持帧边界定界） |
+| **`ZmqTransport`** | Phase 2.2b | `with_zmq` | 以可选动态/静态插件形式注册至 `TransportRegistry`，验证三方依赖隔离与异常捕获边界 |
+| **`SomeIpTransport`（`vsomeip3`）** | Phase 3 后期 | `with_someip` | 采用 `TransportMode::kDirect`，将 `ServiceId/InstanceId/MethodId/EventId` 直接映射至原生栈，与 `axon::serde` 的 `CodecConfig::SomeIp()` 及 `axon::soa` SD 无缝对接 |
+| **`IceoryxTransport`** | Phase 5 | `with_iceoryx` | 面向图像/点云等 MB 级超大帧零拷贝，借助 `LoanedBuffer` 租借语义对接 `RouDi` 共享内存池 |
+| **`DdsTransport`（Fast-DDS）** | Phase 5 | `with_dds` | 采用 `TransportMode::kDirect`，按需支撑跨芯片高吞吐数据总线 |
+| **大报文分片重组与流控** | Phase 2.2b / 按需 | 内置 | 在 `FrameHeader::flags` 预留分片标志，在 `ITransport` 与端点之间可透明插入 `Channel` 适配层承载分片与令牌桶限流，不改动 `SimpleAPI` |
 
 ---
 
