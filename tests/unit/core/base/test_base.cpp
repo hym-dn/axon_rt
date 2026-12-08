@@ -1,4 +1,5 @@
 #include <axon/core/assert.h>
+#include <axon/core/bits.h>
 #include <axon/core/crc.h>
 #include <axon/core/endian.h>
 #include <axon/core/non_copyable.h>
@@ -200,6 +201,33 @@ void TestRingBuffer() {
     AXON_ASSERT(LifetimeTracker::alive_count == 0);
 }
 
+void TestBitsAndAlignment() {
+    using namespace axon::core;
+
+    static_assert(!IsPowerOfTwo(0U));
+    static_assert(IsPowerOfTwo(1U));
+    static_assert(IsPowerOfTwo(2U));
+    static_assert(!IsPowerOfTwo(3U));
+    static_assert(IsPowerOfTwo(64U));
+    static_assert(AlignUp(0U, kCacheLineSize) == 0U);
+    static_assert(AlignUp(1U, kCacheLineSize) == 64U);
+    static_assert(AlignUp(64U, kCacheLineSize) == 64U);
+    static_assert(AlignUp(65U, kCacheLineSize) == 128U);
+    static_assert(IsAligned(128U, kCacheLineSize));
+    static_assert(!IsAligned(127U, kCacheLineSize));
+
+    auto ok = CheckedAlignUp(65U, kCacheLineSize);
+    AXON_ASSERT(ok.HasValue() && ok.Value() == 128U);
+
+    auto bad_align = CheckedAlignUp(65U, 48U);
+    AXON_ASSERT(!bad_align.HasValue());
+    AXON_ASSERT(bad_align.Error().code == StatusCode::kInvalidArgument);
+
+    auto overflow = CheckedAlignUp((std::numeric_limits<std::size_t>::max)(), kCacheLineSize);
+    AXON_ASSERT(!overflow.HasValue());
+    AXON_ASSERT(overflow.Error().code == StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +236,7 @@ int main() {
     TestScopeGuardAndTraits();
     TestStaticVector();
     TestRingBuffer();
+    TestBitsAndAlignment();
     std::cout << "AxonRT " << axon::core::kVersionString << " base tests passed.\n";
     return 0;
 }

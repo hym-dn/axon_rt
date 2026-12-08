@@ -27,6 +27,12 @@ inline constexpr std::size_t kFrameHeaderSize = 40U;
 /// @brief 单帧默认最大载荷上限（16 MiB，防畸形长度字段引发内存风险）。
 inline constexpr std::uint32_t kMaxFramePayloadSize = 16U * 1024U * 1024U;
 
+/// @brief `FrameHeader::flags` 位掩码常量。
+inline constexpr std::uint16_t kFrameFlagNone = 0U;
+inline constexpr std::uint16_t kFrameFlagE2EProtected = 1U << 0U;  ///< 载荷包含 E2E 端到端保护信息
+inline constexpr std::uint16_t kFrameFlagFragmented = 1U << 1U;    ///< 分片帧标志
+inline constexpr std::uint16_t kFrameFlagCompressed = 1U << 2U;    ///< 载荷已压缩标志
+
 /**
  * @brief 统一通信帧类型枚举。
  */
@@ -65,8 +71,9 @@ static_assert(sizeof(FrameHeader) == kFrameHeaderSize,
  * @note `payload` 的生命周期仅限于当前回调调用期；如需异步持有必须显式拷贝。
  */
 struct FrameView {
-    FrameHeader header{};                  ///< 解析后的帧头元数据
-    axon::core::ConstByteSpan payload{};   ///< 只读业务载荷字节视图
+    FrameHeader header{};                           ///< 解析后的帧头元数据
+    axon::core::ConstByteSpan payload{};            ///< 只读业务载荷字节视图
+    E2ECheckStatus e2e_status{E2ECheckStatus::kOk}; ///< E2E 保护校验结果（未启用时固定为 kOk）
 };
 
 /**

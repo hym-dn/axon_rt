@@ -12,6 +12,7 @@
 #include <axon/osal/clock.h>
 
 #include <functional>
+#include <memory>
 
 namespace axon::io {
 class EventLoop;
@@ -62,9 +63,9 @@ private:
 
     using SnapshotProvider = std::function<CommMetrics()>;
 
-    CommMonitor(axon::io::EventLoop* loop, SnapshotProvider provider) noexcept;
+    CommMonitor(std::weak_ptr<axon::io::EventLoop> loop, SnapshotProvider provider) noexcept;
 
-    axon::io::EventLoop* loop_{nullptr};
+    std::weak_ptr<axon::io::EventLoop> loop_{};
     SnapshotProvider provider_{};
     axon::io::TimerHandle timer_handle_{};
     bool running_{false};

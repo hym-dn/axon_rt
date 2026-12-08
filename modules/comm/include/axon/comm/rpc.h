@@ -12,6 +12,7 @@
 #include <axon/core/result.h>
 #include <axon/core/span.h>
 #include <axon/osal/clock.h>
+#include <axon/osal/sync.h>
 #include <axon/serde/serializer.h>
 
 #include <array>
@@ -42,17 +43,25 @@ struct RuntimeMetricsStore;
 class RpcContext : private axon::core::NonCopyable {
 public:
     /**
-     * @brief 构造 RPC 请求上下文（供内部派发调用）。
+     * @brief 构造通用通道 RPC 请求上下文（供内部派发调用）。
      *
-     * @param transport 底层传输指针。
+     * @param transport 底层传输弱引用。
      * @param header 请求帧头。
      * @param payload 剥离内部路由头后的纯业务请求载荷。
      * @param reply_topic 响应回传通道主题名。
      */
-    RpcContext(ITransport* transport,
+    RpcContext(std::weak_ptr<ITransport> transport,
                const FrameHeader& header,
                axon::core::ConstByteSpan payload,
                std::string reply_topic) noexcept;
+
+    /**
+     * @brief 构造直连模式（`IDirectRpcTransport`）RPC 请求上下文。
+     */
+    RpcContext(const FrameHeader& header,
+               axon::core::ConstByteSpan payload,
+               std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
+               std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err) noexcept;
 
     /// @brief 获取请求帧头元数据。
     [[nodiscard]] const FrameHeader& RequestHeader() const noexcept { return header_; }
@@ -81,10 +90,12 @@ public:
     [[nodiscard]] bool HasReplied() const noexcept { return replied_; }
 
 private:
-    ITransport* transport_{nullptr};
+    std::weak_ptr<ITransport> transport_{};
     FrameHeader header_{};
     axon::core::ConstByteSpan payload_{};
     std::string reply_topic_{};
+    std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok_{};
+    std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err_{};
     bool replied_{false};
 };
 
@@ -147,7 +158,8 @@ private:
     struct Impl;
 
     [[nodiscard]] static axon::core::Result<RpcServer> Create(
-        ITransport* transport, std::string_view service, const QosPolicy& qos) noexcept;
+        std::weak_ptr<ITransport> transport, std::string_view service,
+        const QosPolicy& qos) noexcept;
 
     explicit RpcServer(std::shared_ptr<Impl> impl) noexcept;
 
@@ -270,25 +282,59 @@ public:
             req_span = axon::core::ConstByteSpan(req_heap.data(), ser.Value());
         }
 
-        std::array<std::uint8_t, kStackBytes> resp_stack{};
-        auto call_res = Call(
+        // 直接复用 AsyncCall 在回调期反序列化，消除 4KB 固定栈缓冲限制与多余中间拷贝
+        using RespResult = axon::core::Result<Resp>;
+        struct SyncTypedState {
+            axon::osal::Mutex mutex{};
+            axon::osal::ConditionVariable cv{};
+            bool done{false};
+            RespResult result;
+
+            explicit SyncTypedState(RespResult init_result) noexcept
+                : result(std::move(init_result)) {}
+        };
+
+        std::shared_ptr<SyncTypedState> wait_state{};
+        try {
+            wait_state = std::make_shared<SyncTypedState>(
+                RespResult::Err(MakeCommError(axon::core::StatusCode::kInternalError)));
+        } catch (const std::bad_alloc&) {
+            return RespResult::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
+
+        const axon::serde::CodecConfig codec_copy = codec;
+        auto async_res = AsyncCall(
             service,
             method,
             req_span,
-            axon::core::ByteSpan(resp_stack.data(), resp_stack.size()),
-            timeout);
-        if (!call_res.HasValue()) {
-            return axon::core::Result<Resp>::Err(call_res.Error());
+            timeout,
+            [wait_state, codec_copy, this](
+                axon::core::Result<axon::core::ConstByteSpan> raw) noexcept {
+                axon::osal::LockGuard<axon::osal::Mutex> guard(wait_state->mutex);
+                if (!raw.HasValue()) {
+                    wait_state->result = axon::core::Result<Resp>::Err(raw.Error());
+                } else {
+                    Resp resp{};
+                    auto de = axon::serde::DeserializeFrom(raw.Value(), resp, codec_copy);
+                    if (!de.HasValue()) {
+                        RecordSerializeError();
+                        wait_state->result = axon::core::Result<Resp>::Err(de.Error());
+                    } else {
+                        wait_state->result = axon::core::Result<Resp>::Ok(std::move(resp));
+                    }
+                }
+                wait_state->done = true;
+                wait_state->cv.NotifyOne();
+            });
+
+        if (!async_res.HasValue()) {
+            return axon::core::Result<Resp>::Err(async_res.Error());
         }
 
-        Resp resp{};
-        auto de = axon::serde::DeserializeFrom(
-            axon::core::ConstByteSpan(resp_stack.data(), call_res.Value()), resp, codec);
-        if (!de.HasValue()) {
-            RecordSerializeError();
-            return axon::core::Result<Resp>::Err(de.Error());
-        }
-        return axon::core::Result<Resp>::Ok(std::move(resp));
+        axon::osal::UniqueLock lock(wait_state->mutex);
+        wait_state->cv.Wait(lock, [&wait_state]() noexcept { return wait_state->done; });
+        return std::move(wait_state->result);
     }
 
     /**
@@ -394,8 +440,8 @@ private:
     struct Impl;
 
     [[nodiscard]] static axon::core::Result<RpcClient> Create(
-        ITransport* transport,
-        axon::io::EventLoop* loop,
+        std::weak_ptr<ITransport> transport,
+        std::weak_ptr<axon::io::EventLoop> loop,
         std::shared_ptr<detail::RuntimeMetricsStore> metrics,
         std::uint64_t client_id,
         const QosPolicy& qos) noexcept;

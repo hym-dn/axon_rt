@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace axon::comm {
 
@@ -40,13 +42,15 @@ struct RuntimeMetricsStore {
 }  // namespace detail
 
 /**
- * @brief AxonRT 统一通信运行时门面，集中托管 IO 事件循环、线程池与可插拔 `ITransport` 后端。
+ * @brief AxonRT 统一通信运行时门面，集中托管 IO 事件循环、线程池与多个可插拔 `ITransport` 后端。
  *
- * @note 所有通过 `CommRuntime` 创建的通信端点（`Publisher`/`Subscriber`/`RpcServer`/`RpcClient`/`CommMonitor`）
- *       必须在 `CommRuntime::Stop()` 或析构之前停止或销毁。
+ * @note 所有端点通过 `std::weak_ptr` 绑定底层传输与事件循环；即使端点生命周期长于 `CommRuntime`，
+ *       停机后调用端点接口也仅安全返回 `kUnavailable`，不会产生悬垂指针解引用。
  */
 class CommRuntime : private axon::core::NonMovable {
 public:
+    /// @brief 默认传输后端逻辑名称常量。
+    static constexpr std::string_view kDefaultTransportName = "default";
     /// @brief 构造未启动的通信运行时。
     CommRuntime() noexcept;
 
@@ -68,6 +72,31 @@ public:
 
     /// @brief 查询运行时是否处于运行状态。
     [[nodiscard]] bool IsRunning() const noexcept;
+
+    /**
+     * @brief 在运行期动态挂载一个命名传输后端并立即启动（支持同进程多后端共存）。
+     *
+     * @param name 传输实例逻辑名（不能为空，且不能与已有名称重复）。
+     * @param kind 目标传输后端类型（如 `TransportKind::kShm`）。
+     * @param shm_override 当 `kind == kShm` 时可选的独立共享内存配置（为空时使用 `CommConfig::shm`）。
+     * @param mode 传输工作模式（默认 `kGeneral`）。
+     * @return 成功返回 `Result<void>::Ok()`；重名返回 `kAlreadyExists`，未运行返回 `kUnavailable`。
+     */
+    [[nodiscard]] axon::core::Result<void> AddTransport(
+        std::string_view name,
+        TransportKind kind,
+        const ShmTransportConfig* shm_override = nullptr,
+        TransportMode mode = TransportMode::kGeneral) noexcept;
+
+    /**
+     * @brief 为指定命名传输后端设置链路状态变更监听器。
+     *
+     * @param name 传输实例逻辑名（空串表示默认后端 `"default"`）。
+     * @param listener 状态变更回调。
+     * @return 成功返回 `Result<void>::Ok()`；未找到返回 `kNotFound`。
+     */
+    [[nodiscard]] axon::core::Result<void> SetTransportStateListener(
+        std::string_view name, TransportStateCallback listener) noexcept;
 
     /**
      * @brief 创建面向原始字节载荷的主题发布者。
@@ -187,22 +216,34 @@ public:
     [[nodiscard]] axon::core::Result<CommMonitor> CreateMonitor() noexcept;
 
     /**
-     * @brief 聚合传输层与运行时端点指标，返回统一 `CommMetrics` 快照。
+     * @brief 聚合所有已挂载传输后端与运行时端点指标，返回全局 `CommMetrics` 快照。
      *
      * @return `CommMetrics` 值拷贝快照。
      */
     [[nodiscard]] CommMetrics SnapshotMetrics() const noexcept;
 
-    /// @brief 获取当前激活的传输后端类型。
+    /**
+     * @brief 获取指定命名传输后端的独立统计指标快照。
+     *
+     * @param name 传输实例逻辑名（空串表示 `"default"`）。
+     * @return 成功返回该后端的 `CommMetrics`；未找到返回 `kNotFound`。
+     */
+    [[nodiscard]] axon::core::Result<CommMetrics> SnapshotTransportMetrics(
+        std::string_view name) const noexcept;
+
+    /// @brief 获取默认传输后端类型。
     [[nodiscard]] TransportKind ActiveTransportKind() const noexcept;
 
 private:
+    [[nodiscard]] std::shared_ptr<ITransport> ResolveTransportLocked(
+        std::string_view transport_name) const noexcept;
+
     mutable axon::osal::Mutex lifecycle_mutex_{};
     CommConfig config_{};
-    axon::io::EventLoop event_loop_{};
-    axon::io::ThreadPool thread_pool_{};
+    std::shared_ptr<axon::io::EventLoop> event_loop_{};
+    std::shared_ptr<axon::io::ThreadPool> thread_pool_{};
     bool pool_started_{false};
-    std::unique_ptr<ITransport> transport_{};
+    std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_{};
     std::shared_ptr<detail::RuntimeMetricsStore> metrics_{};
     std::atomic<std::uint64_t> next_client_id_{1U};
     bool running_{false};

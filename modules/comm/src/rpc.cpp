@@ -42,27 +42,44 @@ constexpr std::size_t kRpcErrorPayloadBytes = 4U;
 
 // --- RpcContext ---
 
-RpcContext::RpcContext(ITransport* transport,
+RpcContext::RpcContext(std::weak_ptr<ITransport> transport,
                        const FrameHeader& header,
                        axon::core::ConstByteSpan payload,
                        std::string reply_topic) noexcept
-    : transport_(transport),
+    : transport_(std::move(transport)),
       header_(header),
       payload_(payload),
       reply_topic_(std::move(reply_topic)) {}
+
+RpcContext::RpcContext(
+    const FrameHeader& header,
+    axon::core::ConstByteSpan payload,
+    std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
+    std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err) noexcept
+    : header_(header),
+      payload_(payload),
+      direct_reply_ok_(std::move(direct_reply_ok)),
+      direct_reply_err_(std::move(direct_reply_err)) {}
 
 axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_payload) noexcept {
     if (replied_) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
-    if (transport_ == nullptr || reply_topic_.empty()) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
-    }
     if (response_payload.Size() > kMaxFramePayloadSize) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    if (direct_reply_ok_) {
+        replied_ = true;
+        return direct_reply_ok_(response_payload);
+    }
+
+    auto transport = transport_.lock();
+    if (transport == nullptr || reply_topic_.empty()) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
     }
 
     FrameHeader resp_header{};
@@ -77,7 +94,7 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
     resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
 
     replied_ = true;
-    return transport_->Publish(reply_topic_, resp_header, response_payload);
+    return transport->Publish(reply_topic_, resp_header, response_payload);
 }
 
 axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noexcept {
@@ -85,7 +102,14 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
-    if (transport_ == nullptr || reply_topic_.empty()) {
+
+    if (direct_reply_err_) {
+        replied_ = true;
+        return direct_reply_err_(error);
+    }
+
+    auto transport = transport_.lock();
+    if (transport == nullptr || reply_topic_.empty()) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -109,14 +133,14 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
     resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
 
     replied_ = true;
-    return transport_->Publish(
+    return transport->Publish(
         reply_topic_, resp_header, axon::core::ConstByteSpan(err_bytes.data(), err_bytes.size()));
 }
 
 // --- RpcServer ---
 
 struct RpcServer::Impl {
-    ITransport* transport{nullptr};
+    std::weak_ptr<ITransport> transport{};
     std::string service_name{};
     QosPolicy qos{};
     mutable axon::osal::Mutex mutex{};
@@ -140,7 +164,12 @@ RpcServer::~RpcServer() noexcept { Stop(); }
 
 axon::core::Result<void> RpcServer::RegisterMethod(
     std::string_view method, RpcMethodHandler handler) noexcept {
-    if (impl_ == nullptr || impl_->transport == nullptr) {
+    if (impl_ == nullptr) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    auto transport = impl_->transport.lock();
+    if (transport == nullptr) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -171,25 +200,50 @@ axon::core::Result<void> RpcServer::RegisterMethod(
         }
     }
 
-    ITransport* transport = impl_->transport;
-    FrameHandler frame_cb = [transport, cb = std::move(handler)](const FrameView& frame) noexcept {
-        if (frame.header.type != FrameType::kRpcRequest ||
-            frame.payload.Size() < kReplyClientIdBytes) {
-            return;
-        }
-        const std::uint64_t reply_client_id =
-            axon::core::ReadLittleEndian64(frame.payload.First(kReplyClientIdBytes)).Value();
-        const axon::core::ConstByteSpan user_payload = frame.payload.Subspan(kReplyClientIdBytes);
-        try {
-            RpcContext ctx(
-                transport, frame.header, user_payload, BuildRpcReplyTopic(reply_client_id));
-            cb(ctx);
-        } catch (...) {
-            // 隔离服务端业务回调异常
-        }
-    };
+    axon::core::Result<SubscriptionToken> sub_res =
+        axon::core::Result<SubscriptionToken>::Err(
+            MakeCommError(axon::core::StatusCode::kInternalError));
 
-    auto sub_res = transport->Subscribe(req_topic, std::move(frame_cb), impl_->qos.dispatch_mode);
+    if (IDirectRpcTransport* direct = transport->AsDirectRpc(); direct != nullptr) {
+        IDirectRpcTransport::DirectRpcHandler direct_cb =
+            [cb = std::move(handler)](
+                const FrameHeader& req_header,
+                axon::core::ConstByteSpan request_payload,
+                std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> reply_ok,
+                std::function<axon::core::Result<void>(axon::core::ErrorCode)> reply_err) noexcept {
+                try {
+                    RpcContext ctx(
+                        req_header, request_payload, std::move(reply_ok), std::move(reply_err));
+                    cb(ctx);
+                } catch (...) {
+                    // 隔离服务端业务回调异常
+                }
+            };
+        sub_res = direct->RegisterMethod(impl_->service_name, method, std::move(direct_cb));
+    } else {
+        std::weak_ptr<ITransport> weak_transport = transport;
+        FrameHandler frame_cb = [weak_transport, cb = std::move(handler)](
+                                    const FrameView& frame) noexcept {
+            if (frame.header.type != FrameType::kRpcRequest ||
+                frame.payload.Size() < kReplyClientIdBytes) {
+                return;
+            }
+            const std::uint64_t reply_client_id =
+                axon::core::ReadLittleEndian64(frame.payload.First(kReplyClientIdBytes)).Value();
+            const axon::core::ConstByteSpan user_payload =
+                frame.payload.Subspan(kReplyClientIdBytes);
+            try {
+                RpcContext ctx(
+                    weak_transport, frame.header, user_payload,
+                    BuildRpcReplyTopic(reply_client_id));
+                cb(ctx);
+            } catch (...) {
+                // 隔离服务端业务回调异常
+            }
+        };
+        sub_res = transport->Subscribe(req_topic, std::move(frame_cb), impl_->qos.dispatch_mode);
+    }
+
     if (!sub_res.HasValue()) {
         return axon::core::Result<void>::Err(sub_res.Error());
     }
@@ -210,7 +264,11 @@ axon::core::Result<void> RpcServer::RegisterMethod(
     }
 
     if (!registered) {
-        (void)transport->Unsubscribe(token);
+        if (IDirectRpcTransport* direct = transport->AsDirectRpc(); direct != nullptr) {
+            (void)direct->UnregisterMethod(token);
+        } else {
+            (void)transport->Unsubscribe(token);
+        }
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
@@ -218,7 +276,12 @@ axon::core::Result<void> RpcServer::RegisterMethod(
 }
 
 axon::core::Result<void> RpcServer::UnregisterMethod(std::string_view method) noexcept {
-    if (impl_ == nullptr || impl_->transport == nullptr) {
+    if (impl_ == nullptr) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    auto transport = impl_->transport.lock();
+    if (transport == nullptr) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -239,7 +302,10 @@ axon::core::Result<void> RpcServer::UnregisterMethod(std::string_view method) no
         impl_->methods.erase(it);
     }
 
-    return impl_->transport->Unsubscribe(token);
+    if (IDirectRpcTransport* direct = transport->AsDirectRpc(); direct != nullptr) {
+        return direct->UnregisterMethod(token);
+    }
+    return transport->Unsubscribe(token);
 }
 
 void RpcServer::Stop() noexcept {
@@ -248,14 +314,14 @@ void RpcServer::Stop() noexcept {
     }
 
     std::vector<SubscriptionToken> tokens{};
-    ITransport* transport = nullptr;
+    std::shared_ptr<ITransport> transport{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
         if (impl_->state == EndpointState::kStopped) {
             return;
         }
         impl_->state = EndpointState::kStopping;
-        transport = impl_->transport;
+        transport = impl_->transport.lock();
         tokens.reserve(impl_->methods.size());
         for (const auto& kv : impl_->methods) {
             tokens.push_back(kv.second);
@@ -264,14 +330,19 @@ void RpcServer::Stop() noexcept {
     }
 
     if (transport != nullptr) {
+        IDirectRpcTransport* direct = transport->AsDirectRpc();
         for (const SubscriptionToken token : tokens) {
-            (void)transport->Unsubscribe(token);
+            if (direct != nullptr) {
+                (void)direct->UnregisterMethod(token);
+            } else {
+                (void)transport->Unsubscribe(token);
+            }
         }
     }
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
-        impl_->transport = nullptr;
+        impl_->transport.reset();
         impl_->state = EndpointState::kStopped;
     }
 }
@@ -287,8 +358,18 @@ EndpointState RpcServer::State() const noexcept {
     if (impl_ == nullptr) {
         return EndpointState::kStopped;
     }
-    axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
-    return impl_->state;
+    std::shared_ptr<ITransport> transport{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        if (impl_->state != EndpointState::kReady) {
+            return impl_->state;
+        }
+        transport = impl_->transport.lock();
+    }
+    if (transport == nullptr) {
+        return EndpointState::kStopped;
+    }
+    return transport->State();
 }
 
 // --- RpcClient ---
@@ -300,8 +381,8 @@ struct RpcClient::Impl {
         axon::io::TimerHandle timer_handle{};
     };
 
-    ITransport* transport{nullptr};
-    axon::io::EventLoop* loop{nullptr};
+    std::weak_ptr<ITransport> transport{};
+    std::weak_ptr<axon::io::EventLoop> loop{};
     std::shared_ptr<detail::RuntimeMetricsStore> metrics{};
     std::uint64_t client_id{0U};
     std::string reply_topic{};
@@ -338,8 +419,8 @@ struct RpcClient::Impl {
             return;
         }
 
-        if (loop != nullptr && call.timer_handle.Valid()) {
-            (void)loop->CancelTimer(call.timer_handle);
+        if (auto locked_loop = loop.lock(); locked_loop != nullptr && call.timer_handle.Valid()) {
+            (void)locked_loop->CancelTimer(call.timer_handle);
         }
 
         const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
@@ -413,7 +494,13 @@ axon::core::Result<void> RpcClient::AsyncCall(
     axon::core::ConstByteSpan request,
     axon::osal::Milliseconds timeout,
     RpcResponseCallback callback) noexcept {
-    if (impl_ == nullptr || impl_->transport == nullptr || impl_->loop == nullptr) {
+    if (impl_ == nullptr) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    auto transport = impl_->transport.lock();
+    auto loop = impl_->loop.lock();
+    if (transport == nullptr || loop == nullptr) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -421,6 +508,13 @@ axon::core::Result<void> RpcClient::AsyncCall(
         request.Size() > (kMaxFramePayloadSize - kReplyClientIdBytes)) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    if (IDirectRpcTransport* direct = transport->AsDirectRpc(); direct != nullptr) {
+        if (impl_->metrics != nullptr) {
+            impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
+        }
+        return direct->AsyncCall(service, method, request, timeout, std::move(callback));
     }
 
     std::string req_topic;
@@ -457,7 +551,7 @@ axon::core::Result<void> RpcClient::AsyncCall(
     }
 
     std::weak_ptr<Impl> weak_impl = impl_;
-    auto timer_res = impl_->loop->ScheduleOnce(
+    auto timer_res = loop->ScheduleOnce(
         std::chrono::duration_cast<axon::osal::Nanoseconds>(timeout),
         [weak_impl, correlation_id]() noexcept {
             if (auto locked = weak_impl.lock()) {
@@ -498,7 +592,7 @@ axon::core::Result<void> RpcClient::AsyncCall(
                 axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
                 impl_->pending_calls.erase(correlation_id);
             }
-            (void)impl_->loop->CancelTimer(timer_handle);
+            (void)loop->CancelTimer(timer_handle);
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
         }
@@ -525,7 +619,7 @@ axon::core::Result<void> RpcClient::AsyncCall(
         impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
     }
 
-    auto pub_res = impl_->transport->Publish(
+    auto pub_res = transport->Publish(
         req_topic, header, axon::core::ConstByteSpan(wire_ptr, wire_size));
     if (!pub_res.HasValue()) {
         // 同步发送失败：撤销挂起表与定时器，严格保证不触发异步回调（闭嘴原则）
@@ -533,7 +627,7 @@ axon::core::Result<void> RpcClient::AsyncCall(
             axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
             impl_->pending_calls.erase(correlation_id);
         }
-        (void)impl_->loop->CancelTimer(timer_handle);
+        (void)loop->CancelTimer(timer_handle);
         return axon::core::Result<void>::Err(pub_res.Error());
     }
 
@@ -603,8 +697,8 @@ void RpcClient::Stop() noexcept {
         return;
     }
 
-    ITransport* transport = nullptr;
-    axon::io::EventLoop* loop = nullptr;
+    std::shared_ptr<ITransport> transport{};
+    std::shared_ptr<axon::io::EventLoop> loop{};
     SubscriptionToken reply_token = kInvalidToken;
     std::vector<Impl::PendingCall> cancelled{};
 
@@ -614,8 +708,8 @@ void RpcClient::Stop() noexcept {
             return;
         }
         impl_->state = EndpointState::kStopping;
-        transport = impl_->transport;
-        loop = impl_->loop;
+        transport = impl_->transport.lock();
+        loop = impl_->loop.lock();
         reply_token = impl_->reply_token;
         impl_->reply_token = kInvalidToken;
 
@@ -643,8 +737,8 @@ void RpcClient::Stop() noexcept {
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
-        impl_->transport = nullptr;
-        impl_->loop = nullptr;
+        impl_->transport.reset();
+        impl_->loop.reset();
         impl_->state = EndpointState::kStopped;
     }
 }
@@ -653,8 +747,18 @@ EndpointState RpcClient::State() const noexcept {
     if (impl_ == nullptr) {
         return EndpointState::kStopped;
     }
-    axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
-    return impl_->state;
+    std::shared_ptr<ITransport> transport{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
+        if (impl_->state != EndpointState::kReady) {
+            return impl_->state;
+        }
+        transport = impl_->transport.lock();
+    }
+    if (transport == nullptr) {
+        return EndpointState::kStopped;
+    }
+    return transport->State();
 }
 
 const QosPolicy& RpcClient::Qos() const noexcept {
@@ -674,8 +778,9 @@ void RpcClient::RecordSerializeError() noexcept {
 // --- 内部工厂方法（供 CommRuntime 调用）---
 
 axon::core::Result<RpcServer> RpcServer::Create(
-    ITransport* transport, std::string_view service, const QosPolicy& qos) noexcept {
-    if (transport == nullptr || !transport->IsRunning()) {
+    std::weak_ptr<ITransport> transport, std::string_view service, const QosPolicy& qos) noexcept {
+    auto locked = transport.lock();
+    if (locked == nullptr || !locked->IsRunning()) {
         return axon::core::Result<RpcServer>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -685,7 +790,7 @@ axon::core::Result<RpcServer> RpcServer::Create(
     }
     try {
         auto impl = std::make_shared<RpcServer::Impl>();
-        impl->transport = transport;
+        impl->transport = std::move(transport);
         impl->service_name = std::string(service);
         impl->qos = qos;
         impl->state = EndpointState::kReady;
@@ -700,40 +805,45 @@ axon::core::Result<RpcServer> RpcServer::Create(
 }
 
 axon::core::Result<RpcClient> RpcClient::Create(
-    ITransport* transport,
-    axon::io::EventLoop* loop,
+    std::weak_ptr<ITransport> transport,
+    std::weak_ptr<axon::io::EventLoop> loop,
     std::shared_ptr<detail::RuntimeMetricsStore> metrics,
     std::uint64_t client_id,
     const QosPolicy& qos) noexcept {
-    if (transport == nullptr || !transport->IsRunning() || loop == nullptr || !loop->IsRunning()) {
+    auto locked_transport = transport.lock();
+    auto locked_loop = loop.lock();
+    if (locked_transport == nullptr || !locked_transport->IsRunning() || locked_loop == nullptr ||
+        !locked_loop->IsRunning()) {
         return axon::core::Result<RpcClient>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     try {
         auto impl = std::make_shared<RpcClient::Impl>();
-        impl->transport = transport;
-        impl->loop = loop;
+        impl->transport = std::move(transport);
+        impl->loop = std::move(loop);
         impl->metrics = std::move(metrics);
         impl->client_id = client_id;
         impl->reply_topic = BuildRpcReplyTopic(client_id);
         impl->qos = qos;
         impl->state = EndpointState::kStarting;
 
-        std::weak_ptr<RpcClient::Impl> weak_impl = impl;
-        auto sub_res = transport->Subscribe(
-            impl->reply_topic,
-            [weak_impl](const FrameView& frame) noexcept {
-                if (auto locked = weak_impl.lock()) {
-                    locked->OnReplyFrame(frame);
-                }
-            },
-            qos.dispatch_mode);
+        if (locked_transport->AsDirectRpc() == nullptr) {
+            std::weak_ptr<RpcClient::Impl> weak_impl = impl;
+            auto sub_res = locked_transport->Subscribe(
+                impl->reply_topic,
+                [weak_impl](const FrameView& frame) noexcept {
+                    if (auto locked = weak_impl.lock()) {
+                        locked->OnReplyFrame(frame);
+                    }
+                },
+                qos.dispatch_mode);
 
-        if (!sub_res.HasValue()) {
-            return axon::core::Result<RpcClient>::Err(sub_res.Error());
+            if (!sub_res.HasValue()) {
+                return axon::core::Result<RpcClient>::Err(sub_res.Error());
+            }
+            impl->reply_token = sub_res.Value();
         }
 
-        impl->reply_token = sub_res.Value();
         impl->state = EndpointState::kReady;
         return axon::core::Result<RpcClient>::Ok(RpcClient(std::move(impl)));
     } catch (const std::bad_alloc&) {

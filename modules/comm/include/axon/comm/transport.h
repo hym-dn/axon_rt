@@ -10,11 +10,16 @@
 #include <axon/core/non_copyable.h>
 #include <axon/core/result.h>
 #include <axon/core/span.h>
+#include <axon/osal/clock.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace axon::io {
 class EventLoop;
@@ -31,6 +36,155 @@ inline constexpr SubscriptionToken kInvalidToken = 0U;
 
 /// @brief 传输层帧接收回调签名。
 using FrameHandler = std::function<void(const FrameView& frame)>;
+
+/// @brief 传输层链路状态变更回调签名（用于向上层端点传导 `kReady`/`kDegraded`/`kStopped`）。
+using TransportStateCallback = std::function<void(EndpointState new_state)>;
+
+/**
+ * @brief 两阶段零拷贝发送借用缓冲（独占移动 RAII 句柄）。
+ *
+ * 调用方通过 `ITransport::LoanSendBuffer()` 借用可写缓冲区并原地完成序列化，随后交由
+ * `ITransport::CommitSendBuffer()` 原子发布；若因序列化失败等原因未提交即析构，
+ * 析构函数将自动触发 `on_abort_` 回滚/释放底层槽位，防止共享内存队列泄漏或卡死。
+ */
+class LoanedBuffer : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空借用缓冲。
+    LoanedBuffer() noexcept = default;
+
+    /**
+     * @brief 构造有效的借用缓冲（供 `ITransport` 具体后端内部调用）。
+     *
+     * @param payload 可写载荷字节视图。
+     * @param slot_token 后端内部槽位/票据标识。
+     * @param owner 可选的内存生命周期持有者（如托管堆缓冲或共享内存句柄）。
+     * @param on_abort 未提交即析构时触发的清理/回滚回调。
+     */
+    LoanedBuffer(axon::core::ByteSpan payload, std::uint64_t slot_token,
+                 std::shared_ptr<void> owner,
+                 std::function<void(std::uint64_t)> on_abort) noexcept
+        : payload_(payload),
+          slot_token_(slot_token),
+          owner_(std::move(owner)),
+          on_abort_(std::move(on_abort)) {}
+
+    /// @brief 移动构造函数，转移借用槽位所有权。
+    LoanedBuffer(LoanedBuffer&& other) noexcept
+        : payload_(other.payload_),
+          slot_token_(other.slot_token_),
+          owner_(std::move(other.owner_)),
+          on_abort_(std::move(other.on_abort_)),
+          valid_(other.valid_) {
+        other.payload_ = {};
+        other.slot_token_ = 0U;
+        other.on_abort_ = nullptr;
+        other.valid_ = false;
+    }
+
+    /// @brief 移动赋值运算符，先中止当前未提交借用再接管源对象。
+    LoanedBuffer& operator=(LoanedBuffer&& other) noexcept {
+        if (this != &other) {
+            Abort();
+            payload_ = other.payload_;
+            slot_token_ = other.slot_token_;
+            owner_ = std::move(other.owner_);
+            on_abort_ = std::move(other.on_abort_);
+            valid_ = other.valid_;
+            other.payload_ = {};
+            other.slot_token_ = 0U;
+            other.on_abort_ = nullptr;
+            other.valid_ = false;
+        }
+        return *this;
+    }
+
+    /// @brief 析构函数：若未提交则自动触发回滚。
+    ~LoanedBuffer() noexcept { Abort(); }
+
+    /// @brief 获取可写业务载荷视图。
+    [[nodiscard]] axon::core::ByteSpan PayloadSpan() noexcept { return payload_; }
+
+    /// @brief 获取只读业务载荷视图。
+    [[nodiscard]] axon::core::ConstByteSpan ConstPayloadSpan() const noexcept {
+        return axon::core::ConstByteSpan(payload_.Data(), payload_.Size());
+    }
+
+    /// @brief 获取借用缓冲区字节长度。
+    [[nodiscard]] std::size_t Size() const noexcept { return payload_.Size(); }
+
+    /// @brief 获取后端槽位/票据标识。
+    [[nodiscard]] std::uint64_t SlotToken() const noexcept { return slot_token_; }
+
+    /// @brief 查询借用缓冲是否有效（允许 0 字节载荷但已持有效句柄）。
+    [[nodiscard]] bool Valid() const noexcept { return valid_ || payload_.Data() != nullptr; }
+
+    /// @brief 标记本缓冲已提交，取消析构时的自动回滚（供 `CommitSendBuffer` 内部调用）。
+    void MarkCommitted() noexcept {
+        on_abort_ = nullptr;
+        payload_ = {};
+        slot_token_ = 0U;
+        valid_ = false;
+    }
+
+    /// @brief 显式放弃本次借用并释放底层槽位（幂等）。
+    void Abort() noexcept {
+        if (on_abort_) {
+            auto cb = std::move(on_abort_);
+            on_abort_ = nullptr;
+            cb(slot_token_);
+        }
+        payload_ = {};
+        slot_token_ = 0U;
+        owner_.reset();
+        valid_ = false;
+    }
+
+    /// @brief 创建代表 0 字节有效借用的辅助标记（供内部零载荷提交路径使用）。
+    void MarkValidZeroLength() noexcept { valid_ = true; }
+
+private:
+    axon::core::ByteSpan payload_{};
+    std::uint64_t slot_token_{0U};
+    std::shared_ptr<void> owner_{};
+    std::function<void(std::uint64_t)> on_abort_{};
+    bool valid_{false};
+};
+
+/**
+ * @brief 直连原生协议栈（`SOME/IP` / `FDBus` / `DDS`）的可选 RPC 扩展子接口。
+ *
+ * @note 采用能力查询模式：仅原生自带 RPC/SD 语义的 `kDirect` 后端实现本接口并通过
+ *       `ITransport::AsDirectRpc()` 暴露；`InProc` / `SHM` / `TCP` 等通用后端无需实现。
+ */
+class IDirectRpcTransport : private axon::core::NonMovable {
+public:
+    using DirectRpcHandler = std::function<void(
+        const FrameHeader& req_header,
+        axon::core::ConstByteSpan request_payload,
+        std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> reply_ok,
+        std::function<axon::core::Result<void>(axon::core::ErrorCode)> reply_err)>;
+
+    using DirectRpcCallback =
+        std::function<void(axon::core::Result<axon::core::ConstByteSpan> response)>;
+
+    virtual ~IDirectRpcTransport() noexcept = default;
+
+    /// @brief 在原生协议栈注册服务端方法。
+    [[nodiscard]] virtual axon::core::Result<SubscriptionToken> RegisterMethod(
+        std::string_view service, std::string_view method, DirectRpcHandler handler) noexcept = 0;
+
+    /// @brief 从原生协议栈注销服务端方法。
+    [[nodiscard]] virtual axon::core::Result<void> UnregisterMethod(
+        SubscriptionToken token) noexcept = 0;
+
+    /// @brief 经原生协议栈发起异步 RPC 调用。
+    [[nodiscard]] virtual axon::core::Result<void> AsyncCall(
+        std::string_view service,
+        std::string_view method,
+        axon::core::ConstByteSpan request,
+        axon::osal::Milliseconds timeout,
+        DirectRpcCallback callback) noexcept = 0;
+};
 
 /**
  * @brief 传输层统一插件抽象接口。
@@ -77,6 +231,22 @@ public:
     [[nodiscard]] virtual bool IsRunning() const noexcept = 0;
 
     /**
+     * @brief 查询传输后端当前生命周期状态（默认按 `IsRunning()` 映射，有状态后端可覆写返回 `kDegraded`）。
+     *
+     * @return 对应的 `EndpointState` 枚举值。
+     */
+    [[nodiscard]] virtual EndpointState State() const noexcept {
+        return IsRunning() ? EndpointState::kReady : EndpointState::kStopped;
+    }
+
+    /**
+     * @brief 注册传输链路状态变更回调（供 `CommRuntime` / 端点感知 `kReady`/`kDegraded`/`kStopped`）。
+     *
+     * @param listener 状态变更回调（传入空函数表示清除监听）。
+     */
+    virtual void SetStateListener(TransportStateCallback listener) noexcept { (void)listener; }
+
+    /**
      * @brief 向指定主题发布一帧通信数据。
      *
      * @param topic 目标主题名称，不能为空。
@@ -89,6 +259,68 @@ public:
         std::string_view topic,
         const FrameHeader& header,
         axon::core::ConstByteSpan payload) noexcept = 0;
+
+    /**
+     * @brief 两阶段零拷贝第一阶段：向传输后端借用指定长度的可写发送缓冲。
+     *
+     * @param payload_size 期望写入的业务载荷字节数（允许为 0）。
+     * @return 成功返回独占 `LoanedBuffer`；未运行返回 `kUnavailable`，超限返回 `kInvalidArgument`。
+     * @note 默认实现提供托管堆缓冲回退；`SHM` / `Iceoryx` 后端覆写为直接指向共享内存槽位。
+     */
+    [[nodiscard]] virtual axon::core::Result<LoanedBuffer> LoanSendBuffer(
+        std::size_t payload_size) noexcept {
+        if (!IsRunning()) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        if (payload_size > kMaxFramePayloadSize) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+        try {
+            auto storage = std::make_shared<std::vector<std::uint8_t>>(payload_size);
+            axon::core::ByteSpan span =
+                payload_size == 0U
+                    ? axon::core::ByteSpan{}
+                    : axon::core::ByteSpan(storage->data(), storage->size());
+            LoanedBuffer loaned(span, 0U, std::move(storage), nullptr);
+            if (payload_size == 0U) {
+                loaned.MarkValidZeroLength();
+            }
+            return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        } catch (...) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kInternalError));
+        }
+    }
+
+    /**
+     * @brief 两阶段零拷贝第二阶段：提交已填充完成的 `LoanedBuffer` 并发布到目标主题。
+     *
+     * @param topic 目标主题名称。
+     * @param header 通信帧头元数据（`payload_size` 应与实际载荷一致）。
+     * @param buffer 此前由 `LoanSendBuffer()` 借用的缓冲句柄。
+     * @return 成功返回 `Result<void>::Ok()`；失败返回对应 `ErrorCode`。
+     */
+    [[nodiscard]] virtual axon::core::Result<void> CommitSendBuffer(
+        std::string_view topic,
+        const FrameHeader& header,
+        LoanedBuffer&& buffer) noexcept {
+        const axon::core::ConstByteSpan payload = buffer.ConstPayloadSpan();
+        auto res = Publish(topic, header, payload);
+        buffer.MarkCommitted();
+        return res;
+    }
+
+    /**
+     * @brief 查询该传输后端是否支持直连原生 RPC 扩展能力（`kDirect` 模式）。
+     *
+     * @return 支持时返回非空 `IDirectRpcTransport*`，通用后端默认返回 `nullptr`。
+     */
+    [[nodiscard]] virtual IDirectRpcTransport* AsDirectRpc() noexcept { return nullptr; }
 
     /**
      * @brief 订阅指定主题，返回唯一退订句柄。
@@ -124,9 +356,11 @@ public:
  * @brief 创建传输后端实例时传入的上下文依赖。
  */
 struct TransportCreateContext {
-    const CommConfig* config{nullptr};     ///< 运行时总配置（非空）
-    axon::io::EventLoop* loop{nullptr};    ///< 托管事件循环（可为空，为空时回退内联派发）
-    axon::io::ThreadPool* pool{nullptr};   ///< 托管线程池（可为空）
+    const CommConfig* config{nullptr};              ///< 运行时总配置（非空）
+    const ShmTransportConfig* shm_config{nullptr};  ///< 可选 SHM 独立覆盖配置（为空时回退 config->shm）
+    TransportMode mode{TransportMode::kGeneral};    ///< 期望的传输工作模式
+    axon::io::EventLoop* loop{nullptr};             ///< 托管事件循环（可为空，为空时回退内联派发）
+    axon::io::ThreadPool* pool{nullptr};            ///< 托管线程池（可为空）
 };
 
 /**
@@ -176,6 +410,15 @@ public:
  * @return 成功返回 `std::unique_ptr<ITransport>`。
  */
 [[nodiscard]] axon::core::Result<std::unique_ptr<ITransport>> CreateInProcTransport(
+    const TransportCreateContext& ctx) noexcept;
+
+/**
+ * @brief 直接创建内置跨进程共享内存零拷贝传输后端 `ShmTransport` 实例。
+ *
+ * @param ctx 创建上下文（传入 `ShmTransportConfig`、`EventLoop` 与 `ThreadPool` 指针）。
+ * @return 成功返回 `std::unique_ptr<ITransport>`。
+ */
+[[nodiscard]] axon::core::Result<std::unique_ptr<ITransport>> CreateShmTransport(
     const TransportCreateContext& ctx) noexcept;
 
 }  // namespace axon::comm

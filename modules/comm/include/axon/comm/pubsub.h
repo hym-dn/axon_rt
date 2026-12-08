@@ -66,6 +66,22 @@ public:
     [[nodiscard]] axon::core::Result<void> Publish(
         axon::core::ConstByteSpan payload) noexcept;
 
+    /**
+     * @brief 两阶段零拷贝第一阶段：从底层传输后端借用指定长度的可写发送缓冲。
+     *
+     * @param payload_size 期望写入的业务载荷字节数。
+     * @return 成功返回 `LoanedBuffer`；未就绪或后端已停机返回 `kUnavailable`。
+     */
+    [[nodiscard]] axon::core::Result<LoanedBuffer> Loan(std::size_t payload_size) noexcept;
+
+    /**
+     * @brief 两阶段零拷贝第二阶段：提交已填充的 `LoanedBuffer` 并发布到绑定主题。
+     *
+     * @param buffer 此前由 `Loan()` 借用的缓冲句柄。
+     * @return 成功返回 `Result<void>::Ok()`；未就绪返回 `kUnavailable`。
+     */
+    [[nodiscard]] axon::core::Result<void> Commit(LoanedBuffer&& buffer) noexcept;
+
     /// @brief 显式停止发布者（幂等）。
     void Stop() noexcept;
 
@@ -73,12 +89,10 @@ public:
     [[nodiscard]] std::string_view Topic() const noexcept { return topic_; }
 
     /// @brief 获取当前端点状态。
-    [[nodiscard]] EndpointState State() const noexcept { return state_; }
+    [[nodiscard]] EndpointState State() const noexcept;
 
     /// @brief 查询发布者是否有效且处于就绪状态。
-    [[nodiscard]] bool IsReady() const noexcept {
-        return transport_ != nullptr && state_ == EndpointState::kReady;
-    }
+    [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
     /// @brief 获取当前配置的 QoS 策略。
     [[nodiscard]] const QosPolicy& Qos() const noexcept { return qos_; }
@@ -89,12 +103,12 @@ public:
 private:
     friend class CommRuntime;
 
-    Publisher(ITransport* transport,
+    Publisher(std::weak_ptr<ITransport> transport,
               std::shared_ptr<detail::RuntimeMetricsStore> metrics,
               std::string topic,
               QosPolicy qos) noexcept;
 
-    ITransport* transport_{nullptr};
+    std::weak_ptr<ITransport> transport_{};
     std::shared_ptr<detail::RuntimeMetricsStore> metrics_{};
     std::string topic_{};
     std::uint64_t topic_hash_{0U};
@@ -129,22 +143,19 @@ public:
     [[nodiscard]] std::string_view Topic() const noexcept { return topic_; }
 
     /// @brief 获取当前端点状态。
-    [[nodiscard]] EndpointState State() const noexcept { return state_; }
+    [[nodiscard]] EndpointState State() const noexcept;
 
     /// @brief 查询订阅者是否处于就绪状态。
-    [[nodiscard]] bool IsReady() const noexcept {
-        return transport_ != nullptr && token_ != kInvalidToken &&
-               state_ == EndpointState::kReady;
-    }
+    [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
 private:
     friend class CommRuntime;
 
-    Subscriber(ITransport* transport,
+    Subscriber(std::weak_ptr<ITransport> transport,
                std::string topic,
                SubscriptionToken token) noexcept;
 
-    ITransport* transport_{nullptr};
+    std::weak_ptr<ITransport> transport_{};
     std::string topic_{};
     SubscriptionToken token_{kInvalidToken};
     EndpointState state_{EndpointState::kStopped};
@@ -175,7 +186,7 @@ public:
     ~TypedPublisher() noexcept = default;
 
     /**
-     * @brief 将对象 `value` 按 QoS 配置的线格式序列化并发布。
+     * @brief 将对象 `value` 按 QoS 配置的线格式经两阶段零拷贝（Loan → SerializeTo → Commit）发布。
      *
      * @param value 待发布结构体或标量值。
      * @return 成功返回 `Result<void>::Ok()`；序列化或传输失败返回对应 `ErrorCode`。
@@ -194,38 +205,19 @@ public:
         }
 
         const std::size_t payload_size = size_res.Value();
-        constexpr std::size_t kStackBufferBytes = 4096U;
-        if (payload_size <= kStackBufferBytes) {
-            std::array<std::uint8_t, kStackBufferBytes> stack_buf{};
-            auto ser_res = axon::serde::SerializeTo(
-                value, axon::core::ByteSpan(stack_buf.data(), payload_size), codec);
-            if (!ser_res.HasValue()) {
-                publisher_.RecordSerializeError();
-                return axon::core::Result<void>::Err(ser_res.Error());
-            }
-            return publisher_.Publish(
-                axon::core::ConstByteSpan(stack_buf.data(), ser_res.Value()));
+        auto loan_res = publisher_.Loan(payload_size);
+        if (!loan_res.HasValue()) {
+            return axon::core::Result<void>::Err(loan_res.Error());
         }
 
-        try {
-            std::vector<std::uint8_t> heap_buf(payload_size);
-            auto ser_res = axon::serde::SerializeTo(
-                value, axon::core::ByteSpan(heap_buf.data(), heap_buf.size()), codec);
-            if (!ser_res.HasValue()) {
-                publisher_.RecordSerializeError();
-                return axon::core::Result<void>::Err(ser_res.Error());
-            }
-            return publisher_.Publish(
-                axon::core::ConstByteSpan(heap_buf.data(), ser_res.Value()));
-        } catch (const std::bad_alloc&) {
+        LoanedBuffer loaned = std::move(loan_res.Value());
+        auto ser_res = axon::serde::SerializeTo(value, loaned.PayloadSpan(), codec);
+        if (!ser_res.HasValue()) {
             publisher_.RecordSerializeError();
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-        } catch (...) {
-            publisher_.RecordSerializeError();
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kInternalError));
+            // loaned 离开作用域自动 Abort 回滚槽位
+            return axon::core::Result<void>::Err(ser_res.Error());
         }
+        return publisher_.Commit(std::move(loaned));
     }
 
     /// @brief 显式停止发布者。

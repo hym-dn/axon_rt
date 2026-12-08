@@ -6,6 +6,7 @@
 #include <axon/comm/transport.h>
 #include <axon/comm/types.h>
 #include <axon/osal/clock.h>
+#include <axon/osal/process.h>
 #include <axon/osal/sync.h>
 #include <axon/serde/reflect.h>
 
@@ -440,6 +441,171 @@ void TestCommMonitorPeriodicSnapshot() {
     runtime.Stop();
 }
 
+void TestMultiTransportAndLifetimeSafety() {
+    axon::comm::CommConfig cfg{};
+    cfg.default_transport = axon::comm::TransportKind::kInProc;
+    axon::comm::TransportEntryConfig shm_entry{};
+    shm_entry.name = "shm_fast";
+    shm_entry.kind = axon::comm::TransportKind::kShm;
+    shm_entry.shm.channel_name =
+        "axon_ut_multi_" + std::to_string(axon::osal::CurrentPid());
+    shm_entry.shm.slot_count = 16U;
+    shm_entry.shm.max_payload_bytes = 8192U;
+    shm_entry.shm.unlink_on_stop = true;
+    cfg.extra_transports.push_back(shm_entry);
+
+    axon::comm::Publisher surviving_pub{};
+    axon::comm::Subscriber surviving_sub{};
+    axon::comm::RpcClient surviving_cli{};
+    axon::comm::CommMonitor surviving_mon{};
+    std::atomic<bool> saw_stopped_state{false};
+
+    {
+        axon::comm::CommRuntime runtime{};
+        AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+        AXON_EXPECT(runtime
+                        .SetTransportStateListener(
+                            "shm_fast",
+                            [&](axon::comm::EndpointState st) {
+                                if (st == axon::comm::EndpointState::kStopped) {
+                                    saw_stopped_state.store(true, std::memory_order_relaxed);
+                                }
+                            })
+                        .HasValue());
+
+        axon::comm::QosPolicy shm_qos{};
+        shm_qos.transport_name = "shm_fast";
+
+        axon::osal::Mutex mu{};
+        axon::osal::ConditionVariable cv{};
+        bool got_shm = false;
+        std::size_t got_size = 0U;
+
+        auto sub_res = runtime.CreateSubscriber(
+            "sensor/lidar",
+            [&](const axon::comm::FrameView& frame) {
+                axon::osal::LockGuard<axon::osal::Mutex> guard(mu);
+                got_shm = true;
+                got_size = frame.payload.Size();
+                cv.NotifyAll();
+            },
+            shm_qos);
+        AXON_EXPECT(sub_res.HasValue());
+        surviving_sub = std::move(sub_res.Value());
+
+        auto pub_res = runtime.CreatePublisher("sensor/lidar", shm_qos);
+        AXON_EXPECT(pub_res.HasValue());
+        surviving_pub = std::move(pub_res.Value());
+
+        // 测试 Loan 后未 Commit（Abort）生成墓碑帧，不阻塞后续帧
+        {
+            auto aborted_loan = surviving_pub.Loan(64U);
+            AXON_EXPECT(aborted_loan.HasValue());
+        }
+
+        // 测试两阶段零拷贝 Loan -> 写入 -> Commit
+        auto loan_res = surviving_pub.Loan(128U);
+        AXON_EXPECT(loan_res.HasValue());
+        auto loaned = std::move(loan_res.Value());
+        std::memset(loaned.PayloadSpan().Data(), 0x5A, 128U);
+        AXON_EXPECT(surviving_pub.Commit(std::move(loaned)).HasValue());
+
+        {
+            axon::osal::UniqueLock lock(mu);
+            const bool ok = cv.WaitFor(lock, axon::osal::Milliseconds(1000), [&]() noexcept {
+                return got_shm;
+            });
+            AXON_EXPECT(ok);
+            AXON_EXPECT(got_size == 128U);
+        }
+
+        // 验证单后端指标与默认后端隔离
+        auto shm_metrics = runtime.SnapshotTransportMetrics("shm_fast");
+        auto def_metrics = runtime.SnapshotTransportMetrics("");
+        AXON_EXPECT(shm_metrics.HasValue());
+        AXON_EXPECT(def_metrics.HasValue());
+        AXON_EXPECT(shm_metrics.Value().tx_frames == 1U);
+        AXON_EXPECT(shm_metrics.Value().rx_frames == 1U);
+        AXON_EXPECT(def_metrics.Value().tx_frames == 0U);
+
+        auto cli_res = runtime.CreateRpcClient();
+        AXON_EXPECT(cli_res.HasValue());
+        surviving_cli = std::move(cli_res.Value());
+
+        auto mon_res = runtime.CreateMonitor();
+        AXON_EXPECT(mon_res.HasValue());
+        surviving_mon = std::move(mon_res.Value());
+
+        // 故意先销毁 runtime，测试端点弱引用防悬垂保护
+    }
+
+    AXON_EXPECT(saw_stopped_state.load(std::memory_order_relaxed));
+    AXON_EXPECT(surviving_pub.State() == axon::comm::EndpointState::kStopped);
+    AXON_EXPECT(surviving_sub.State() == axon::comm::EndpointState::kStopped);
+    AXON_EXPECT(surviving_cli.State() == axon::comm::EndpointState::kStopped);
+
+    const std::array<std::uint8_t, 4U> dummy{1U, 2U, 3U, 4U};
+    auto pub_after_stop =
+        surviving_pub.Publish(axon::core::ConstByteSpan(dummy.data(), dummy.size()));
+    AXON_EXPECT(!pub_after_stop.HasValue());
+    AXON_EXPECT(pub_after_stop.Error().code == axon::core::StatusCode::kUnavailable);
+}
+
+void TestShmTwoRuntimesAndLargeTypedRpc() {
+    const std::string shm_name =
+        "axon_ut_shm_rpc_" + std::to_string(axon::osal::CurrentPid());
+
+    axon::comm::CommConfig cfg{};
+    cfg.default_transport = axon::comm::TransportKind::kShm;
+    cfg.shm.channel_name = shm_name;
+    cfg.shm.slot_count = 32U;
+    cfg.shm.max_payload_bytes = 16384U;
+    cfg.shm.unlink_on_stop = true;
+
+    axon::comm::CommRuntime server_rt{};
+    axon::comm::CommRuntime client_rt{};
+    AXON_EXPECT(server_rt.Start(cfg).HasValue());
+
+    axon::comm::CommConfig cli_cfg = cfg;
+    cli_cfg.shm.unlink_on_stop = false;
+    AXON_EXPECT(client_rt.Start(cli_cfg).HasValue());
+
+    // 测试超过 4KB 的强类型 RPC 响应（验证 TypedCall 无 4KB 硬上限）
+    auto srv_res = server_rt.CreateRpcServer("BulkService");
+    AXON_EXPECT(srv_res.HasValue());
+    AXON_EXPECT(srv_res.Value()
+                    .RegisterMethod("GetBlob", [](axon::comm::RpcContext& ctx) {
+                        std::string blob(6000U, 'A');
+                        std::vector<std::uint8_t> buf(6100U);
+                        const auto codec = axon::serde::CodecConfig::CompactBinary();
+                        auto ser = axon::serde::SerializeTo(
+                            blob, axon::core::ByteSpan(buf.data(), buf.size()), codec);
+                        if (ser.HasValue()) {
+                            (void)ctx.Reply(axon::core::ConstByteSpan(buf.data(), ser.Value()));
+                        }
+                    })
+                    .HasValue());
+
+    auto cli_res = client_rt.CreateRpcClient();
+    AXON_EXPECT(cli_res.HasValue());
+
+    const std::uint32_t req_id = 42U;
+    auto resp = cli_res.Value().TypedCall<std::uint32_t, std::string>(
+        "BulkService", "GetBlob", req_id, axon::osal::Milliseconds(1000));
+    AXON_EXPECT(resp.HasValue());
+    if (resp.HasValue()) {
+        AXON_EXPECT(resp.Value().size() == 6000U);
+        AXON_EXPECT(resp.Value()[0] == 'A');
+        AXON_EXPECT(resp.Value()[5999] == 'A');
+    }
+
+    cli_res.Value().Stop();
+    srv_res.Value().Stop();
+    client_rt.Stop();
+    server_rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -448,6 +614,8 @@ int main() {
     TestTypedPubSubWithSerde();
     TestRpcSyncAsyncTimeoutAndErrors();
     TestCommMonitorPeriodicSnapshot();
+    TestMultiTransportAndLifetimeSafety();
+    TestShmTwoRuntimesAndLargeTypedRpc();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

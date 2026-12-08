@@ -9,16 +9,18 @@
 
 ## 1. 设计目标与职责边界
 
-`axon::comm` 是 AxonRT 的统一通信枢纽，承上衔接 `axon::soa`（Proxy / Skeleton / ServiceManager）与平台服务（`log`、`datacollect`、`iam`、`tsync`、`vm`），启下屏蔽进程内、共享内存及网络传输协议差异。
+`axon::comm` 是 AxonRT 的统一通信枢纽，面向量产级车载域控（Linux / QNX）设计，承上衔接 `axon::soa`（Proxy / Skeleton / ServiceManager）与平台服务（`log`、`datacollect`、`iam`、`tsync`、`vm`），启下屏蔽进程内、共享内存及网络传输协议差异。
 
 核心设计原则：
-1. **业务代码与传输协议完全解耦**：对上提供统一的 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`），对下通过可插拔 `ITransport` 插件接口隔离具体传输实现；切换 `InProc` / `SHM` / 未来网络后端时上层业务代码零改动。
-2. **与 `axon::serde` 两阶段零拷贝衔接**：发送路径通过 `SizingWriter` 预计算精确载荷长度 → 向 `ITransport` 申请发送槽位/缓冲 → 通过 `BufferWriter` 原地写入，消除多余中间拷贝与热路径隐式堆分配。
-3. **无异常与确定性生命周期**：全部公开 API 标记 `[[nodiscard]]` 与 `noexcept`，统一返回 `axon::core::Result<T, ErrorCode>`；遵守**“闭嘴原则”**（同步调用返回错误时绝不触发异步回调；`Stop()` / 析构返回后保证不再触发任何回调）。
+1. **多传输共存与业务解耦**：对上提供统一的 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`），`CommRuntime` 内部支持**同时挂载多个命名 `ITransport` 实例**并按 `QosPolicy::transport_name` 路由（例如同一进程内高频数据走 `SHM`、跨板服务走 `SOME/IP`），业务代码零改动。
+2. **与 `axon::serde` 两阶段零拷贝衔接**：发送路径通过 `SizingWriter` 预计算精确载荷长度 → `ITransport::LoanSendBuffer` 借用目标槽位/缓冲（`LoanedBuffer` RAII 句柄，未提交自动回滚防泄漏）→ `BufferWriter` 原地写入 → `ITransport::CommitSendBuffer` 原子发布。
+3. **无异常、确定性生命周期与防悬垂**：全部公开 API 标记 `[[nodiscard]]` 与 `noexcept`，统一返回 `axon::core::Result<T, ErrorCode>`；端点通过弱引用（`std::weak_ptr`）绑定底层传输与事件循环，即使业务侧析构顺序晚于 `CommRuntime::Stop()` 也不会发生悬垂解引用；严格遵守**“闭嘴原则”**（同步调用返回错误时绝不触发异步回调；`Stop()` / 析构返回后保证不再触发任何回调）。
 4. **跨平台零系统头泄漏**：所有线程、同步原语与共享内存操作均通过 `axon::osal` 与 `axon::io` 完成，`modules/comm/` 内部禁止直接出现 `#ifdef _WIN32` / `#ifdef __QNX__` 或原生系统调用。
-5. **渐进式后端扩展与双模式演进**：
-   - 支持 **`General`（通用封装模式）** 与 **`Direct`（协议栈直连模式）** 两种传输工作模式：内置后端（`InProc` / `SHM` / `TCP` / `ZeroMQ`）走 `General` 统一 `FrameHeader` 封装；未来接入原生自带服务发现与路由的协议栈（`SOME/IP` / `FDBus` / `DDS`）时走 `Direct` 模式，绕过冗余帧头以获得最低延迟。
-   - 按阶段增量引入后端：Phase 2.2a 落地零三方依赖的 **`InProc` + `SHM`**；Phase 2.2b 补齐 **`TCP` + 可选 `ZeroMQ`**；Phase 3 后期配合 `axon::soa` 接入 **`SOME/IP`（`vsomeip3`）** 与可选 **`FDBus`**（座舱/跨 OS 服务总线）；Phase 5 按需接入 **`Iceoryx`** 与 **`DDS`（Fast-DDS）**。全部三方后端通过 `conanfile.py` 的 `options` 开关隔离。
+5. **能力分层与双模式演进**：
+   - `ITransport` 提供基础主题收发、**两阶段零拷贝（`LoanSendBuffer`/`CommitSendBuffer`）**与**链路状态变更回调（`SetStateListener`）**；
+   - 支持 **`General`（通用封装模式）** 与 **`Direct`（协议栈直连模式）**：内置后端（`InProc` / `SHM` / `TCP` / `ZeroMQ`）走 `General` 统一 `FrameHeader` 封装；未来原生自带 RPC 与服务发现的协议栈（`SOME/IP` / `FDBus` / `DDS`）通过可选能力子接口 **`IDirectRpcTransport`**（`ITransport::AsDirectRpc()`）接入，绕过冗余帧头获得最低延迟。
+   - 在 `FrameHeader::flags` 与 `FrameView` 预留车规 **E2E 保护状态（`E2ECheckStatus`）**、大帧分片标志与压缩标志，支持按 QoS 零开销开关。
+   - 按阶段增量引入后端：Phase 2.2a 落地零三方依赖的 **`InProc` + `SHM`**；Phase 2.2b 补齐 **`TCP`（含连接式 `IStreamTransport`）+ 可选 `ZeroMQ`**；Phase 3 后期配合 `axon::soa` 接入 **`SOME/IP`（`vsomeip3`）** 与可选 **`FDBus`**；Phase 5 按需接入 **`Iceoryx`** 与 **`DDS`（Fast-DDS）**。全部三方后端通过 `conanfile.py` 的 `options` 开关隔离。
 
 ---
 
@@ -209,53 +211,22 @@ struct CommMetrics {
 }  // namespace axon::comm
 ```
 
-### 4.2 可插拔传输接口（`transport.h`）
+### 4.2 可插拔传输接口与能力分层（`transport.h`）
 
-```cpp
-namespace axon::comm {
-
-using SubscriptionToken = std::uint64_t;
-inline constexpr SubscriptionToken kInvalidToken = 0U;
-
-struct FrameView {
-    FrameHeader header{};
-    axon::core::ConstByteSpan payload{};
-};
-
-using FrameHandler = std::function<void(const FrameView& frame)>;
-
-class ITransport : private axon::core::NonMovable {
-public:
-    virtual ~ITransport() noexcept = default;
-
-    [[nodiscard]] virtual TransportKind Kind() const noexcept = 0;
-    [[nodiscard]] virtual axon::core::Result<void> Start() noexcept = 0;
-    virtual void Stop() noexcept = 0;
-    [[nodiscard]] virtual bool IsRunning() const noexcept = 0;
-
-    /// @brief 向指定主题发布一帧原始载荷（零拷贝两阶段或直接发送）。
-    [[nodiscard]] virtual axon::core::Result<void> Publish(
-        std::string_view topic,
-        const FrameHeader& header,
-        axon::core::ConstByteSpan payload) noexcept = 0;
-
-    /// @brief 订阅指定主题，返回唯一退订句柄。
-    [[nodiscard]] virtual axon::core::Result<SubscriptionToken> Subscribe(
-        std::string_view topic,
-        FrameHandler handler) noexcept = 0;
-
-    /// @brief 退订指定句柄（同步保证返回后不再触发该回调）。
-    [[nodiscard]] virtual axon::core::Result<void> Unsubscribe(
-        SubscriptionToken token) noexcept = 0;
-
-    /// @brief 获取传输层实时统计快照。
-    [[nodiscard]] virtual CommMetrics SnapshotMetrics() const noexcept = 0;
-};
-
-}  // namespace axon::comm
-```
-
-> **设计说明**：RPC 的请求（`kRpcRequest`）与响应（`kRpcResponse` / `kRpcError`）默认复用 `ITransport` 的命名通道约定（例如请求通道 `rpc/req/<service>/<method>`、响应通道 `rpc/rep/<client_id>`），从而使 `InProc` 与 `SHM` 等任何仅支持主题收发的底层后端都能**天然同时支持 Pub/Sub 与 RPC**；对于原生自带 RPC 语义的外部协议栈（如 SOME/IP），可在 `ITransport` 派生扩展或适配器中直接映射到原生 Method 通道。
+- **`LoanedBuffer`**（独占移动 RAII 句柄）：持有可写 `ByteSpan PayloadSpan()` 与内部槽位令牌；若调用方在 `CommitSendBuffer` 前提前析构（例如序列化失败），析构函数自动触发回滚/释放（在 `SHM` 后端中提交空 `kHeartbeat` 墓碑帧以防止环形队列阻塞读端）。
+- **`ITransport`**（所有传输后端的基础接口）：
+  - `Kind()` / `Mode()` / `State()` / `IsRunning()`
+  - `Start()` / `Stop()`
+  - `SetStateListener(TransportStateCallback)`（链路状态变更通知，支撑上层 `kReady ↔ kDegraded` 透明自愈）
+  - `Publish(topic, header, payload)`
+  - `LoanSendBuffer(payload_size) -> Result<LoanedBuffer>`（默认提供受控托管缓冲实现，`SHM` / `Iceoryx` 覆写为真实共享内存槽位零拷贝）
+  - `CommitSendBuffer(topic, header, LoanedBuffer&&)`
+  - `Subscribe(topic, handler, dispatch_mode) -> Result<SubscriptionToken>`
+  - `Unsubscribe(token)`（同步等待在途回调排空，满足闭嘴原则）
+  - `SnapshotMetrics() -> CommMetrics`
+  - `AsDirectRpc() -> IDirectRpcTransport*`（默认返回 `nullptr`；原生 RPC 协议栈覆写返回自身）
+- **`IDirectRpcTransport`**（面向 `SOME/IP` / `FDBus` / `DDS` 的可选原生 RPC 能力子接口）：
+  - 提供 `RegisterMethod` / `UnregisterMethod` / `AsyncCall`；当 `ITransport::AsDirectRpc()` 非空时，`RpcServer` / `RpcClient` 自动走原生直连路径，否则透明走 `General` 主题通道（`axon/rpc/req/<service>/<method>` 与 `axon/rpc/rep/<client_id>`，其中 `client_id` 融合 `CurrentPid()` 确保跨进程全局唯一）。
 
 ### 4.3 Pub/Sub 接口（`pubsub.h`）
 
@@ -310,14 +281,15 @@ public:
 
 ### 4.5 统一运行时门面（`runtime.h`）与监控（`monitor.h`）
 
-- **`CommRuntime`**（不可拷贝、不可移动，统一托管 `EventLoop`、`ThreadPool` 与 `ITransport` 实例）：
-  - `[[nodiscard]] axon::core::Result<void> Start(const CommConfig& config) noexcept;`
-  - `void Stop() noexcept;`（严格按反序停机：先停接收与业务端点 → 排空 `EventLoop`/`ThreadPool` → 停 `ITransport`）
-  - `[[nodiscard]] axon::core::Result<Publisher> CreatePublisher(std::string_view topic, const QosPolicy& qos = {}) noexcept;`
+- **`CommRuntime`**（不可拷贝、不可移动，统一托管 `EventLoop`、`ThreadPool` 与多个命名 `ITransport` 实例）：
+  - `[[nodiscard]] axon::core::Result<void> Start(const CommConfig& config) noexcept;`（按 `config.default_transport` 创建 `"default"` 后端，并按 `config.extra_transports` 装配额外命名后端）
+  - `[[nodiscard]] axon::core::Result<void> AddTransport(std::string_view name, TransportKind kind, const ShmTransportConfig* shm_override = nullptr) noexcept;`（运行期动态挂载额外命名传输后端）
+  - `void Stop() noexcept;`（严格按反序停机：先停全部 `ITransport` → 排空 `ThreadPool` → 停 `EventLoop`）
+  - `[[nodiscard]] axon::core::Result<Publisher> CreatePublisher(std::string_view topic, const QosPolicy& qos = {}) noexcept;`（按 `qos.transport_name` 路由到对应后端，空串走 `"default"`）
   - `[[nodiscard]] axon::core::Result<Subscriber> CreateSubscriber(std::string_view topic, MessageCallback callback, const QosPolicy& qos = {}) noexcept;`
   - `[[nodiscard]] axon::core::Result<RpcServer> CreateRpcServer(std::string_view service, const QosPolicy& qos = {}) noexcept;`
-  - `[[nodiscard]] axon::core::Result<RpcClient> CreateRpcClient(const QosPolicy& qos = {}) noexcept;`
-  - `[[nodiscard]] CommMetrics SnapshotMetrics() const noexcept;`
+  - `[[nodiscard]] axon::core::Result<RpcClient> CreateRpcClient(const QosPolicy& qos = {}) noexcept;`（`client_id` 融合 `CurrentPid()` 高 32 位 + 进程内递增序号，保证跨进程共享总线无冲突；`TypedCall` 直接基于 `AsyncCall` 反序列化，无 4KB 响应上限）
+  - `[[nodiscard]] CommMetrics SnapshotMetrics() const noexcept;`（全局聚合指标）与 `[[nodiscard]] axon::core::Result<CommMetrics> SnapshotTransportMetrics(std::string_view name) const noexcept;`（单后端指标）
 - **`CommMonitor`**：
   - `[[nodiscard]] axon::core::Result<void> Start(axon::osal::Milliseconds period, MonitorCallback callback) noexcept;`
   - `void Stop() noexcept;`
@@ -335,30 +307,35 @@ public:
 
 ### 5.2 `ShmTransport`（跨进程共享内存零拷贝后端）
 
-- **定位**：同机多进程高频通信与零拷贝 IPC 底座，完全基于 [shared_memory.h](file:///d:/Work/h303/middle-ware/axon_rt/modules/core/osal/include/axon/osal/shared_memory.h) 实现。
+- **定位**：同机多进程高频通信与零拷贝 IPC 底座，完全基于 `axon::osal::SharedMemory` 实现，支持**多写多读（N Writers / M Readers）**并发广播与跨进程 RPC。
 - **共享内存内存布局**（单段连续映射，64 字节缓存行对齐）：
 
 ```text
 +-------------------------------------------------------------------+
 | ShmControlBlock (128B, alignas(64))                               |
-|  - magic (0x4158534D "AXSM") / version (1)                        |
-|  - slot_count (2^k) / slot_stride / max_payload_bytes             |
+|  - atomic<uint64_t> init_state (0=未初始化, 1=初始化中, 2=就绪)    |
+|  - uint32_t magic (0x4158534D "AXSM") / version (1)               |
+|  - uint32_t slot_count (2^k) / slot_stride / max_payload_bytes    |
 |  - atomic<uint64_t> write_seq (全局单调递增写序号)                 |
-|  - atomic<uint64_t> writer_heartbeat_ns / writer_pid              |
+|  - atomic<uint64_t> writer_heartbeat_ns                           |
 +-------------------------------------------------------------------+
 | Slot[0] (alignas(64))                                             |
 |  - atomic<uint64_t> seq (偶数=稳定可读，奇数=正在写入，Seqlock)    |
-|  - FrameHeader (40B)                                              |
+|  - uint8_t header_bytes[40] (规范小端编码 FrameHeader + CRC32)    |
 |  - uint8_t payload[max_payload_bytes]                             |
 +-------------------------------------------------------------------+
 | Slot[1] ... Slot[slot_count - 1]                                  |
 +-------------------------------------------------------------------+
 ```
 
-- **无锁并发读写协议（1 Writer / N Readers 广播模型）**：
-  1. **写端**：通过 `write_seq.fetch_add(1, acq_rel)` 获取单调递增序号 `s`，定位槽位 `idx = s & (slot_count - 1)`；先将 `slot.seq` 置为 `2*s + 1`（奇数，标记写入中，release 语义），写入 `FrameHeader` 与载荷后，再将 `slot.seq` 置为 `2*s + 2`（偶数，release 语义）完成提交。
-  2. **读端**：每个订阅进程维护本地游标 `next_seq`（初始化为当前 `write_seq`）；轮询检查 `slot.seq.load(acquire)`：
-     - 若 `seq == 2*next_seq + 2`，读取 `FrameHeader` 与载荷后再次校验 `slot.seq.load(acquire)` 未变化（防写端套圈覆盖），成功则派发回调并递增 `next_seq`。
+- **两阶段零拷贝无锁并发读写协议**：
+  1. **首次打开安全初始化**：多进程同时打开同一共享内存段时，通过 `init_state` 原子 CAS（`0 -> 1`）选出唯一初始化者写入魔数、槽位参数后以 `release` 置为 `2`；其余进程短暂自旋等待 `init_state == 2` 并校验参数一致性。
+  2. **写端（`LoanSendBuffer` + `CommitSendBuffer`）**：
+     - `LoanSendBuffer(size)` 通过 `write_seq.fetch_add(1, acq_rel)` 获取单调递增票据 `s`，定位槽位 `idx = s & (slot_count - 1)`，将 `slot.seq` 置为 `2*s + 1`（奇数，release），直接返回指向 `slot.payload` 的 `LoanedBuffer`；
+     - `CommitSendBuffer` 将 `FrameHeader` 规范小端编码（含 `endpoint_hash` 与 CRC32）写入 `slot.header_bytes`，最后将 `slot.seq` 置为 `2*s + 2`（偶数，release）完成发布；
+     - 若调用方未提交即析构 `LoanedBuffer`（如序列化失败），析构回调自动写入空 `kHeartbeat` 墓碑帧并置 `2*s + 2`，避免读端卡死。
+  3. **读端（按 `endpoint_hash` 路由）**：后台轮询线程维护本地游标 `next_seq`（初始化为当前 `write_seq`）：
+     - 若 `slot.seq.load(acquire) == 2*next_seq + 2`，拷贝帧头与载荷到复用接收缓冲后再次校验 `slot.seq.load(acquire)` 未变化（防写端套圈覆盖），经 `DecodeFrameHeader` 验签后跳过 `kHeartbeat`，按 `header.endpoint_hash` 匹配本地订阅者派发。
      - 若检测到写端超前超过 `slot_count`（慢读者被套圈），递增 `dropped_frames` 并将 `next_seq` 快进至最新可读窗口，保证读端永不死锁。
 - **跨进程唤醒与 OSAL 缺口处理**：
   - **首期默认方案**：后台接收线程采用**自适应退避策略**（先自旋 `spin_iterations` 次 → `std::this_thread::yield()` → 空闲时 `axon::osal::SleepFor(Microseconds(poll_sleep_us))`），无需新增任何 OSAL 原语即可在 Windows / Linux / QNX 稳定运行。

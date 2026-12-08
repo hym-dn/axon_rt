@@ -1,0 +1,3 @@
+add_executable(axon_shm_ipc_test test_shm_cross_process.cpp)
+target_link_libraries(axon_shm_ipc_test PRIVATE axon::comm)
+add_test(NAME axon_shm_ipc_test COMMAND axon_shm_ipc_test)

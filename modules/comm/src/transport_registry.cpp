@@ -28,6 +28,8 @@ void EnsureBuiltinsLocked(RegistryState& state) noexcept {
     try {
         state.creators[TransportKind::kInProc] =
             [](const TransportCreateContext& ctx) { return CreateInProcTransport(ctx); };
+        state.creators[TransportKind::kShm] =
+            [](const TransportCreateContext& ctx) { return CreateShmTransport(ctx); };
         state.builtins_initialized = true;
     } catch (...) {
         // 注册内置后端失败时保持未初始化状态，下次重试

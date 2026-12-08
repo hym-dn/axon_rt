@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace axon::comm {
 
@@ -99,15 +100,49 @@ struct IoRuntimeConfig {
 };
 
 /**
+ * @brief 车规 E2E（端到端）保护校验状态（对齐 AUTOSAR E2E Profile 状态语义）。
+ */
+enum class E2ECheckStatus : std::uint8_t {
+    kOk = 0U,             ///< 校验通过（CRC 与 Counter 均正常，或未启用 E2E）
+    kRepeated = 1U,       ///< 收到重复 Counter 帧
+    kWrongSequence = 2U,  ///< Counter 跳变超过允许阈值
+    kError = 3U,          ///< CRC / DataID / 长度校验失败
+    kNotAvailable = 4U,   ///< 尚未收到有效数据
+    kNoNewData = 5U,      ///< 本周期无新数据到达
+    kInitial = 6U,        ///< 初始化后的首帧（仅 CRC 通过，尚无法校验 Counter 连续性）
+};
+
+/**
+ * @brief 端点级可选 E2E 端到端保护配置（关闭时热路径零开销）。
+ */
+struct E2EConfig {
+    bool enabled{false};                 ///< 是否启用 E2E 校验与保护
+    std::uint32_t data_id{0U};           ///< 信号/消息唯一 DataID
+    std::uint8_t max_delta_counter{1U};  ///< 允许的最大 Alive Counter 跳变步长
+};
+
+/**
+ * @brief 命名传输后端实例配置（用于在单个 `CommRuntime` 内同时挂载多种后端）。
+ */
+struct TransportEntryConfig {
+    std::string name{};                           ///< 传输实例逻辑名（如 "shm_fast"）
+    TransportKind kind{TransportKind::kInProc};   ///< 后端类型
+    TransportMode mode{TransportMode::kGeneral};  ///< 工作模式
+    ShmTransportConfig shm{};                     ///< 当 kind == kShm 时生效的配置
+};
+
+/**
  * @brief `CommRuntime` 启动总配置。
  */
 struct CommConfig {
-    std::string node_name{"axon_node"};                       ///< 节点逻辑名称
-    TransportKind default_transport{TransportKind::kInProc};  ///< 默认传输后端类型
-    TransportMode transport_mode{TransportMode::kGeneral};    ///< 传输工作模式
+    std::string node_name{"axon_node"};  ///< 节点逻辑名称
+    TransportKind default_transport{
+        TransportKind::kInProc};  ///< 默认传输后端类型（注册为 "default"）
+    TransportMode transport_mode{TransportMode::kGeneral};    ///< 默认传输工作模式
     DispatchMode default_dispatch{DispatchMode::kEventLoop};  ///< 默认回调派发模式
     IoRuntimeConfig io{};                                     ///< IO 事件循环与线程池配置
-    ShmTransportConfig shm{};                                 ///< 共享内存后端配置
+    ShmTransportConfig shm{};                                 ///< 默认共享内存后端配置
+    std::vector<TransportEntryConfig> extra_transports{};     ///< 额外挂载的命名传输后端列表
 };
 
 /**
@@ -153,8 +188,10 @@ struct QosPolicy {
     std::uint32_t lifespan_ms{0U};  ///< 数据有效期上限（0 表示不限）
     axon::serde::CodecConfig codec{axon::serde::CodecConfig::CompactBinary()};  ///< 默认线格式
     std::size_t max_pending_rpc{256U};  ///< 单 RpcClient 最大并发在途请求数
-    std::string transport_profile{};  ///< 可选后端专属配置 Profile 名称（如 DDS XML Profile /
-                                      ///< SOME/IP 实例配置名）
+    std::string transport_name{};       ///< 目标传输实例名（空串表示使用默认传输 "default"）
+    E2EConfig e2e{};                    ///< 可选 E2E 端到端保护配置
+    std::string transport_profile{};    ///< 可选后端专属配置 Profile 名称（如 DDS XML Profile /
+                                        ///< SOME/IP 实例配置名）
 };
 
 /**

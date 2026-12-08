@@ -4,6 +4,7 @@ axon_add_library(
         src/frame.cpp
         src/transport_registry.cpp
         src/inproc_transport.cpp
+        src/shm_transport.cpp
         src/pubsub.cpp
         src/rpc.cpp
         src/monitor.cpp

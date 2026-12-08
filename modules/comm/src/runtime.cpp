@@ -1,9 +1,29 @@
+/**
+ * @file runtime.cpp
+ * @brief `CommRuntime` 多传输后端装配、跨进程唯一客户端 ID 与确定性反序停机实现。
+ */
+
 #include <axon/comm/runtime.h>
 
+#include <axon/osal/process.h>
+
 #include <new>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace axon::comm {
+
+namespace {
+
+[[nodiscard]] std::string NormalizeTransportName(std::string_view name) {
+    if (name.empty()) {
+        return std::string(CommRuntime::kDefaultTransportName);
+    }
+    return std::string(name);
+}
+
+}  // namespace
 
 CommRuntime::CommRuntime() noexcept = default;
 
@@ -16,18 +36,40 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
 
+    auto rollback = [this]() noexcept {
+        for (auto& kv : transports_) {
+            if (kv.second != nullptr) {
+                kv.second->Stop();
+            }
+        }
+        transports_.clear();
+        if (pool_started_ && thread_pool_ != nullptr) {
+            thread_pool_->Stop(false);
+        }
+        pool_started_ = false;
+        thread_pool_.reset();
+        if (event_loop_ != nullptr) {
+            event_loop_->Stop();
+        }
+        event_loop_.reset();
+        metrics_.reset();
+    };
+
     try {
         metrics_ = std::make_shared<detail::RuntimeMetricsStore>();
+        event_loop_ = std::make_shared<axon::io::EventLoop>();
+        thread_pool_ = std::make_shared<axon::io::ThreadPool>();
     } catch (const std::bad_alloc&) {
+        rollback();
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
 
     config_ = config;
 
-    auto loop_res = event_loop_.Start(config_.io.event_loop_thread);
+    auto loop_res = event_loop_->Start(config_.io.event_loop_thread);
     if (!loop_res.HasValue()) {
-        metrics_.reset();
+        rollback();
         return loop_res;
     }
 
@@ -38,50 +80,159 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         pool_cfg.max_queue_size =
             config_.io.max_queue_size > 0U ? config_.io.max_queue_size : 1024U;
         pool_cfg.name_prefix = "axon_comm_pool";
-        auto pool_res = thread_pool_.Start(pool_cfg);
+        auto pool_res = thread_pool_->Start(pool_cfg);
         if (!pool_res.HasValue()) {
-            event_loop_.Stop();
-            metrics_.reset();
+            rollback();
             return pool_res;
         }
         pool_started_ = true;
     }
 
-    TransportCreateContext ctx{};
-    ctx.config = &config_;
-    ctx.loop = &event_loop_;
-    ctx.pool = pool_started_ ? &thread_pool_ : nullptr;
-
-    auto tr_res = TransportRegistry::Create(config_.default_transport, ctx);
-    if (!tr_res.HasValue()) {
-        if (pool_started_) {
-            thread_pool_.Stop(false);
-            pool_started_ = false;
+    auto mount_one = [this](std::string_view name,
+                            TransportKind kind,
+                            const ShmTransportConfig* shm_override,
+                            TransportMode mode) noexcept -> axon::core::Result<void> {
+        if (name.empty()) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
-        event_loop_.Stop();
-        metrics_.reset();
-        return axon::core::Result<void>::Err(tr_res.Error());
+        std::string key;
+        try {
+            key = std::string(name);
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
+        if (transports_.find(key) != transports_.end()) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kAlreadyExists));
+        }
+
+        TransportCreateContext ctx{};
+        ctx.config = &config_;
+        ctx.shm_config = shm_override;
+        ctx.mode = mode;
+        ctx.loop = event_loop_.get();
+        ctx.pool = pool_started_ ? thread_pool_.get() : nullptr;
+
+        auto tr_res = TransportRegistry::Create(kind, ctx);
+        if (!tr_res.HasValue()) {
+            return axon::core::Result<void>::Err(tr_res.Error());
+        }
+
+        std::shared_ptr<ITransport> shared_tr(std::move(tr_res.Value()));
+        auto start_res = shared_tr->Start();
+        if (!start_res.HasValue()) {
+            return start_res;
+        }
+
+        try {
+            transports_.emplace(std::move(key), std::move(shared_tr));
+        } catch (const std::bad_alloc&) {
+            shared_tr->Stop();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
+        return axon::core::Result<void>::Ok();
+    };
+
+    auto def_res = mount_one(
+        kDefaultTransportName, config_.default_transport, &config_.shm, config_.transport_mode);
+    if (!def_res.HasValue()) {
+        rollback();
+        return def_res;
     }
 
-    transport_ = std::move(tr_res.Value());
-    auto start_tr_res = transport_->Start();
-    if (!start_tr_res.HasValue()) {
-        transport_.reset();
-        if (pool_started_) {
-            thread_pool_.Stop(false);
-            pool_started_ = false;
+    for (const auto& entry : config_.extra_transports) {
+        auto extra_res = mount_one(entry.name, entry.kind, &entry.shm, entry.mode);
+        if (!extra_res.HasValue()) {
+            rollback();
+            return extra_res;
         }
-        event_loop_.Stop();
-        metrics_.reset();
-        return start_tr_res;
     }
 
     running_ = true;
     return axon::core::Result<void>::Ok();
 }
 
+axon::core::Result<void> CommRuntime::AddTransport(
+    std::string_view name,
+    TransportKind kind,
+    const ShmTransportConfig* shm_override,
+    TransportMode mode) noexcept {
+    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+    if (!running_) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    if (name.empty()) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    std::string key;
+    try {
+        key = std::string(name);
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    }
+    if (transports_.find(key) != transports_.end()) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kAlreadyExists));
+    }
+
+    TransportCreateContext ctx{};
+    ctx.config = &config_;
+    ctx.shm_config = shm_override != nullptr ? shm_override : &config_.shm;
+    ctx.mode = mode;
+    ctx.loop = event_loop_.get();
+    ctx.pool = pool_started_ ? thread_pool_.get() : nullptr;
+
+    auto tr_res = TransportRegistry::Create(kind, ctx);
+    if (!tr_res.HasValue()) {
+        return axon::core::Result<void>::Err(tr_res.Error());
+    }
+
+    std::shared_ptr<ITransport> shared_tr(std::move(tr_res.Value()));
+    auto start_res = shared_tr->Start();
+    if (!start_res.HasValue()) {
+        return start_res;
+    }
+
+    try {
+        transports_.emplace(std::move(key), std::move(shared_tr));
+    } catch (const std::bad_alloc&) {
+        shared_tr->Stop();
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    }
+    return axon::core::Result<void>::Ok();
+}
+
+axon::core::Result<void> CommRuntime::SetTransportStateListener(
+    std::string_view name, TransportStateCallback listener) noexcept {
+    std::shared_ptr<ITransport> transport{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        if (!running_) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        transport = ResolveTransportLocked(name);
+    }
+    if (transport == nullptr) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
+    }
+    transport->SetStateListener(std::move(listener));
+    return axon::core::Result<void>::Ok();
+}
+
 void CommRuntime::Stop() noexcept {
-    std::unique_ptr<ITransport> transport_to_stop{};
+    std::vector<std::shared_ptr<ITransport>> transports_to_stop{};
+    std::shared_ptr<axon::io::ThreadPool> pool_to_stop{};
+    std::shared_ptr<axon::io::EventLoop> loop_to_stop{};
     bool should_stop_pool = false;
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
@@ -89,20 +240,34 @@ void CommRuntime::Stop() noexcept {
             return;
         }
         running_ = false;
-        transport_to_stop = std::move(transport_);
+        transports_to_stop.reserve(transports_.size());
+        for (auto& kv : transports_) {
+            transports_to_stop.push_back(std::move(kv.second));
+        }
+        transports_.clear();
         should_stop_pool = pool_started_;
         pool_started_ = false;
+        pool_to_stop = std::move(thread_pool_);
+        loop_to_stop = std::move(event_loop_);
     }
 
-    // 确定性反序停机：先停 Transport（阻断新入帧并等在途回调）→ 排空 EventLoop / ThreadPool
-    if (transport_to_stop != nullptr) {
-        transport_to_stop->Stop();
-        transport_to_stop.reset();
+    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop
+    for (auto& tr : transports_to_stop) {
+        if (tr != nullptr) {
+            tr->Stop();
+        }
     }
-    if (should_stop_pool) {
-        thread_pool_.Stop(true);
+    transports_to_stop.clear();
+
+    if (should_stop_pool && pool_to_stop != nullptr) {
+        pool_to_stop->Stop(true);
     }
-    event_loop_.Stop();
+    pool_to_stop.reset();
+
+    if (loop_to_stop != nullptr) {
+        loop_to_stop->Stop();
+    }
+    loop_to_stop.reset();
 }
 
 bool CommRuntime::IsRunning() const noexcept {
@@ -110,20 +275,46 @@ bool CommRuntime::IsRunning() const noexcept {
     return running_;
 }
 
+std::shared_ptr<ITransport> CommRuntime::ResolveTransportLocked(
+    std::string_view transport_name) const noexcept {
+    try {
+        const std::string key = NormalizeTransportName(transport_name);
+        const auto it = transports_.find(key);
+        if (it == transports_.end()) {
+            return nullptr;
+        }
+        return it->second;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 axon::core::Result<Publisher> CommRuntime::CreatePublisher(
     std::string_view topic, const QosPolicy& qos) noexcept {
-    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    if (!running_ || transport_ == nullptr) {
-        return axon::core::Result<Publisher>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
-    }
     if (topic.empty()) {
         return axon::core::Result<Publisher>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
 
+    std::shared_ptr<ITransport> transport{};
+    std::shared_ptr<detail::RuntimeMetricsStore> metrics_ref{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        if (!running_) {
+            return axon::core::Result<Publisher>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        transport = ResolveTransportLocked(qos.transport_name);
+        metrics_ref = metrics_;
+    }
+
+    if (transport == nullptr) {
+        return axon::core::Result<Publisher>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
+    }
+
     try {
-        Publisher pub(transport_.get(), metrics_, std::string(topic), qos);
+        Publisher pub(transport, std::move(metrics_ref), std::string(topic), qos);
         return axon::core::Result<Publisher>::Ok(std::move(pub));
     } catch (const std::bad_alloc&) {
         return axon::core::Result<Publisher>::Err(
@@ -136,19 +327,24 @@ axon::core::Result<Publisher> CommRuntime::CreatePublisher(
 
 axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
     std::string_view topic, MessageCallback callback, const QosPolicy& qos) noexcept {
-    ITransport* transport = nullptr;
-    {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-        if (!running_ || transport_ == nullptr) {
-            return axon::core::Result<Subscriber>::Err(
-                MakeCommError(axon::core::StatusCode::kUnavailable));
-        }
-        transport = transport_.get();
-    }
-
     if (topic.empty() || !callback) {
         return axon::core::Result<Subscriber>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    std::shared_ptr<ITransport> transport{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        if (!running_) {
+            return axon::core::Result<Subscriber>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        transport = ResolveTransportLocked(qos.transport_name);
+    }
+
+    if (transport == nullptr) {
+        return axon::core::Result<Subscriber>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
     }
 
     auto sub_res = transport->Subscribe(topic, std::move(callback), qos.dispatch_mode);
@@ -168,51 +364,78 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
 
 axon::core::Result<RpcServer> CommRuntime::CreateRpcServer(
     std::string_view service, const QosPolicy& qos) noexcept {
-    ITransport* transport = nullptr;
+    std::shared_ptr<ITransport> transport{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-        if (!running_ || transport_ == nullptr) {
+        if (!running_) {
             return axon::core::Result<RpcServer>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
-        transport = transport_.get();
+        transport = ResolveTransportLocked(qos.transport_name);
+    }
+    if (transport == nullptr) {
+        return axon::core::Result<RpcServer>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
     }
     return RpcServer::Create(transport, service, qos);
 }
 
 axon::core::Result<RpcClient> CommRuntime::CreateRpcClient(const QosPolicy& qos) noexcept {
-    ITransport* transport = nullptr;
+    std::shared_ptr<ITransport> transport{};
+    std::shared_ptr<axon::io::EventLoop> loop{};
     std::shared_ptr<detail::RuntimeMetricsStore> metrics_ref{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-        if (!running_ || transport_ == nullptr) {
+        if (!running_) {
             return axon::core::Result<RpcClient>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
-        transport = transport_.get();
+        transport = ResolveTransportLocked(qos.transport_name);
+        loop = event_loop_;
         metrics_ref = metrics_;
     }
 
-    const std::uint64_t client_id = next_client_id_.fetch_add(1U, std::memory_order_relaxed);
-    return RpcClient::Create(transport, &event_loop_, std::move(metrics_ref), client_id, qos);
+    if (transport == nullptr) {
+        return axon::core::Result<RpcClient>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
+    }
+
+    // 融合当前进程 PID 高 32 位与进程内单调递增序号，保证跨进程共享总线上响应通道不冲突
+    const std::uint64_t pid_part = (axon::osal::CurrentPid() & 0xFFFFFFFFULL) << 32U;
+    const std::uint64_t seq_part =
+        next_client_id_.fetch_add(1U, std::memory_order_relaxed) & 0xFFFFFFFFULL;
+    const std::uint64_t client_id = pid_part | seq_part;
+
+    return RpcClient::Create(transport, loop, std::move(metrics_ref), client_id, qos);
 }
 
 axon::core::Result<CommMonitor> CommRuntime::CreateMonitor() noexcept {
-    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    if (!running_) {
-        return axon::core::Result<CommMonitor>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
+    std::shared_ptr<axon::io::EventLoop> loop{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        if (!running_ || event_loop_ == nullptr) {
+            return axon::core::Result<CommMonitor>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        loop = event_loop_;
     }
 
-    CommMonitor monitor(&event_loop_, [this]() noexcept { return SnapshotMetrics(); });
+    CommMonitor monitor(loop, [this]() noexcept { return SnapshotMetrics(); });
     return axon::core::Result<CommMonitor>::Ok(std::move(monitor));
 }
 
 CommMetrics CommRuntime::SnapshotMetrics() const noexcept {
     CommMetrics out{};
     axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    if (transport_ != nullptr) {
-        out = transport_->SnapshotMetrics();
+    for (const auto& kv : transports_) {
+        if (kv.second != nullptr) {
+            const CommMetrics m = kv.second->SnapshotMetrics();
+            out.tx_frames += m.tx_frames;
+            out.rx_frames += m.rx_frames;
+            out.tx_bytes += m.tx_bytes;
+            out.rx_bytes += m.rx_bytes;
+            out.dropped_frames += m.dropped_frames;
+        }
     }
     if (metrics_ != nullptr) {
         out.serialize_errors = metrics_->serialize_errors.load(std::memory_order_relaxed);
@@ -225,10 +448,22 @@ CommMetrics CommRuntime::SnapshotMetrics() const noexcept {
     return out;
 }
 
+axon::core::Result<CommMetrics> CommRuntime::SnapshotTransportMetrics(
+    std::string_view name) const noexcept {
+    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+    auto transport = ResolveTransportLocked(name);
+    if (transport == nullptr) {
+        return axon::core::Result<CommMetrics>::Err(
+            MakeCommError(axon::core::StatusCode::kNotFound));
+    }
+    return axon::core::Result<CommMetrics>::Ok(transport->SnapshotMetrics());
+}
+
 TransportKind CommRuntime::ActiveTransportKind() const noexcept {
     axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    if (transport_ != nullptr) {
-        return transport_->Kind();
+    auto def = ResolveTransportLocked(kDefaultTransportName);
+    if (def != nullptr) {
+        return def->Kind();
     }
     return config_.default_transport;
 }
