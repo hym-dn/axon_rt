@@ -282,7 +282,7 @@ struct CommMetrics {
 ### 4.5 统一运行时门面（`runtime.h`）与监控（`monitor.h`）
 
 - **`CommRuntime`**（不可拷贝、不可移动，统一托管 `EventLoop`、`ThreadPool` 与多个命名 `ITransport` 实例）：
-  - `[[nodiscard]] axon::core::Result<void> Start(const CommConfig& config) noexcept;`（按 `config.default_transport` 创建 `"default"` 后端，并按 `config.extra_transports` 装配额外命名后端）
+  - `[[nodiscard]] axon::core::Result<void> Start(const CommConfig& config) noexcept;`（按 `config.transports` 统一挂载全部命名后端；列表为空时自动创建默认 `"default"` `InProc` 后端，并以 `config.default_transport_name` 作为默认路由目标）
   - `[[nodiscard]] axon::core::Result<void> AddTransport(std::string_view name, TransportKind kind, const ShmTransportConfig* shm_override = nullptr) noexcept;`（运行期动态挂载额外命名传输后端）
   - `void Stop() noexcept;`（严格按反序停机：先停全部 `ITransport` → 排空 `ThreadPool` → 停 `EventLoop`）
   - `[[nodiscard]] axon::core::Result<Publisher> CreatePublisher(std::string_view topic, const QosPolicy& qos = {}) noexcept;`（按 `qos.transport_name` 路由到对应后端，空串走 `"default"`）

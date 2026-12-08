@@ -136,18 +136,32 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         return axon::core::Result<void>::Ok();
     };
 
-    auto def_res = mount_one(
-        kDefaultTransportName, config_.default_transport, &config_.shm, config_.transport_mode);
-    if (!def_res.HasValue()) {
-        rollback();
-        return def_res;
-    }
-
-    for (const auto& entry : config_.extra_transports) {
-        auto extra_res = mount_one(entry.name, entry.kind, &entry.shm, entry.mode);
-        if (!extra_res.HasValue()) {
+    if (config_.transports.empty()) {
+        if (config_.default_transport_name.empty()) {
+            config_.default_transport_name = std::string(kDefaultTransportName);
+        }
+        auto def_res = mount_one(
+            config_.default_transport_name, TransportKind::kInProc, nullptr,
+            TransportMode::kGeneral);
+        if (!def_res.HasValue()) {
             rollback();
-            return extra_res;
+            return def_res;
+        }
+    } else {
+        for (const auto& entry : config_.transports) {
+            auto res = mount_one(entry.name, entry.kind, &entry.shm, entry.mode);
+            if (!res.HasValue()) {
+                rollback();
+                return res;
+            }
+        }
+        if (config_.default_transport_name.empty()) {
+            config_.default_transport_name = config_.transports.front().name;
+        }
+        if (transports_.find(config_.default_transport_name) == transports_.end()) {
+            rollback();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kNotFound));
         }
     }
 
@@ -184,7 +198,7 @@ axon::core::Result<void> CommRuntime::AddTransport(
 
     TransportCreateContext ctx{};
     ctx.config = &config_;
-    ctx.shm_config = shm_override != nullptr ? shm_override : &config_.shm;
+    ctx.shm_config = shm_override;
     ctx.mode = mode;
     ctx.loop = event_loop_.get();
     ctx.pool = pool_started_ ? thread_pool_.get() : nullptr;
@@ -278,7 +292,11 @@ bool CommRuntime::IsRunning() const noexcept {
 std::shared_ptr<ITransport> CommRuntime::ResolveTransportLocked(
     std::string_view transport_name) const noexcept {
     try {
-        const std::string key = NormalizeTransportName(transport_name);
+        const std::string key = transport_name.empty()
+                                    ? (config_.default_transport_name.empty()
+                                           ? NormalizeTransportName({})
+                                           : config_.default_transport_name)
+                                    : std::string(transport_name);
         const auto it = transports_.find(key);
         if (it == transports_.end()) {
             return nullptr;
@@ -461,11 +479,11 @@ axon::core::Result<CommMetrics> CommRuntime::SnapshotTransportMetrics(
 
 TransportKind CommRuntime::ActiveTransportKind() const noexcept {
     axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    auto def = ResolveTransportLocked(kDefaultTransportName);
+    auto def = ResolveTransportLocked({});
     if (def != nullptr) {
         return def->Kind();
     }
-    return config_.default_transport;
+    return TransportKind::kInProc;
 }
 
 }  // namespace axon::comm

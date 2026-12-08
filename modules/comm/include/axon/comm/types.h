@@ -122,10 +122,10 @@ struct E2EConfig {
 };
 
 /**
- * @brief 命名传输后端实例配置（用于在单个 `CommRuntime` 内同时挂载多种后端）。
+ * @brief 命名传输后端实例配置（用于在单个 `CommRuntime` 内统一声明一个或多个后端）。
  */
 struct TransportEntryConfig {
-    std::string name{};                           ///< 传输实例逻辑名（如 "shm_fast"）
+    std::string name{"default"};                  ///< 传输实例逻辑名（默认后端为 "default"）
     TransportKind kind{TransportKind::kInProc};   ///< 后端类型
     TransportMode mode{TransportMode::kGeneral};  ///< 工作模式
     ShmTransportConfig shm{};                     ///< 当 kind == kShm 时生效的配置
@@ -133,16 +133,16 @@ struct TransportEntryConfig {
 
 /**
  * @brief `CommRuntime` 启动总配置。
+ *
+ * @note 当 `transports` 为空时，运行时自动挂载一个名为 `"default"` 的 `InProc` 后端；
+ *       当显式配置了 `transports` 时，可通过 `default_transport_name` 指定默认路由后端
+ *       （若 `default_transport_name` 为空则默认取 `transports` 第一项）。
  */
 struct CommConfig {
-    std::string node_name{"axon_node"};  ///< 节点逻辑名称
-    TransportKind default_transport{
-        TransportKind::kInProc};  ///< 默认传输后端类型（注册为 "default"）
-    TransportMode transport_mode{TransportMode::kGeneral};    ///< 默认传输工作模式
-    DispatchMode default_dispatch{DispatchMode::kEventLoop};  ///< 默认回调派发模式
-    IoRuntimeConfig io{};                                     ///< IO 事件循环与线程池配置
-    ShmTransportConfig shm{};                                 ///< 默认共享内存后端配置
-    std::vector<TransportEntryConfig> extra_transports{};     ///< 额外挂载的命名传输后端列表
+    std::string node_name{"axon_node"};              ///< 节点逻辑名称
+    IoRuntimeConfig io{};                            ///< IO 事件循环与线程池配置
+    std::string default_transport_name{"default"};   ///< 默认传输实例名（对应 `QosPolicy::transport_name` 为空）
+    std::vector<TransportEntryConfig> transports{};  ///< 传输后端列表（为空时自动创建默认 InProc）
 };
 
 /**

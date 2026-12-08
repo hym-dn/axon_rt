@@ -357,7 +357,7 @@ public:
  */
 struct TransportCreateContext {
     const CommConfig* config{nullptr};              ///< 运行时总配置（非空）
-    const ShmTransportConfig* shm_config{nullptr};  ///< 可选 SHM 独立覆盖配置（为空时回退 config->shm）
+    const ShmTransportConfig* shm_config{nullptr};  ///< 当 kind == kShm 时传入的共享内存配置
     TransportMode mode{TransportMode::kGeneral};    ///< 期望的传输工作模式
     axon::io::EventLoop* loop{nullptr};             ///< 托管事件循环（可为空，为空时回退内联派发）
     axon::io::ThreadPool* pool{nullptr};            ///< 托管线程池（可为空）

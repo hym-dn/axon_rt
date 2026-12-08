@@ -443,7 +443,11 @@ void TestCommMonitorPeriodicSnapshot() {
 
 void TestMultiTransportAndLifetimeSafety() {
     axon::comm::CommConfig cfg{};
-    cfg.default_transport = axon::comm::TransportKind::kInProc;
+    axon::comm::TransportEntryConfig inproc_entry{};
+    inproc_entry.name = "default";
+    inproc_entry.kind = axon::comm::TransportKind::kInProc;
+    cfg.transports.push_back(inproc_entry);
+
     axon::comm::TransportEntryConfig shm_entry{};
     shm_entry.name = "shm_fast";
     shm_entry.kind = axon::comm::TransportKind::kShm;
@@ -452,7 +456,7 @@ void TestMultiTransportAndLifetimeSafety() {
     shm_entry.shm.slot_count = 16U;
     shm_entry.shm.max_payload_bytes = 8192U;
     shm_entry.shm.unlink_on_stop = true;
-    cfg.extra_transports.push_back(shm_entry);
+    cfg.transports.push_back(shm_entry);
 
     axon::comm::Publisher surviving_pub{};
     axon::comm::Subscriber surviving_sub{};
@@ -557,18 +561,21 @@ void TestShmTwoRuntimesAndLargeTypedRpc() {
         "axon_ut_shm_rpc_" + std::to_string(axon::osal::CurrentPid());
 
     axon::comm::CommConfig cfg{};
-    cfg.default_transport = axon::comm::TransportKind::kShm;
-    cfg.shm.channel_name = shm_name;
-    cfg.shm.slot_count = 32U;
-    cfg.shm.max_payload_bytes = 16384U;
-    cfg.shm.unlink_on_stop = true;
+    axon::comm::TransportEntryConfig shm_entry{};
+    shm_entry.name = "default";
+    shm_entry.kind = axon::comm::TransportKind::kShm;
+    shm_entry.shm.channel_name = shm_name;
+    shm_entry.shm.slot_count = 32U;
+    shm_entry.shm.max_payload_bytes = 16384U;
+    shm_entry.shm.unlink_on_stop = true;
+    cfg.transports.push_back(shm_entry);
 
     axon::comm::CommRuntime server_rt{};
     axon::comm::CommRuntime client_rt{};
     AXON_EXPECT(server_rt.Start(cfg).HasValue());
 
     axon::comm::CommConfig cli_cfg = cfg;
-    cli_cfg.shm.unlink_on_stop = false;
+    cli_cfg.transports[0].shm.unlink_on_stop = false;
     AXON_EXPECT(client_rt.Start(cli_cfg).HasValue());
 
     // 测试超过 4KB 的强类型 RPC 响应（验证 TypedCall 无 4KB 硬上限）

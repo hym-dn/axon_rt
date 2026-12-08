@@ -59,11 +59,14 @@ struct MulResponse {
 
 int RunWorker(const std::string& channel_name) {
     axon::comm::CommConfig cfg{};
-    cfg.default_transport = axon::comm::TransportKind::kShm;
-    cfg.shm.channel_name = channel_name;
-    cfg.shm.slot_count = 32U;
-    cfg.shm.max_payload_bytes = 8192U;
-    cfg.shm.unlink_on_stop = false;
+    axon::comm::TransportEntryConfig shm{};
+    shm.name = "default";
+    shm.kind = axon::comm::TransportKind::kShm;
+    shm.shm.channel_name = channel_name;
+    shm.shm.slot_count = 32U;
+    shm.shm.max_payload_bytes = 8192U;
+    shm.shm.unlink_on_stop = false;
+    cfg.transports.push_back(shm);
 
     axon::comm::CommRuntime runtime{};
     if (!runtime.Start(cfg).HasValue()) {
@@ -146,11 +149,14 @@ int RunParent(const char* self_exe) {
         "axon_ipc_it_" + std::to_string(axon::osal::CurrentPid());
 
     axon::comm::CommConfig cfg{};
-    cfg.default_transport = axon::comm::TransportKind::kShm;
-    cfg.shm.channel_name = channel_name;
-    cfg.shm.slot_count = 32U;
-    cfg.shm.max_payload_bytes = 8192U;
-    cfg.shm.unlink_on_stop = true;
+    axon::comm::TransportEntryConfig shm{};
+    shm.name = "default";
+    shm.kind = axon::comm::TransportKind::kShm;
+    shm.shm.channel_name = channel_name;
+    shm.shm.slot_count = 32U;
+    shm.shm.max_payload_bytes = 8192U;
+    shm.shm.unlink_on_stop = true;
+    cfg.transports.push_back(shm);
 
     axon::comm::CommRuntime runtime{};
     if (!runtime.Start(cfg).HasValue()) {

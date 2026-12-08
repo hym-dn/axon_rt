@@ -168,9 +168,7 @@ public:
         : loop_(ctx.loop),
           pool_(ctx.pool),
           mode_(ctx.mode),
-          shm_cfg_(ctx.shm_config != nullptr
-                       ? *ctx.shm_config
-                       : (ctx.config != nullptr ? ctx.config->shm : ShmTransportConfig{})) {}
+          shm_cfg_(ctx.shm_config != nullptr ? *ctx.shm_config : ShmTransportConfig{}) {}
 
     /// @brief 析构函数，确保后台轮询线程汇合、在途回调排空并安全解除映射。
     ~ShmTransport() noexcept override { Stop(); }
