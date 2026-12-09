@@ -265,13 +265,12 @@ void CommRuntime::Stop() noexcept {
         loop_to_stop = std::move(event_loop_);
     }
 
-    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop
+    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁 Transport
     for (auto& tr : transports_to_stop) {
         if (tr != nullptr) {
             tr->Stop();
         }
     }
-    transports_to_stop.clear();
 
     if (should_stop_pool && pool_to_stop != nullptr) {
         pool_to_stop->Stop(true);
@@ -282,6 +281,8 @@ void CommRuntime::Stop() noexcept {
         loop_to_stop->Stop();
     }
     loop_to_stop.reset();
+
+    transports_to_stop.clear();
 }
 
 bool CommRuntime::IsRunning() const noexcept {

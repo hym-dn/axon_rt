@@ -1,22 +1,30 @@
 /**
  * @file shm_transport.cpp
- * @brief 内置跨进程共享内存零拷贝传输后端 `ShmTransport` 实现。
+ * @brief 内置跨进程共享内存零拷贝传输后端 `ShmTransport` 实现（车规级加固版本）。
  *
  * 内存与并发核心设计：
  * 1. 基于 `axon::osal::SharedMemory` 映射单段连续 64 字节对齐内存：
  *    [ShmControlBlock (128B)] + [Slot[0] .. Slot[slot_count - 1]]；
+ *    编译期静态断言 `std::atomic<std::uint64_t>::is_always_lock_free`，确保跨进程原子操作硬件无锁；
  * 2. 多进程首次打开通过 `init_state` 原子 CAS（0 -> 1 -> 2）安全选举唯一初始化者；
- * 3. 两阶段零拷贝发送：`LoanSendBuffer()` 通过 `write_seq.fetch_add(1)` 申请单调票据并直接
- *    返回指向目标共享内存槽位载荷区的 `LoanedBuffer`；`CommitSendBuffer()` 写入规范小端
- *    `FrameHeader`（含 CRC32）并以 Seqlock 偶数序号 `2*s + 2`（release）发布；
- *    若调用方未提交即析构 `LoanedBuffer`，析构回调自动写入空 `kHeartbeat` 墓碑帧以防读端阻塞；
- * 4. 读端后台线程使用预分配接收缓冲零堆轮询，按 `FrameHeader::endpoint_hash` 匹配本地订阅者，
- *    采用与 `InProcTransport` 一致的无持锁派发与 `WaitSlotDrain` 闭嘴原则。
+ * 3. 两阶段零拷贝发送与多写者防倒退保护：
+ *    - `LoanSendBuffer()` 通过 `write_seq.fetch_add(1)` 申请单调票据，使用单调递增 CAS 推进
+ *      `slot->seq` 至奇数 `2*s + 1`（绝不倒退），并返回指向共享内存载荷区的 `LoanedBuffer`；
+ *    - `CommitSendBuffer()` 写入规范小端 `FrameHeader`（含 CRC32）并以 CAS（`2*s+1 -> 2*s+2`）
+ *      发布，若已被高速并发写者套圈覆盖则安全拒绝提交，防止序号倒退踩踏；
+ *    - 若调用方未提交即析构 `LoanedBuffer`，析构回调自动写入空 `kHeartbeat` 墓碑帧以防读端阻塞；
+ * 4. 读端防写进程崩溃队头阻塞（Head-of-Line Protection）：
+ *    - 若 `slot->seq < 2*next_seq + 2` 持续超过 `kStalledSlotTimeoutNs`（例如写进程 `SIGKILL`），
+ *      读端自动跳过残缺槽位、递增 `dropped_frames_` 并通知 `EndpointState::kDegraded`，绝不永久卡死；
+ * 5. 接收派发热路径零堆分配（AUTOSAR C++14 A18-5-5）：
+ *    - `DispatchFrame()` 使用栈上 `StaticVector` 快照槽位、启动期预分配 `ShmAsyncPools`（载荷池 +
+ *      派发节点池）与 8B 单指针 SBO Lambda，稳态收发全程零动态堆分配。
  */
 
 #include <axon/comm/transport.h>
 
 #include <axon/core/bits.h>
+#include <axon/core/static_vector.h>
 #include <axon/io/event_loop.h>
 #include <axon/io/thread_pool.h>
 #include <axon/osal/clock.h>
@@ -24,14 +32,17 @@
 #include <axon/osal/sync.h>
 #include <axon/osal/thread.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,6 +54,19 @@ namespace {
 constexpr std::uint32_t kShmMagic = 0x4158534DU;  // "AXSM"
 constexpr std::uint32_t kShmVersion = 1U;
 constexpr std::size_t kCacheLineBytes = axon::core::kCacheLineSize;
+
+/// 写端进程异常崩溃（如 SIGKILL）时，读端等待单槽提交的超时上限（50 ms）。
+constexpr std::uint64_t kStalledSlotTimeoutNs = 50'000'000ULL;
+
+/// 读端异步派发预分配帧池容量与单槽内联载荷上限（4 KiB，常规帧零堆分配）。
+constexpr std::size_t kShmFramePoolCapacity = 256U;
+constexpr std::size_t kShmSlabPayloadBytes = 4096U;
+constexpr std::size_t kShmDispatchPoolCapacity = 512U;
+constexpr std::size_t kShmMaxInlineMatchedSlots = 64U;
+constexpr std::uint32_t kShmInvalidPoolIndex = std::numeric_limits<std::uint32_t>::max();
+
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "Cross-process SHM requires lock-free 64-bit atomics");
 
 /// @brief 共享内存控制块（固定 128 字节，64 字节缓存行对齐）。
 struct alignas(kCacheLineBytes) ShmControlBlock {
@@ -60,6 +84,8 @@ struct alignas(kCacheLineBytes) ShmControlBlock {
     std::uint8_t pad1[48];
 };
 static_assert(sizeof(ShmControlBlock) == 128U, "ShmControlBlock must be 128 bytes");
+static_assert(std::is_standard_layout_v<ShmControlBlock>,
+              "ShmControlBlock must remain standard-layout for cross-process mapping");
 
 /// @brief 单个环形槽位头部（固定 64 字节，紧随其后为 `max_payload_bytes` 载荷区）。
 struct alignas(kCacheLineBytes) ShmSlotHeader {
@@ -68,6 +94,8 @@ struct alignas(kCacheLineBytes) ShmSlotHeader {
     std::uint8_t pad[16];
 };
 static_assert(sizeof(ShmSlotHeader) == 64U, "ShmSlotHeader must be 64 bytes");
+static_assert(std::is_standard_layout_v<ShmSlotHeader>,
+              "ShmSlotHeader must remain standard-layout for cross-process mapping");
 
 /// @brief 共享内存映射句柄与元数据封装（由 `ShmTransport` 与在途 `LoanedBuffer` 共同持有）。
 struct ShmRegion {
@@ -81,7 +109,7 @@ struct ShmRegion {
     [[nodiscard]] ShmSlotHeader* SlotAt(std::uint64_t ticket) noexcept {
         const std::uint64_t idx = ticket & static_cast<std::uint64_t>(slot_count - 1U);
         std::uint8_t* ptr = slots_base + static_cast<std::size_t>(idx) * slot_stride;
-        // slot_stride 经 AlignUp64 保证 64 字节对齐，满足 ShmSlotHeader 对齐要求
+        // slot_stride 经 CheckedAlignUp 保证 64 字节对齐，满足 ShmSlotHeader 对齐要求
         return reinterpret_cast<ShmSlotHeader*>(ptr);
     }
 
@@ -140,11 +168,210 @@ void InvokeShmSlot(const std::shared_ptr<ShmSubscriptionSlot>& slot, const Frame
     }
 }
 
+struct ShmAsyncPools;
+
+/// @brief 读端预分配异步帧缓冲槽位（带侵入式原子引用计数，消除 `DispatchFrame` 堆分配）。
+struct ShmFrameSlot {
+    FrameHeader header{};
+    std::size_t payload_size{0U};
+    std::array<std::uint8_t, kShmSlabPayloadBytes> inline_data{};
+    std::vector<std::uint8_t> overflow_data{};
+    std::atomic<std::uint32_t> ref_count{0U};
+    std::uint32_t pool_index{0U};
+    std::uint32_t next_free{kShmInvalidPoolIndex};
+
+    [[nodiscard]] axon::core::ConstByteSpan PayloadSpan() const noexcept {
+        if (payload_size == 0U) {
+            return axon::core::ConstByteSpan{};
+        }
+        if (payload_size <= kShmSlabPayloadBytes) {
+            return axon::core::ConstByteSpan(inline_data.data(), payload_size);
+        }
+        return axon::core::ConstByteSpan(overflow_data.data(), payload_size);
+    }
+};
+
+/// @brief 读端预分配异步派发节点（仅捕获 8B 单指针投递至调度器，保证落入 `std::function` SBO）。
+struct ShmDispatchNode {
+    ShmAsyncPools* pools{nullptr};
+    std::shared_ptr<ShmSubscriptionSlot> slot{};
+    ShmFrameSlot* frame{nullptr};
+    std::atomic<std::uint64_t>* rx_frames{nullptr};
+    std::atomic<std::uint64_t>* rx_bytes{nullptr};
+    std::uint32_t pool_index{0U};
+    std::uint32_t next_free{kShmInvalidPoolIndex};
+
+    void Execute() noexcept;
+};
+
+/// @brief `ShmTransport` 启动期一次性预分配的读端异步派发对象池。
+struct ShmAsyncPools {
+    ShmAsyncPools() noexcept {
+        for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kShmFramePoolCapacity); ++i) {
+            frame_slots[i].pool_index = i;
+            frame_slots[i].next_free =
+                (i + 1U < static_cast<std::uint32_t>(kShmFramePoolCapacity))
+                    ? (i + 1U)
+                    : kShmInvalidPoolIndex;
+        }
+        frame_free_head = 0U;
+
+        for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kShmDispatchPoolCapacity); ++i) {
+            dispatch_nodes[i].pool_index = i;
+            dispatch_nodes[i].next_free =
+                (i + 1U < static_cast<std::uint32_t>(kShmDispatchPoolCapacity))
+                    ? (i + 1U)
+                    : kShmInvalidPoolIndex;
+        }
+        dispatch_free_head = 0U;
+    }
+
+    [[nodiscard]] ShmFrameSlot* AcquireFrame(const FrameHeader& header,
+                                             axon::core::ConstByteSpan payload,
+                                             std::uint32_t initial_refs) noexcept {
+        ShmFrameSlot* slot = nullptr;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
+            if (frame_free_head == kShmInvalidPoolIndex) {
+                return nullptr;
+            }
+            const std::uint32_t idx = frame_free_head;
+            slot = &frame_slots[idx];
+            frame_free_head = slot->next_free;
+            slot->next_free = kShmInvalidPoolIndex;
+        }
+
+        slot->header = header;
+        slot->payload_size = payload.Size();
+        if (payload.Size() <= kShmSlabPayloadBytes) {
+            if (!payload.Empty()) {
+                std::memcpy(slot->inline_data.data(), payload.Data(), payload.Size());
+            }
+        } else {
+            try {
+                slot->overflow_data.assign(payload.Data(), payload.Data() + payload.Size());
+            } catch (...) {
+                slot->overflow_data.clear();
+                slot->payload_size = 0U;
+                ReturnFrameToFreeList(slot);
+                return nullptr;
+            }
+        }
+
+        slot->ref_count.store(initial_refs, std::memory_order_release);
+        return slot;
+    }
+
+    void ReleaseFrame(ShmFrameSlot* slot) noexcept {
+        if (slot == nullptr) {
+            return;
+        }
+        if (slot->ref_count.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+            if (!slot->overflow_data.empty()) {
+                slot->overflow_data.clear();
+                slot->overflow_data.shrink_to_fit();
+            }
+            slot->payload_size = 0U;
+            ReturnFrameToFreeList(slot);
+        }
+    }
+
+    [[nodiscard]] ShmDispatchNode* AcquireNode(
+        const std::shared_ptr<ShmSubscriptionSlot>& sub_slot, ShmFrameSlot* frame_slot,
+        std::atomic<std::uint64_t>* rx_frames_ptr,
+        std::atomic<std::uint64_t>* rx_bytes_ptr) noexcept {
+        ShmDispatchNode* node = nullptr;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+            if (dispatch_free_head == kShmInvalidPoolIndex) {
+                return nullptr;
+            }
+            const std::uint32_t idx = dispatch_free_head;
+            node = &dispatch_nodes[idx];
+            dispatch_free_head = node->next_free;
+            node->next_free = kShmInvalidPoolIndex;
+        }
+
+        node->pools = this;
+        node->slot = sub_slot;
+        node->frame = frame_slot;
+        node->rx_frames = rx_frames_ptr;
+        node->rx_bytes = rx_bytes_ptr;
+        return node;
+    }
+
+    void ReleaseNode(ShmDispatchNode* node) noexcept {
+        if (node == nullptr) {
+            return;
+        }
+        node->slot.reset();
+        node->pools = nullptr;
+        node->frame = nullptr;
+        node->rx_frames = nullptr;
+        node->rx_bytes = nullptr;
+
+        axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+        node->next_free = dispatch_free_head;
+        dispatch_free_head = node->pool_index;
+    }
+
+    void ReturnFrameToFreeList(ShmFrameSlot* slot) noexcept {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
+        slot->next_free = frame_free_head;
+        frame_free_head = slot->pool_index;
+    }
+
+    axon::osal::Mutex frame_mutex{};
+    std::uint32_t frame_free_head{kShmInvalidPoolIndex};
+    std::array<ShmFrameSlot, kShmFramePoolCapacity> frame_slots{};
+
+    axon::osal::Mutex dispatch_mutex{};
+    std::uint32_t dispatch_free_head{kShmInvalidPoolIndex};
+    std::array<ShmDispatchNode, kShmDispatchPoolCapacity> dispatch_nodes{};
+};
+
+void ShmDispatchNode::Execute() noexcept {
+    ShmAsyncPools* p = pools;
+    std::shared_ptr<ShmSubscriptionSlot> sub_slot = std::move(slot);
+    ShmFrameSlot* f = frame;
+    std::atomic<std::uint64_t>* rx_f = rx_frames;
+    std::atomic<std::uint64_t>* rx_b = rx_bytes;
+
+    if (p != nullptr) {
+        p->ReleaseNode(this);
+    }
+
+    if (sub_slot != nullptr && f != nullptr && rx_f != nullptr && rx_b != nullptr) {
+        InvokeShmSlot(sub_slot, f->header, f->PayloadSpan(), *rx_f, *rx_b);
+    }
+
+    if (p != nullptr && f != nullptr) {
+        p->ReleaseFrame(f);
+    }
+}
+
+/// @brief 单调推进槽位序号至奇数 `target_odd`（防多写者并发套圈导致序号倒退）。
+[[nodiscard]] bool AdvanceSlotSeqToOdd(ShmSlotHeader* slot, std::uint64_t target_odd) noexcept {
+    std::uint64_t cur = slot->seq.load(std::memory_order_acquire);
+    while (cur < target_odd) {
+        if (slot->seq.compare_exchange_weak(cur, target_odd, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CommitTombstone(const std::shared_ptr<ShmRegion>& region, std::uint64_t ticket) noexcept {
     if (region == nullptr || region->ctrl == nullptr) {
         return;
     }
     ShmSlotHeader* slot = region->SlotAt(ticket);
+    std::uint64_t expected_odd = 2U * ticket + 1U;
+    // 若该槽位已被更高序号的并发写者套圈覆盖，绝不倒退其 seq
+    if (slot->seq.load(std::memory_order_acquire) != expected_odd) {
+        return;
+    }
     FrameHeader hb{};
     hb.magic = kFrameMagic;
     hb.version = kFrameVersion;
@@ -155,7 +382,8 @@ void CommitTombstone(const std::shared_ptr<ShmRegion>& region, std::uint64_t tic
     hb.timestamp_ns = axon::osal::MonotonicNowNs();
     hb.payload_size = 0U;
     (void)EncodeFrameHeader(hb, axon::core::ByteSpan(slot->header_bytes, kFrameHeaderSize));
-    slot->seq.store(2U * ticket + 2U, std::memory_order_release);
+    (void)slot->seq.compare_exchange_strong(expected_odd, 2U * ticket + 2U,
+                                            std::memory_order_acq_rel, std::memory_order_acquire);
 }
 
 /**
@@ -180,7 +408,7 @@ public:
     [[nodiscard]] TransportMode Mode() const noexcept override { return mode_; }
 
     /**
-     * @brief 打开/初始化共享内存环形队列并启动后台自适应轮询线程。
+     * @brief 打开/初始化共享内存环形队列、预分配异步派发池并启动后台自适应轮询线程。
      *
      * @return 成功返回 `Result<void>::Ok()`；配置非法返回 `kInvalidArgument`，已运行返回
      * `kAlreadyExists`。
@@ -197,6 +425,20 @@ public:
         if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kAlreadyExists));
+        }
+
+        if (async_pools_ == nullptr) {
+            try {
+                async_pools_ = std::make_unique<ShmAsyncPools>();
+            } catch (const std::bad_alloc&) {
+                running_.store(false, std::memory_order_release);
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            } catch (...) {
+                running_.store(false, std::memory_order_release);
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kInternalError));
+            }
         }
 
         auto stride_res = axon::core::CheckedAlignUp(
@@ -356,7 +598,12 @@ public:
         const std::uint64_t ticket =
             region_ref->ctrl->write_seq.fetch_add(1U, std::memory_order_acq_rel);
         ShmSlotHeader* slot = region_ref->SlotAt(ticket);
-        slot->seq.store(2U * ticket + 1U, std::memory_order_release);
+        if (!AdvanceSlotSeqToOdd(slot, 2U * ticket + 1U)) {
+            // 多写者极端突增下该票据槽位已被更高序号套圈覆盖，安全放弃并返回背压错误
+            dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
 
         std::uint8_t* payload_ptr = region_ref->PayloadAt(slot);
         axon::core::ByteSpan span = payload_size == 0U
@@ -366,13 +613,15 @@ public:
         auto on_abort = [region_ref](std::uint64_t aborted_ticket) noexcept {
             CommitTombstone(region_ref, aborted_ticket);
         };
+        static_assert(sizeof(on_abort) <= sizeof(void*) * 2U,
+                      "LoanedBuffer abort callback must fit inside std::function SBO");
 
         LoanedBuffer loaned(span, ticket, region_ref, std::move(on_abort));
         return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
     }
 
     /**
-     * @brief 两阶段零拷贝第二阶段：编码帧头并以 Seqlock release 语义原子提交共享内存槽位。
+     * @brief 两阶段零拷贝第二阶段：编码帧头并以 Seqlock CAS 原子提交共享内存槽位。
      */
     [[nodiscard]] axon::core::Result<void> CommitSendBuffer(
         std::string_view topic, const FrameHeader& header,
@@ -390,6 +639,14 @@ public:
 
         const std::uint64_t ticket = buffer.SlotToken();
         ShmSlotHeader* slot = region_->SlotAt(ticket);
+        std::uint64_t expected_odd = 2U * ticket + 1U;
+        if (slot->seq.load(std::memory_order_acquire) != expected_odd) {
+            // 写端持有租借期间被并发写者套圈覆盖，拒绝提交避免破坏新帧
+            buffer.MarkCommitted();
+            dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kTimeout));
+        }
 
         FrameHeader wire_header = header;
         if (wire_header.endpoint_hash == 0U) {
@@ -404,8 +661,16 @@ public:
             return enc_res;
         }
 
-        // 原子发布偶数序号使所有跨进程读端立即可见
-        slot->seq.store(2U * ticket + 2U, std::memory_order_release);
+        // CAS 原子发布偶数序号：若期间被并发写者套圈覆写，绝不倒退 seq
+        if (!slot->seq.compare_exchange_strong(expected_odd, 2U * ticket + 2U,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            buffer.MarkCommitted();
+            dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kTimeout));
+        }
+
         region_->ctrl->writer_heartbeat_ns.store(axon::osal::MonotonicNowNs(),
                                                  std::memory_order_relaxed);
 
@@ -528,7 +793,7 @@ public:
     }
 
 private:
-    /// @brief 后台自适应退避轮询循环：提取已提交帧并按 `endpoint_hash` 无锁派发。
+    /// @brief 后台自适应退避轮询循环：提取已提交帧并按 `endpoint_hash` 无锁零堆派发。
     void PollLoop() noexcept {
         auto region = region_;
         if (region == nullptr || region->ctrl == nullptr) {
@@ -546,10 +811,16 @@ private:
         }
 
         std::uint32_t idle_spins = 0U;
+        std::uint32_t stall_spins = 0U;
+        std::uint64_t stalled_seq = 0U;
+        std::uint64_t stall_start_ns = 0U;
+
         while (running_.load(std::memory_order_acquire)) {
             const std::uint64_t latest = region->ctrl->write_seq.load(std::memory_order_acquire);
 
             if (latest <= next_seq) {
+                stall_start_ns = 0U;
+                stall_spins = 0U;
                 if (idle_spins < shm_cfg_.spin_iterations) {
                     ++idle_spins;
                     std::this_thread::yield();
@@ -567,6 +838,8 @@ private:
                     latest - static_cast<std::uint64_t>(region->slot_count);
                 dropped_frames_.fetch_add(target - next_seq, std::memory_order_relaxed);
                 next_seq = target;
+                stall_start_ns = 0U;
+                stall_spins = 0U;
             }
 
             ShmSlotHeader* slot = region->SlotAt(next_seq);
@@ -574,10 +847,34 @@ private:
             const std::uint64_t seq1 = slot->seq.load(std::memory_order_acquire);
 
             if (seq1 < expected_done) {
-                // 写端正在填充当前槽位，短暂让出等待提交
-                std::this_thread::yield();
+                // 写端正在填充或已异常崩溃（SIGKILL）：限时退避等待，超时自动跳过防队头死锁
+                const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
+                if (stall_start_ns == 0U || stalled_seq != next_seq) {
+                    stalled_seq = next_seq;
+                    stall_start_ns = now_ns;
+                    stall_spins = 0U;
+                } else if (now_ns >= stall_start_ns &&
+                           (now_ns - stall_start_ns) >= kStalledSlotTimeoutNs) {
+                    dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                    ++next_seq;
+                    stall_start_ns = 0U;
+                    stall_spins = 0U;
+                    NotifyState(EndpointState::kDegraded);
+                    continue;
+                }
+
+                if (stall_spins < shm_cfg_.spin_iterations) {
+                    ++stall_spins;
+                    std::this_thread::yield();
+                } else {
+                    axon::osal::SleepFor(axon::osal::Microseconds(100));
+                }
                 continue;
             }
+
+            stall_start_ns = 0U;
+            stall_spins = 0U;
+
             if (seq1 > expected_done) {
                 // 槽位已被更新一轮写覆盖，跳过并记丢帧
                 dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
@@ -622,71 +919,104 @@ private:
         }
     }
 
-    /// @brief 按 `header.endpoint_hash` 快照本地订阅者并无锁派发。
+    /// @brief 按 `header.endpoint_hash` 快照本地订阅者并无锁零堆派发。
     void DispatchFrame(const FrameHeader& header, axon::core::ConstByteSpan payload) noexcept {
-        std::vector<std::shared_ptr<ShmSubscriptionSlot>> matched{};
-        bool has_async = false;
-        try {
+        axon::core::StaticVector<std::shared_ptr<ShmSubscriptionSlot>, kShmMaxInlineMatchedSlots>
+            inline_slots{};
+        std::vector<std::shared_ptr<ShmSubscriptionSlot>> overflow_slots{};
+        std::uint32_t async_count = 0U;
+
+        const bool pool_available = (pool_ != nullptr && pool_->IsRunning());
+        const bool loop_available = (loop_ != nullptr && loop_->IsRunning());
+
+        auto is_async_slot = [pool_available,
+                              loop_available](const ShmSubscriptionSlot& s) noexcept {
+            if (s.dispatch_mode == DispatchMode::kInline) {
+                return false;
+            }
+            if (s.dispatch_mode == DispatchMode::kThreadPool && pool_available) {
+                return true;
+            }
+            return loop_available;
+        };
+
+        {
             axon::osal::ReadLockGuard guard(route_lock_);
             const auto it = hash_routes_.find(header.endpoint_hash);
             if (it == hash_routes_.end() || it->second.empty()) {
                 return;
             }
-            matched.reserve(it->second.size());
             for (const auto& slot : it->second) {
-                if (slot != nullptr && slot->active.load(std::memory_order_acquire)) {
-                    matched.push_back(slot);
-                    if (slot->dispatch_mode != DispatchMode::kInline) {
-                        has_async = true;
+                if (slot == nullptr || !slot->active.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                if (is_async_slot(*slot)) {
+                    ++async_count;
+                }
+                if (!inline_slots.Full()) {
+                    (void)inline_slots.PushBack(slot);
+                } else {
+                    try {
+                        overflow_slots.push_back(slot);
+                    } catch (...) {
+                        dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                        return;
                     }
                 }
             }
-        } catch (...) {
-            dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+        }
+
+        if (inline_slots.Empty() && overflow_slots.empty()) {
             return;
         }
 
-        if (matched.empty()) {
-            return;
-        }
-
-        std::shared_ptr<std::vector<std::uint8_t>> shared_payload{};
-        if (has_async) {
-            try {
-                shared_payload = std::make_shared<std::vector<std::uint8_t>>(
-                    payload.Data(), payload.Data() + payload.Size());
-            } catch (...) {
-                dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+        ShmFrameSlot* shared_frame = nullptr;
+        if (async_count > 0U) {
+            shared_frame = async_pools_->AcquireFrame(header, payload, async_count);
+            if (shared_frame == nullptr) {
+                dropped_frames_.fetch_add(async_count, std::memory_order_relaxed);
                 return;
             }
         }
 
-        for (const auto& slot : matched) {
-            if (slot->dispatch_mode == DispatchMode::kInline) {
+        auto dispatch_one = [this, &header, payload, shared_frame, pool_available, loop_available](
+                                const std::shared_ptr<ShmSubscriptionSlot>& slot) noexcept {
+            const bool use_pool =
+                (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
+            const bool use_loop =
+                (slot->dispatch_mode != DispatchMode::kInline && !use_pool && loop_available);
+
+            if (!use_pool && !use_loop) {
                 InvokeShmSlot(slot, header, payload, rx_frames_, rx_bytes_);
-                continue;
+                return;
             }
 
-            auto task = [slot, header, shared_payload, this]() noexcept {
-                const axon::core::ConstByteSpan span =
-                    shared_payload->empty()
-                        ? axon::core::ConstByteSpan{}
-                        : axon::core::ConstByteSpan(shared_payload->data(), shared_payload->size());
-                InvokeShmSlot(slot, header, span, rx_frames_, rx_bytes_);
-            };
-
-            if (slot->dispatch_mode == DispatchMode::kThreadPool && pool_ != nullptr &&
-                pool_->IsRunning()) {
-                if (!pool_->Submit(std::move(task)).HasValue()) {
-                    dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
-                }
-            } else if (loop_ != nullptr && loop_->IsRunning()) {
-                if (!loop_->Post(std::move(task)).HasValue()) {
-                    dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
-                }
-            } else {
-                InvokeShmSlot(slot, header, payload, rx_frames_, rx_bytes_);
+            ShmDispatchNode* node =
+                async_pools_->AcquireNode(slot, shared_frame, &rx_frames_, &rx_bytes_);
+            if (node == nullptr) {
+                dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                async_pools_->ReleaseFrame(shared_frame);
+                return;
             }
+
+            auto task = [node]() noexcept { node->Execute(); };
+            static_assert(sizeof(task) <= sizeof(void*) * 2U,
+                          "SHM async dispatch lambda must fit inside std::function SBO");
+
+            const auto res = use_pool ? pool_->Submit(std::move(task))
+                                      : loop_->Post(std::move(task));
+            if (!res.HasValue()) {
+                dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                async_pools_->ReleaseNode(node);
+                async_pools_->ReleaseFrame(shared_frame);
+            }
+        };
+
+        for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
+            dispatch_one(inline_slots[i]);
+        }
+        for (const auto& slot : overflow_slots) {
+            dispatch_one(slot);
         }
     }
 
@@ -717,6 +1047,7 @@ private:
     axon::io::ThreadPool* pool_{nullptr};
     TransportMode mode_{TransportMode::kGeneral};
     ShmTransportConfig shm_cfg_{};
+    std::unique_ptr<ShmAsyncPools> async_pools_{};
     std::shared_ptr<ShmRegion> region_{};
     std::uint64_t initial_read_seq_{0U};
     axon::osal::Thread rx_thread_{};

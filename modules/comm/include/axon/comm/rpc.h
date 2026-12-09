@@ -53,7 +53,7 @@ public:
     RpcContext(std::weak_ptr<ITransport> transport,
                const FrameHeader& header,
                axon::core::ConstByteSpan payload,
-               std::string reply_topic) noexcept;
+               std::string_view reply_topic) noexcept;
 
     /**
      * @brief 构造直连模式（`IDirectRpcTransport`）RPC 请求上下文。
@@ -90,10 +90,17 @@ public:
     [[nodiscard]] bool HasReplied() const noexcept { return replied_; }
 
 private:
+    [[nodiscard]] std::string_view ReplyTopicView() const noexcept {
+        return std::string_view(reply_topic_buf_.data(), reply_topic_len_);
+    }
+
+    static constexpr std::size_t kMaxInlineReplyTopicBytes = 64U;
+
     std::weak_ptr<ITransport> transport_{};
     FrameHeader header_{};
     axon::core::ConstByteSpan payload_{};
-    std::string reply_topic_{};
+    std::array<char, kMaxInlineReplyTopicBytes> reply_topic_buf_{};
+    std::size_t reply_topic_len_{0U};
     std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok_{};
     std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err_{};
     bool replied_{false};

@@ -14,9 +14,30 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
+
+namespace {
+thread_local bool g_track_thread_allocs = false;
+thread_local std::uint64_t g_thread_alloc_count = 0U;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (g_track_thread_allocs) {
+        ++g_thread_alloc_count;
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 namespace {
 
@@ -613,6 +634,205 @@ void TestShmTwoRuntimesAndLargeTypedRpc() {
     server_rt.Stop();
 }
 
+void TestInProcZeroAllocHotPath() {
+    axon::comm::CommRuntime runtime{};
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 1U;
+    cfg.io.max_queue_size = 256U;
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    // 刻意使用超过 SSO 阈值的长主题名（52 字节），验证查表不会构造临时 std::string
+    constexpr std::string_view kLongTopic =
+        "vehicle/chassis/adas/perception/high_freq_imu_stream";
+
+    std::atomic<std::uint32_t> inline_rx{0U};
+    std::atomic<std::uint32_t> pool_rx{0U};
+
+    axon::comm::QosPolicy inline_qos{};
+    inline_qos.dispatch_mode = axon::comm::DispatchMode::kInline;
+    auto sub_inline = runtime.CreateSubscriber(
+        kLongTopic,
+        [&inline_rx](const axon::comm::FrameView& frame) noexcept {
+            if (frame.payload.Size() == 256U) {
+                inline_rx.fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        inline_qos);
+    AXON_EXPECT(sub_inline.HasValue());
+
+    axon::comm::QosPolicy pool_qos{};
+    pool_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto sub_pool = runtime.CreateSubscriber(
+        kLongTopic,
+        [&pool_rx](const axon::comm::FrameView& frame) noexcept {
+            if (frame.payload.Size() == 256U) {
+                pool_rx.fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        pool_qos);
+    AXON_EXPECT(sub_pool.HasValue());
+
+    auto pub_res = runtime.CreatePublisher(kLongTopic);
+    AXON_EXPECT(pub_res.HasValue());
+
+    std::array<std::uint8_t, 256U> payload{};
+    payload.fill(0x5AU);
+    const axon::core::ConstByteSpan span(payload.data(), payload.size());
+
+    // 预热：让 ThreadPool 内部 queue_ vector 完成首次容量分配
+    for (int i = 0; i < 8; ++i) {
+        AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
+    }
+    while (pool_rx.load(std::memory_order_acquire) < 8U) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(1));
+    }
+
+    // 稳态热路径：连续发布 100 帧（同时命中 kInline + kThreadPool），严格校验 0 次堆分配
+    inline_rx.store(0U, std::memory_order_relaxed);
+    pool_rx.store(0U, std::memory_order_relaxed);
+
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (int i = 0; i < 100; ++i) {
+        auto res = pub_res.Value().Publish(span);
+        if (!res.HasValue()) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            break;
+        }
+    }
+    g_track_thread_allocs = false;
+    const std::uint64_t publish_allocs = g_thread_alloc_count;
+
+    // 等待异步订阅者消费完 100 帧
+    int wait_ms = 0;
+    while (pool_rx.load(std::memory_order_acquire) < 100U && wait_ms < 2000) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        wait_ms += 2;
+    }
+
+    AXON_EXPECT(publish_allocs == 0U);
+    AXON_EXPECT(inline_rx.load(std::memory_order_acquire) == 100U);
+    AXON_EXPECT(pool_rx.load(std::memory_order_acquire) == 100U);
+
+    sub_inline.Value().Stop();
+    sub_pool.Value().Stop();
+    pub_res.Value().Stop();
+    runtime.Stop();
+}
+
+void TestShmZeroAllocAndStalledSlotRecovery() {
+    const std::string chan =
+        "axon_ut_shm_harden_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 1U;
+    cfg.io.max_queue_size = 256U;
+    axon::comm::TransportEntryConfig entry{};
+    entry.name = "shm";
+    entry.kind = axon::comm::TransportKind::kShm;
+    entry.shm.channel_name = chan;
+    entry.shm.slot_count = 32U;
+    entry.shm.max_payload_bytes = 512U;
+    entry.shm.unlink_on_stop = true;
+    cfg.transports.push_back(entry);
+    cfg.default_transport_name = "shm";
+
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start(cfg).HasValue());
+
+    std::atomic<bool> saw_degraded{false};
+    AXON_EXPECT(rt.SetTransportStateListener("shm", [&saw_degraded](axon::comm::EndpointState st) {
+                      if (st == axon::comm::EndpointState::kDegraded) {
+                          saw_degraded.store(true, std::memory_order_release);
+                      }
+                  }).HasValue());
+
+    std::atomic<std::uint32_t> rx_count{0U};
+    axon::comm::QosPolicy sub_qos{};
+    sub_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto sub_res = rt.CreateSubscriber(
+        "vehicle/shm/zero_alloc_topic",
+        [&rx_count](const axon::comm::FrameView& frame) noexcept {
+            if (frame.payload.Size() == 128U) {
+                rx_count.fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        sub_qos);
+    AXON_EXPECT(sub_res.HasValue());
+
+    auto pub_res = rt.CreatePublisher("vehicle/shm/zero_alloc_topic");
+    AXON_EXPECT(pub_res.HasValue());
+
+    std::array<std::uint8_t, 128U> payload{};
+    payload.fill(0x3CU);
+    const axon::core::ConstByteSpan span(payload.data(), payload.size());
+
+    // 预热
+    for (int i = 0; i < 4; ++i) {
+        AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
+    }
+    int wait_ms = 0;
+    while (rx_count.load(std::memory_order_acquire) < 4U && wait_ms < 1000) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        wait_ms += 2;
+    }
+    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 4U);
+
+    // 稳态发送 32 帧验证 SHM 发送热路径零堆分配
+    rx_count.store(0U, std::memory_order_relaxed);
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (int i = 0; i < 32; ++i) {
+        auto res = pub_res.Value().Publish(span);
+        if (!res.HasValue()) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            break;
+        }
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    wait_ms = 0;
+    while (rx_count.load(std::memory_order_acquire) < 32U && wait_ms < 2000) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        wait_ms += 2;
+    }
+    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 32U);
+
+    // 模拟写进程崩溃/长时间卡死（通过 LoanSendBuffer 占位不提交，再发下一帧，验证读端超时跳过防队头死锁）
+    axon::comm::TransportCreateContext direct_ctx{};
+    direct_ctx.shm_config = &entry.shm;
+    auto raw_tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, direct_ctx);
+    AXON_EXPECT(raw_tr_res.HasValue());
+    auto raw_tr = std::move(raw_tr_res.Value());
+    AXON_EXPECT(raw_tr->Start().HasValue());
+
+    auto stalled_loan = raw_tr->LoanSendBuffer(128U);
+    AXON_EXPECT(stalled_loan.HasValue());
+
+    // 在 stalled_loan 未提交期间，发布后续正常帧
+    AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
+
+    // 读端应在 ~50ms 超时后跳过卡死槽位，上报 kDegraded 并成功收到第 33 帧
+    wait_ms = 0;
+    while (rx_count.load(std::memory_order_acquire) < 33U && wait_ms < 1000) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        wait_ms += 5;
+    }
+    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 33U);
+    AXON_EXPECT(saw_degraded.load(std::memory_order_acquire));
+    AXON_EXPECT(rt.SnapshotMetrics().dropped_frames >= 1U);
+
+    // 主动释放卡死租借，验证墓碑提交不会引发异常或崩溃
+    stalled_loan.Value().Abort();
+    raw_tr->Stop();
+    sub_res.Value().Stop();
+    pub_res.Value().Stop();
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -623,6 +843,8 @@ int main() {
     TestCommMonitorPeriodicSnapshot();
     TestMultiTransportAndLifetimeSafety();
     TestShmTwoRuntimesAndLargeTypedRpc();
+    TestInProcZeroAllocHotPath();
+    TestShmZeroAllocAndStalledSlotRecovery();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

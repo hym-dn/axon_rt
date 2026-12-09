@@ -22,6 +22,7 @@ namespace {
 
 constexpr std::size_t kReplyClientIdBytes = 8U;
 constexpr std::size_t kRpcErrorPayloadBytes = 4U;
+constexpr std::size_t kStackReqTopicBytes = 256U;
 
 [[nodiscard]] std::string BuildRpcRequestTopic(std::string_view service,
                                                std::string_view method) {
@@ -34,8 +35,58 @@ constexpr std::size_t kRpcErrorPayloadBytes = 4U;
     return topic;
 }
 
+[[nodiscard]] std::string_view FormatRpcRequestTopicToStack(
+    std::string_view service,
+    std::string_view method,
+    std::array<char, kStackReqTopicBytes>& stack_buf,
+    std::string& overflow_buf) noexcept {
+    constexpr std::string_view kPrefix = "axon/rpc/req/";
+    const std::size_t total = kPrefix.size() + service.size() + 1U + method.size();
+    if (total <= stack_buf.size()) {
+        char* p = stack_buf.data();
+        std::memcpy(p, kPrefix.data(), kPrefix.size());
+        p += kPrefix.size();
+        if (!service.empty()) {
+            std::memcpy(p, service.data(), service.size());
+            p += service.size();
+        }
+        *p++ = '/';
+        if (!method.empty()) {
+            std::memcpy(p, method.data(), method.size());
+        }
+        return std::string_view(stack_buf.data(), total);
+    }
+    try {
+        overflow_buf = BuildRpcRequestTopic(service, method);
+        return overflow_buf;
+    } catch (...) {
+        return {};
+    }
+}
+
+[[nodiscard]] std::string_view FormatRpcReplyTopicToStack(
+    std::uint64_t client_id, std::array<char, 40U>& buf) noexcept {
+    constexpr std::string_view kPrefix = "axon/rpc/rep/";
+    std::memcpy(buf.data(), kPrefix.data(), kPrefix.size());
+
+    std::array<char, 20U> digits{};
+    std::size_t digit_count = 0U;
+    std::uint64_t value = client_id;
+    do {
+        digits[digit_count++] = static_cast<char>('0' + (value % 10U));
+        value /= 10U;
+    } while (value > 0U);
+
+    char* dst = buf.data() + kPrefix.size();
+    for (std::size_t i = 0U; i < digit_count; ++i) {
+        dst[i] = digits[digit_count - 1U - i];
+    }
+    return std::string_view(buf.data(), kPrefix.size() + digit_count);
+}
+
 [[nodiscard]] std::string BuildRpcReplyTopic(std::uint64_t client_id) {
-    return std::string("axon/rpc/rep/") + std::to_string(client_id);
+    std::array<char, 40U> buf{};
+    return std::string(FormatRpcReplyTopicToStack(client_id, buf));
 }
 
 }  // namespace
@@ -45,11 +96,15 @@ constexpr std::size_t kRpcErrorPayloadBytes = 4U;
 RpcContext::RpcContext(std::weak_ptr<ITransport> transport,
                        const FrameHeader& header,
                        axon::core::ConstByteSpan payload,
-                       std::string reply_topic) noexcept
+                       std::string_view reply_topic) noexcept
     : transport_(std::move(transport)),
       header_(header),
-      payload_(payload),
-      reply_topic_(std::move(reply_topic)) {}
+      payload_(payload) {
+    if (!reply_topic.empty() && reply_topic.size() <= reply_topic_buf_.size()) {
+        std::memcpy(reply_topic_buf_.data(), reply_topic.data(), reply_topic.size());
+        reply_topic_len_ = reply_topic.size();
+    }
+}
 
 RpcContext::RpcContext(
     const FrameHeader& header,
@@ -77,7 +132,8 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
     }
 
     auto transport = transport_.lock();
-    if (transport == nullptr || reply_topic_.empty()) {
+    const std::string_view reply_topic = ReplyTopicView();
+    if (transport == nullptr || reply_topic.empty()) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -87,14 +143,14 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
     resp_header.version = kFrameVersion;
     resp_header.type = FrameType::kRpcResponse;
     resp_header.flags = 0U;
-    resp_header.endpoint_hash = ComputeEndpointHash(reply_topic_);
+    resp_header.endpoint_hash = ComputeEndpointHash(reply_topic);
     resp_header.correlation_id = header_.correlation_id;
     resp_header.timestamp_ns = axon::osal::MonotonicNowNs();
     resp_header.payload_size = static_cast<std::uint32_t>(response_payload.Size());
     resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
 
     replied_ = true;
-    return transport->Publish(reply_topic_, resp_header, response_payload);
+    return transport->Publish(reply_topic, resp_header, response_payload);
 }
 
 axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noexcept {
@@ -109,7 +165,8 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
     }
 
     auto transport = transport_.lock();
-    if (transport == nullptr || reply_topic_.empty()) {
+    const std::string_view reply_topic = ReplyTopicView();
+    if (transport == nullptr || reply_topic.empty()) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -126,7 +183,7 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
     resp_header.version = kFrameVersion;
     resp_header.type = FrameType::kRpcError;
     resp_header.flags = 0U;
-    resp_header.endpoint_hash = ComputeEndpointHash(reply_topic_);
+    resp_header.endpoint_hash = ComputeEndpointHash(reply_topic);
     resp_header.correlation_id = header_.correlation_id;
     resp_header.timestamp_ns = axon::osal::MonotonicNowNs();
     resp_header.payload_size = static_cast<std::uint32_t>(err_bytes.size());
@@ -134,7 +191,7 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
 
     replied_ = true;
     return transport->Publish(
-        reply_topic_, resp_header, axon::core::ConstByteSpan(err_bytes.data(), err_bytes.size()));
+        reply_topic, resp_header, axon::core::ConstByteSpan(err_bytes.data(), err_bytes.size()));
 }
 
 // --- RpcServer ---
@@ -233,9 +290,10 @@ axon::core::Result<void> RpcServer::RegisterMethod(
             const axon::core::ConstByteSpan user_payload =
                 frame.payload.Subspan(kReplyClientIdBytes);
             try {
-                RpcContext ctx(
-                    weak_transport, frame.header, user_payload,
-                    BuildRpcReplyTopic(reply_client_id));
+                std::array<char, 40U> reply_topic_buf{};
+                const std::string_view reply_topic =
+                    FormatRpcReplyTopicToStack(reply_client_id, reply_topic_buf);
+                RpcContext ctx(weak_transport, frame.header, user_payload, reply_topic);
                 cb(ctx);
             } catch (...) {
                 // 隔离服务端业务回调异常
@@ -517,10 +575,11 @@ axon::core::Result<void> RpcClient::AsyncCall(
         return direct->AsyncCall(service, method, request, timeout, std::move(callback));
     }
 
-    std::string req_topic;
-    try {
-        req_topic = BuildRpcRequestTopic(service, method);
-    } catch (const std::bad_alloc&) {
+    std::array<char, kStackReqTopicBytes> req_topic_stack{};
+    std::string req_topic_overflow{};
+    const std::string_view req_topic =
+        FormatRpcRequestTopicToStack(service, method, req_topic_stack, req_topic_overflow);
+    if (req_topic.empty()) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
@@ -643,53 +702,48 @@ axon::core::Result<std::size_t> RpcClient::Call(
     struct SyncWaitState {
         axon::osal::Mutex mutex{};
         axon::osal::ConditionVariable cv{};
+        axon::core::ByteSpan response_buffer{};
         bool done{false};
         axon::core::Result<std::size_t> result{
             axon::core::Result<std::size_t>::Err(
                 MakeCommError(axon::core::StatusCode::kInternalError))};
     };
 
-    std::shared_ptr<SyncWaitState> wait_state{};
-    try {
-        wait_state = std::make_shared<SyncWaitState>();
-    } catch (const std::bad_alloc&) {
-        return axon::core::Result<std::size_t>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-    }
+    SyncWaitState wait_state{};
+    wait_state.response_buffer = response_buffer;
 
-    auto async_res = AsyncCall(
-        service,
-        method,
-        request,
-        timeout,
-        [wait_state, response_buffer](
-            axon::core::Result<axon::core::ConstByteSpan> resp) noexcept {
-            axon::osal::LockGuard<axon::osal::Mutex> guard(wait_state->mutex);
-            if (!resp.HasValue()) {
-                wait_state->result = axon::core::Result<std::size_t>::Err(resp.Error());
+    // 仅捕获单指针（8B），落入 std::function SBO 且栈上管理 SyncWaitState，零堆分配
+    SyncWaitState* state_ptr = &wait_state;
+    auto sync_cb = [state_ptr](axon::core::Result<axon::core::ConstByteSpan> resp) noexcept {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(state_ptr->mutex);
+        if (!resp.HasValue()) {
+            state_ptr->result = axon::core::Result<std::size_t>::Err(resp.Error());
+        } else {
+            const axon::core::ConstByteSpan src = resp.Value();
+            if (src.Size() > state_ptr->response_buffer.Size()) {
+                state_ptr->result = axon::core::Result<std::size_t>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
             } else {
-                const axon::core::ConstByteSpan src = resp.Value();
-                if (src.Size() > response_buffer.Size()) {
-                    wait_state->result = axon::core::Result<std::size_t>::Err(
-                        MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-                } else {
-                    if (!src.Empty()) {
-                        std::memcpy(response_buffer.Data(), src.Data(), src.Size());
-                    }
-                    wait_state->result = axon::core::Result<std::size_t>::Ok(src.Size());
+                if (!src.Empty()) {
+                    std::memcpy(state_ptr->response_buffer.Data(), src.Data(), src.Size());
                 }
+                state_ptr->result = axon::core::Result<std::size_t>::Ok(src.Size());
             }
-            wait_state->done = true;
-            wait_state->cv.NotifyOne();
-        });
+        }
+        state_ptr->done = true;
+        state_ptr->cv.NotifyOne();
+    };
+    static_assert(sizeof(sync_cb) <= sizeof(void*) * 2U,
+                  "Sync RPC callback must fit inside std::function SBO");
 
+    auto async_res = AsyncCall(service, method, request, timeout, std::move(sync_cb));
     if (!async_res.HasValue()) {
         return axon::core::Result<std::size_t>::Err(async_res.Error());
     }
 
-    axon::osal::UniqueLock lock(wait_state->mutex);
-    wait_state->cv.Wait(lock, [&wait_state]() noexcept { return wait_state->done; });
-    return wait_state->result;
+    axon::osal::UniqueLock lock(wait_state.mutex);
+    wait_state.cv.Wait(lock, [&wait_state]() noexcept { return wait_state.done; });
+    return wait_state.result;
 }
 
 void RpcClient::Stop() noexcept {
