@@ -51,15 +51,15 @@ enum class FrameType : std::uint8_t {
  *       按规范小端线格式显式读写，避免编译器内存对齐差异。
  */
 struct FrameHeader {
-    std::uint32_t magic{kFrameMagic};       ///< 协议魔数，用于防错读与畸形帧拦截
-    std::uint8_t version{kFrameVersion};    ///< 协议版本号
-    FrameType type{FrameType::kPublish};    ///< 帧类型
-    std::uint16_t flags{0U};                ///< 保留标志位（线格式、分片、压缩等扩展位）
-    std::uint64_t endpoint_hash{0U};        ///< Topic 或 "service/method" 的 FNV-1a 64 位哈希
-    std::uint64_t correlation_id{0U};       ///< RPC 请求关联号（Pub/Sub 复用为单调消息序号）
-    std::uint64_t timestamp_ns{0U};         ///< 发送端单调时钟时间戳（纳秒）
-    std::uint32_t payload_size{0U};         ///< 紧随帧头之后的业务载荷字节数
-    std::uint32_t header_crc32{0U};         ///< 帧头前 36 字节的 IEEE CRC32 校验和
+    std::uint32_t magic{kFrameMagic};     ///< 协议魔数，用于防错读与畸形帧拦截
+    std::uint8_t version{kFrameVersion};  ///< 协议版本号
+    FrameType type{FrameType::kPublish};  ///< 帧类型
+    std::uint16_t flags{0U};              ///< 保留标志位（线格式、分片、压缩等扩展位）
+    std::uint64_t endpoint_hash{0U};      ///< Topic 或 "service/method" 的 FNV-1a 64 位哈希
+    std::uint64_t correlation_id{0U};     ///< RPC 请求关联号（Pub/Sub 复用为单调消息序号）
+    std::uint64_t timestamp_ns{0U};       ///< 发送端单调时钟时间戳（纳秒）
+    std::uint32_t payload_size{0U};       ///< 紧随帧头之后的业务载荷字节数
+    std::uint32_t header_crc32{0U};       ///< 帧头前 36 字节的 IEEE CRC32 校验和
 };
 
 static_assert(sizeof(FrameHeader) == kFrameHeaderSize,
@@ -71,9 +71,9 @@ static_assert(sizeof(FrameHeader) == kFrameHeaderSize,
  * @note `payload` 的生命周期仅限于当前回调调用期；如需异步持有必须显式拷贝。
  */
 struct FrameView {
-    FrameHeader header{};                           ///< 解析后的帧头元数据
-    axon::core::ConstByteSpan payload{};            ///< 只读业务载荷字节视图
-    E2ECheckStatus e2e_status{E2ECheckStatus::kOk}; ///< E2E 保护校验结果（未启用时固定为 kOk）
+    FrameHeader header{};                            ///< 解析后的帧头元数据
+    axon::core::ConstByteSpan payload{};             ///< 只读业务载荷字节视图
+    E2ECheckStatus e2e_status{E2ECheckStatus::kOk};  ///< E2E 保护校验结果（未启用时固定为 kOk）
 };
 
 /**
@@ -100,8 +100,8 @@ struct FrameView {
  * @return 成功返回 `Result<void>::Ok()`；缓冲区不足返回 `kBufferTooSmall`，
  *         `payload_size` 超限或字段非法返回 `kInvalidArgument`。
  */
-[[nodiscard]] axon::core::Result<void> EncodeFrameHeader(
-    const FrameHeader& header, axon::core::ByteSpan dst) noexcept;
+[[nodiscard]] axon::core::Result<void> EncodeFrameHeader(const FrameHeader& header,
+                                                         axon::core::ByteSpan dst) noexcept;
 
 /**
  * @brief 从只读字节缓冲区解码并严格校验 `FrameHeader`（魔数、版本、帧类型、载荷上限与 CRC32）。
@@ -111,7 +111,7 @@ struct FrameView {
  * @return 成功返回 `Result<void>::Ok()`；缓冲截断返回 `kBufferTooSmall`，
  *         魔数/版本/类型/CRC 校验失败返回 `kSerializationFailed`。
  */
-[[nodiscard]] axon::core::Result<void> DecodeFrameHeader(
-    axon::core::ConstByteSpan src, FrameHeader& out) noexcept;
+[[nodiscard]] axon::core::Result<void> DecodeFrameHeader(axon::core::ConstByteSpan src,
+                                                         FrameHeader& out) noexcept;
 
 }  // namespace axon::comm

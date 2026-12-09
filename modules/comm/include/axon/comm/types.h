@@ -139,9 +139,10 @@ struct TransportEntryConfig {
  *       （若 `default_transport_name` 为空则默认取 `transports` 第一项）。
  */
 struct CommConfig {
-    std::string node_name{"axon_node"};              ///< 节点逻辑名称
-    IoRuntimeConfig io{};                            ///< IO 事件循环与线程池配置
-    std::string default_transport_name{"default"};   ///< 默认传输实例名（对应 `QosPolicy::transport_name` 为空）
+    std::string node_name{"axon_node"};  ///< 节点逻辑名称
+    IoRuntimeConfig io{};                ///< IO 事件循环与线程池配置
+    std::string default_transport_name{
+        "default"};  ///< 默认传输实例名（对应 `QosPolicy::transport_name` 为空）
     std::vector<TransportEntryConfig> transports{};  ///< 传输后端列表（为空时自动创建默认 InProc）
 };
 

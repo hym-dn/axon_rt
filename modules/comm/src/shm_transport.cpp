@@ -368,9 +368,6 @@ public:
         };
 
         LoanedBuffer loaned(span, ticket, region_ref, std::move(on_abort));
-        if (payload_size == 0U) {
-            loaned.MarkValidZeroLength();
-        }
         return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
     }
 

@@ -54,8 +54,8 @@ std::uint32_t ComputeHeaderCrc32(const FrameHeader& header) noexcept {
     return axon::core::Crc32Ieee(axon::core::ConstByteSpan(prefix.data(), prefix.size()));
 }
 
-axon::core::Result<void> EncodeFrameHeader(
-    const FrameHeader& header, axon::core::ByteSpan dst) noexcept {
+axon::core::Result<void> EncodeFrameHeader(const FrameHeader& header,
+                                           axon::core::ByteSpan dst) noexcept {
     if (dst.Size() < kFrameHeaderSize || dst.Data() == nullptr) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
@@ -66,7 +66,6 @@ axon::core::Result<void> EncodeFrameHeader(
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
-
     SerializeHeaderPrefix(header, dst.First(kCrcCoveredBytes));
     const std::uint32_t crc =
         axon::core::Crc32Ieee(axon::core::ConstByteSpan(dst.Data(), kCrcCoveredBytes));
@@ -74,8 +73,8 @@ axon::core::Result<void> EncodeFrameHeader(
     return axon::core::Result<void>::Ok();
 }
 
-axon::core::Result<void> DecodeFrameHeader(
-    axon::core::ConstByteSpan src, FrameHeader& out) noexcept {
+axon::core::Result<void> DecodeFrameHeader(axon::core::ConstByteSpan src,
+                                           FrameHeader& out) noexcept {
     if (src.Size() < kFrameHeaderSize || src.Data() == nullptr) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
@@ -85,14 +84,11 @@ axon::core::Result<void> DecodeFrameHeader(
     const std::uint8_t version = src[4];
     const std::uint8_t raw_type = src[5];
     const std::uint16_t flags = axon::core::ReadLittleEndian16(src.Subspan(6U, 2U)).Value();
-    const std::uint64_t endpoint_hash =
-        axon::core::ReadLittleEndian64(src.Subspan(8U, 8U)).Value();
+    const std::uint64_t endpoint_hash = axon::core::ReadLittleEndian64(src.Subspan(8U, 8U)).Value();
     const std::uint64_t correlation_id =
         axon::core::ReadLittleEndian64(src.Subspan(16U, 8U)).Value();
-    const std::uint64_t timestamp_ns =
-        axon::core::ReadLittleEndian64(src.Subspan(24U, 8U)).Value();
-    const std::uint32_t payload_size =
-        axon::core::ReadLittleEndian32(src.Subspan(32U, 4U)).Value();
+    const std::uint64_t timestamp_ns = axon::core::ReadLittleEndian64(src.Subspan(24U, 8U)).Value();
+    const std::uint32_t payload_size = axon::core::ReadLittleEndian32(src.Subspan(32U, 4U)).Value();
     const std::uint32_t expected_crc =
         axon::core::ReadLittleEndian32(src.Subspan(kCrcCoveredBytes, 4U)).Value();
 

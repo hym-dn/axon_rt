@@ -61,12 +61,12 @@ public:
      * @param on_abort 未提交即析构时触发的清理/回滚回调。
      */
     LoanedBuffer(axon::core::ByteSpan payload, std::uint64_t slot_token,
-                 std::shared_ptr<void> owner,
-                 std::function<void(std::uint64_t)> on_abort) noexcept
+                 std::shared_ptr<void> owner, std::function<void(std::uint64_t)> on_abort) noexcept
         : payload_(payload),
           slot_token_(slot_token),
           owner_(std::move(owner)),
-          on_abort_(std::move(on_abort)) {}
+          on_abort_(std::move(on_abort)),
+          valid_(true) {}
 
     /// @brief 移动构造函数，转移借用槽位所有权。
     LoanedBuffer(LoanedBuffer&& other) noexcept
@@ -115,8 +115,8 @@ public:
     /// @brief 获取后端槽位/票据标识。
     [[nodiscard]] std::uint64_t SlotToken() const noexcept { return slot_token_; }
 
-    /// @brief 查询借用缓冲是否有效（允许 0 字节载荷但已持有效句柄）。
-    [[nodiscard]] bool Valid() const noexcept { return valid_ || payload_.Data() != nullptr; }
+    /// @brief 查询借用缓冲是否有效（允许 0 字节载荷）。
+    [[nodiscard]] bool Valid() const noexcept { return valid_; }
 
     /// @brief 标记本缓冲已提交，取消析构时的自动回滚（供 `CommitSendBuffer` 内部调用）。
     void MarkCommitted() noexcept {
@@ -139,9 +139,6 @@ public:
         valid_ = false;
     }
 
-    /// @brief 创建代表 0 字节有效借用的辅助标记（供内部零载荷提交路径使用）。
-    void MarkValidZeroLength() noexcept { valid_ = true; }
-
 private:
     axon::core::ByteSpan payload_{};
     std::uint64_t slot_token_{0U};
@@ -159,8 +156,7 @@ private:
 class IDirectRpcTransport : private axon::core::NonMovable {
 public:
     using DirectRpcHandler = std::function<void(
-        const FrameHeader& req_header,
-        axon::core::ConstByteSpan request_payload,
+        const FrameHeader& req_header, axon::core::ConstByteSpan request_payload,
         std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> reply_ok,
         std::function<axon::core::Result<void>(axon::core::ErrorCode)> reply_err)>;
 
@@ -179,18 +175,15 @@ public:
 
     /// @brief 经原生协议栈发起异步 RPC 调用。
     [[nodiscard]] virtual axon::core::Result<void> AsyncCall(
-        std::string_view service,
-        std::string_view method,
-        axon::core::ConstByteSpan request,
-        axon::osal::Milliseconds timeout,
-        DirectRpcCallback callback) noexcept = 0;
+        std::string_view service, std::string_view method, axon::core::ConstByteSpan request,
+        axon::osal::Milliseconds timeout, DirectRpcCallback callback) noexcept = 0;
 };
 
 /**
  * @brief 传输层统一插件抽象接口。
  *
- * @note 所有内置后端（`InProc` / `SHM` / `TCP`）与可选三方插件（`ZeroMQ` / `SOME/IP` / `FDBus` / `DDS` / `Iceoryx`）
- *       均实现本接口，保证上层业务代码与具体传输协议完全解耦。
+ * @note 所有内置后端（`InProc` / `SHM` / `TCP`）与可选三方插件（`ZeroMQ` / `SOME/IP` / `FDBus` /
+ * `DDS` / `Iceoryx`） 均实现本接口，保证上层业务代码与具体传输协议完全解耦。
  */
 class ITransport : private axon::core::NonMovable {
 public:
@@ -231,7 +224,8 @@ public:
     [[nodiscard]] virtual bool IsRunning() const noexcept = 0;
 
     /**
-     * @brief 查询传输后端当前生命周期状态（默认按 `IsRunning()` 映射，有状态后端可覆写返回 `kDegraded`）。
+     * @brief 查询传输后端当前生命周期状态（默认按 `IsRunning()` 映射，有状态后端可覆写返回
+     * `kDegraded`）。
      *
      * @return 对应的 `EndpointState` 枚举值。
      */
@@ -240,7 +234,8 @@ public:
     }
 
     /**
-     * @brief 注册传输链路状态变更回调（供 `CommRuntime` / 端点感知 `kReady`/`kDegraded`/`kStopped`）。
+     * @brief 注册传输链路状态变更回调（供 `CommRuntime` / 端点感知
+     * `kReady`/`kDegraded`/`kStopped`）。
      *
      * @param listener 状态变更回调（传入空函数表示清除监听）。
      */
@@ -252,12 +247,12 @@ public:
      * @param topic 目标主题名称，不能为空。
      * @param header 通信帧头元数据。
      * @param payload 只读载荷字节视图。
-     * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，入参非法返回 `kInvalidArgument`。
+     * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，入参非法返回
+     * `kInvalidArgument`。
      * @note 线程安全；严禁在持锁状态下调用外部订阅回调。
      */
     [[nodiscard]] virtual axon::core::Result<void> Publish(
-        std::string_view topic,
-        const FrameHeader& header,
+        std::string_view topic, const FrameHeader& header,
         axon::core::ConstByteSpan payload) noexcept = 0;
 
     /**
@@ -280,13 +275,9 @@ public:
         try {
             auto storage = std::make_shared<std::vector<std::uint8_t>>(payload_size);
             axon::core::ByteSpan span =
-                payload_size == 0U
-                    ? axon::core::ByteSpan{}
-                    : axon::core::ByteSpan(storage->data(), storage->size());
+                payload_size == 0U ? axon::core::ByteSpan{}
+                                   : axon::core::ByteSpan(storage->data(), storage->size());
             LoanedBuffer loaned(span, 0U, std::move(storage), nullptr);
-            if (payload_size == 0U) {
-                loaned.MarkValidZeroLength();
-            }
             return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
         } catch (const std::bad_alloc&) {
             return axon::core::Result<LoanedBuffer>::Err(
@@ -306,9 +297,7 @@ public:
      * @return 成功返回 `Result<void>::Ok()`；失败返回对应 `ErrorCode`。
      */
     [[nodiscard]] virtual axon::core::Result<void> CommitSendBuffer(
-        std::string_view topic,
-        const FrameHeader& header,
-        LoanedBuffer&& buffer) noexcept {
+        std::string_view topic, const FrameHeader& header, LoanedBuffer&& buffer) noexcept {
         const axon::core::ConstByteSpan payload = buffer.ConstPayloadSpan();
         auto res = Publish(topic, header, payload);
         buffer.MarkCommitted();
@@ -331,8 +320,7 @@ public:
      * @return 成功返回非零 `SubscriptionToken`；失败返回 `ErrorDomain::kComm` 错误码。
      */
     [[nodiscard]] virtual axon::core::Result<SubscriptionToken> Subscribe(
-        std::string_view topic,
-        FrameHandler handler,
+        std::string_view topic, FrameHandler handler,
         DispatchMode dispatch_mode = DispatchMode::kEventLoop) noexcept = 0;
 
     /**
@@ -381,11 +369,11 @@ public:
      * @param creator 工厂构造函数，不能为空。
      * @return 成功返回 `Result<void>::Ok()`；工厂为空返回 `kInvalidArgument`。
      */
-    [[nodiscard]] static axon::core::Result<void> Register(
-        TransportKind kind, TransportCreator creator) noexcept;
+    [[nodiscard]] static axon::core::Result<void> Register(TransportKind kind,
+                                                           TransportCreator creator) noexcept;
 
     /**
-     * @brief 按类型创建传输后端实例（内置 `kInProc` 开箱即用）。
+     * @brief 按类型创建传输后端实例（内置 `kInProc` 与 `kShm` 开箱即用）。
      *
      * @param kind 目标传输后端类型。
      * @param ctx 创建上下文。
