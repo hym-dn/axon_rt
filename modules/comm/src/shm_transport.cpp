@@ -108,25 +108,44 @@ namespace axon::comm {
 
 namespace {
 
-constexpr std::uint32_t kShmMagic = 0x4158534DU;  // "AXSM"
+// -------------------------------------------------------------------------------------------------
+// 协议常量与编译期硬件能力校验
+// -------------------------------------------------------------------------------------------------
+constexpr std::uint32_t kShmMagic = 0x4158534DU;  // "AXSM"，用于校验共享内存段是否已被本协议初始化
 constexpr std::uint32_t kShmVersion = 3U;         // v3: 多档分级 Slab MemPool + 内核唤醒
-constexpr std::size_t kCacheLineBytes = axon::core::kCacheLineSize;
-constexpr std::size_t kMaxShmTotalBytes = 256U * 1024U * 1024U;  // 单段共享内存上限 256 MiB
-constexpr std::uint32_t kMaxSlabTiers = 4U;
-constexpr std::uint32_t kSmallTierPayloadBytes = 256U;
-constexpr std::uint32_t kMediumTierPayloadBytes = 4096U;
-constexpr std::uint32_t kInvalidChunkIdx = 0x00FFFFFFU;
-constexpr std::uint32_t kInvalidChunkHandle = std::numeric_limits<std::uint32_t>::max();
-constexpr std::uint64_t kStalledRingTimeoutNs = 50'000'000ULL;  // 50ms 防对端崩溃队头卡死
-constexpr std::size_t kDispatchPoolCapacity = 512U;
-constexpr std::size_t kMaxInlineMatchedSlots = 64U;
-constexpr std::uint32_t kInvalidNodeIdx = std::numeric_limits<std::uint32_t>::max();
+constexpr std::size_t kCacheLineBytes =
+    axon::core::kCacheLineSize;  // 通常为 64B，用于避免跨核伪共享
+constexpr std::size_t kMaxShmTotalBytes =
+    256U * 1024U * 1024U;                    // 单段共享内存上限 256 MiB，防畸形配置耗尽内存
+constexpr std::uint32_t kMaxSlabTiers = 4U;  // 最多支持 4 档不同尺寸的 Slab 池
+constexpr std::uint32_t kSmallTierPayloadBytes = 256U;    // 自动分级：小包档单块上限 256B
+constexpr std::uint32_t kMediumTierPayloadBytes = 4096U;  // 自动分级：中包档单块上限 4KB
+constexpr std::uint32_t kInvalidChunkIdx =
+    0x00FFFFFFU;  // 24 位空闲链表结束哨兵（同时限制单档最多 16M-1 块）
+constexpr std::uint32_t kInvalidChunkHandle =
+    std::numeric_limits<std::uint32_t>::max();  // 无效 Chunk 句柄（0xFFFFFFFF）
+constexpr std::uint64_t kStalledRingTimeoutNs =
+    50'000'000ULL;  // 50ms：若某环槽长期停在奇数状态（写进程崩溃），超时跳过防队头卡死
+constexpr std::size_t kDispatchPoolCapacity = 512U;  // 本进程预分配异步派发节点数
+constexpr std::size_t kMaxInlineMatchedSlots =
+    64U;  // 单次收包栈上快照订阅者上限（超限时才回退 vector）
+constexpr std::uint32_t kInvalidNodeIdx =
+    std::numeric_limits<std::uint32_t>::max();  // 派发节点池空闲链尾哨兵
 
+// 跨进程共享内存中的原子操作必须由硬件无锁指令直接完成（不能退化为进程内互斥锁，否则跨进程失效）
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
               "Cross-process SHM requires lock-free 64-bit atomics");
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free,
               "Cross-process SHM requires lock-free 32-bit atomics");
 
+// -------------------------------------------------------------------------------------------------
+// 位打包工具：
+// 1) TaggedHead (64B 原子栈顶) = [高 32 位: 单调递增版本 tag] | [低 32 位: 栈顶 chunk_idx]
+//    作用：解决无锁 Treiber Stack 经典的 ABA 问题——即使 chunk_idx 被弹出又压回，tag 也已变化，CAS
+//    会安全失败重试。
+// 2) ChunkHandle (32 位跨进程句柄) = [高 8 位: tier_id (0..3)] | [低 24 位: chunk_idx]
+//    作用：不同进程 mmap 的虚拟地址基址不同，不能在共享内存里存裸指针，只能传递相对句柄。
+// -------------------------------------------------------------------------------------------------
 [[nodiscard]] constexpr std::uint64_t PackTaggedHead(std::uint32_t tag,
                                                      std::uint32_t idx) noexcept {
     return (static_cast<std::uint64_t>(tag) << 32U) | static_cast<std::uint64_t>(idx);
@@ -164,7 +183,8 @@ struct alignas(kCacheLineBytes) ShmSlabTierMeta {
     std::uint8_t pad[32];
 };
 static_assert(sizeof(ShmSlabTierMeta) == 64U, "ShmSlabTierMeta must be 64 bytes");
-static_assert(std::is_standard_layout_v<ShmSlabTierMeta>, "ShmSlabTierMeta must remain standard-layout");
+static_assert(std::is_standard_layout_v<ShmSlabTierMeta>,
+              "ShmSlabTierMeta must remain standard-layout");
 
 /// @brief 共享内存控制块（384 字节 = 6 条 64B 缓存行：2 条全局控制 + 4 条分级 Slab 元数据）。
 struct alignas(kCacheLineBytes) ShmControlBlock {
@@ -199,8 +219,7 @@ struct ShmRingEntry {
     std::uint32_t reserved;
 };
 static_assert(sizeof(ShmRingEntry) == 16U, "ShmRingEntry must be 16 bytes");
-static_assert(std::is_standard_layout_v<ShmRingEntry>,
-              "ShmRingEntry must remain standard-layout");
+static_assert(std::is_standard_layout_v<ShmRingEntry>, "ShmRingEntry must remain standard-layout");
 
 /// @brief 共享内存 MemPool 单个 Chunk 头部（64B 对齐，紧随其后为直接零拷贝载荷区）。
 struct alignas(kCacheLineBytes) ShmChunkHeader {
@@ -210,7 +229,8 @@ struct alignas(kCacheLineBytes) ShmChunkHeader {
     std::uint8_t pad[16];
 };
 static_assert(sizeof(ShmChunkHeader) == 64U, "ShmChunkHeader must be 64 bytes");
-static_assert(std::is_standard_layout_v<ShmChunkHeader>, "ShmChunkHeader must remain standard-layout");
+static_assert(std::is_standard_layout_v<ShmChunkHeader>,
+              "ShmChunkHeader must remain standard-layout");
 
 /// @brief 独立托管的传输层统计计数器（供异步任务安全共享，消除裸 `this` 捕获）。
 struct ShmCounters {
@@ -254,8 +274,7 @@ struct ShmRegion {
         return tid < tier_count && idx < tiers[tid].chunk_count;
     }
 
-    [[nodiscard]] ShmChunkHeader* ChunkAt(std::uint8_t tier_id,
-                                          std::uint32_t chunk_idx) noexcept {
+    [[nodiscard]] ShmChunkHeader* ChunkAt(std::uint8_t tier_id, std::uint32_t chunk_idx) noexcept {
         const LocalTierView& tv = tiers[tier_id];
         std::uint8_t* ptr = tv.chunks_base + static_cast<std::size_t>(chunk_idx) * tv.chunk_stride;
         // chunk_stride 经 CheckedAlignUp 保证 64 字节对齐，满足 ShmChunkHeader 对齐要求
@@ -274,7 +293,14 @@ struct ShmRegion {
         return reinterpret_cast<std::uint8_t*>(chunk) + sizeof(ShmChunkHeader);
     }
 
-    /// @brief 从指定档位的 ABA-safe 无锁空闲栈弹出一个 Chunk，并置 `ref_count = 1`。
+    /// @brief 从指定档位的 ABA-safe 无锁空闲栈（Treiber Stack）弹出一个 Chunk，并初始化 `ref_count
+    /// = 1`。
+    /// @note 内存序说明：
+    ///       - 读取 `free_head` 用 `acquire`，确保能看到前一个归还者写入 `chunk->next_free`
+    ///       的结果；
+    ///       - CAS 成功用 `acq_rel`，既同步前驱写入，又保证本线程后续对 Chunk 的修改不会重排到 CAS
+    ///       之前；
+    ///       - 出栈后将 `ref_count` 置为 1（代表调用方 / 环形队列持有的初始所有权）。
     [[nodiscard]] std::uint32_t PopFromTier(std::uint8_t tier_id) noexcept {
         ShmSlabTierMeta& meta = ctrl->tiers[tier_id];
         const std::uint32_t limit = tiers[tier_id].chunk_count;
@@ -282,9 +308,11 @@ struct ShmRegion {
         for (;;) {
             const std::uint32_t idx = UnpackIndex(head);
             if (idx == kInvalidChunkIdx || idx >= limit) {
-                return kInvalidChunkIdx;
+                return kInvalidChunkIdx;  // 本档已空（或越界防御）
             }
+            // 读取当前栈顶节点的下一个空闲索引，准备将其推为新栈顶
             const std::uint32_t next = ChunkAt(tier_id, idx)->next_free;
+            // 每次 CAS 都递增高 32 位 tag，彻底杜绝 ABA 问题
             const std::uint64_t desired = PackTaggedHead(UnpackTag(head) + 1U, next);
             if (meta.free_head.compare_exchange_weak(head, desired, std::memory_order_acq_rel,
                                                      std::memory_order_acquire)) {
@@ -293,10 +321,13 @@ struct ShmRegion {
                 chunk->ref_count.store(1U, std::memory_order_release);
                 return idx;
             }
+            // CAS 失败时 `head` 已被自动更新为最新栈顶值，继续下一轮重试
         }
     }
 
-    /// @brief 将已归零的 Chunk 压回所属档位的无锁空闲栈。
+    /// @brief 将 `ref_count` 已归零的 Chunk 压回所属档位的无锁空闲栈。
+    /// @note 只有在 `ReleaseChunk` 确认 `fetch_sub(1) == 1` 后才会调用，
+    ///       此时没有任何写端或读端再引用该 Chunk，修改 `chunk->next_free` 完全无竞争。
     void PushToTier(std::uint8_t tier_id, std::uint32_t idx) noexcept {
         ShmSlabTierMeta& meta = ctrl->tiers[tier_id];
         ShmChunkHeader* chunk = ChunkAt(tier_id, idx);
@@ -312,20 +343,27 @@ struct ShmRegion {
     }
 
     /// @brief 按需分配最小匹配档位 Chunk；若该档临时耗尽则自动向上一档溢出借用。
+    /// @note 档位在初始化时保证按 `payload_bytes` 严格递增（如 256B -> 4KB -> max），
+    ///       因此顺序遍历即可天然实现“最佳匹配 + 向上借用”。
     [[nodiscard]] std::uint32_t AllocateChunk(std::size_t payload_size) noexcept {
         for (std::uint32_t t = 0U; t < tier_count; ++t) {
             if (tiers[t].payload_bytes < payload_size) {
-                continue;
+                continue;  // 当前档位容量不够，尝试更大一档
             }
             const std::uint32_t idx = PopFromTier(static_cast<std::uint8_t>(t));
             if (idx != kInvalidChunkIdx) {
                 return PackChunkHandle(static_cast<std::uint8_t>(t), idx);
             }
+            // 当前档位暂时耗尽，不直接报错，继续向更大档位借用
         }
         return kInvalidChunkHandle;
     }
 
     /// @brief 读端原子尝试增加 Chunk 引用计数（仅当 `ref_count > 0` 时成功）。
+    /// @note 为什么不能直接用 `fetch_add(1)`？
+    ///       因为读端从环槽拿到 `handle` 到执行加引用之间，写端可能刚好套圈覆盖了该环槽并把旧 Chunk
+    ///       的 `ref_count` 减到 0（正在或已经压回空闲栈）。使用 `while (cur > 0)` + CAS，可以确保
+    ///       绝不会把一个已归零待回收的 Chunk“复活”（resurrect）。
     [[nodiscard]] bool TryAddRef(std::uint32_t handle) noexcept {
         if (!IsValidHandle(handle)) {
             return false;
@@ -338,10 +376,15 @@ struct ShmRegion {
                 return true;
             }
         }
-        return false;
+        return false;  // 引用计数已为 0，说明该 Chunk 已被回收或正在回收，读端放弃本帧
     }
 
     /// @brief 原子扣减 Chunk 引用计数；归零时自动归还至对应分级 Slab 档位。
+    /// @note 完整引用计数生命周期：
+    ///       1) `PopFromTier` 分配时 ref = 1（归属 LoanedBuffer；Commit 后转交给 ShmRingEntry）；
+    ///       2) 读端 `PollLoop` 读到时 `TryAddRef` (+1)，若有 K 个异步订阅者再 `fetch_add(K)`；
+    ///       3) 环形槽位被新帧覆盖时释放旧句柄 (-1)，各读端/异步回调读完各自释放 (-1)；
+    ///       4) 最后一个持有者执行 `fetch_sub(1)` 返回 1（即减后为 0），安全压回原档位空闲栈。
     void ReleaseChunk(std::uint32_t handle) noexcept {
         if (!IsValidHandle(handle)) {
             return;
@@ -364,12 +407,12 @@ struct PlannedTier {
 
 /// @brief 根据配置生成多档分级 Slab 布局计划（自动分级或校验用户自定义档位）。
 [[nodiscard]] axon::core::Result<std::size_t> BuildSlabPlan(
-    const ShmTransportConfig& cfg, std::size_t ring_bytes, 
+    const ShmTransportConfig& cfg, std::size_t ring_bytes,
     axon::core::StaticVector<PlannedTier, kMaxSlabTiers>& out_tiers,
     std::uint32_t& out_max_payload) noexcept {
     const std::uint32_t ring_count = cfg.slot_count;
     axon::core::StaticVector<ShmSlabTierConfig, kMaxSlabTiers> raw_tiers{};
-    
+
     if (!cfg.slab_tiers.empty()) {
         if (cfg.slab_tiers.size() > kMaxSlabTiers) {
             return axon::core::Result<std::size_t>::Err(
@@ -416,9 +459,8 @@ struct PlannedTier {
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
         const std::size_t stride = stride_res.Value();
-        if (cursor >= kMaxShmTotalBytes ||
-            static_cast<std::size_t>(raw_tiers[i].chunk_count) >
-                (kMaxShmTotalBytes - cursor) / stride) {
+        if (cursor >= kMaxShmTotalBytes || static_cast<std::size_t>(raw_tiers[i].chunk_count) >
+                                               (kMaxShmTotalBytes - cursor) / stride) {
             return axon::core::Result<std::size_t>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
@@ -460,8 +502,7 @@ void InvokeShmSlot(const std::shared_ptr<ShmSubscriptionSlot>& slot, const Frame
         ++slot->inflight_count;
     }
 
-    const SubscriptionToken prev_token
-     = g_shm_active_callback_token;
+    const SubscriptionToken prev_token = g_shm_active_callback_token;
     g_shm_active_callback_token = slot->token;
 
     if (counters != nullptr) {
@@ -510,10 +551,9 @@ struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
     ShmDispatchPool() noexcept {
         for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kDispatchPoolCapacity); ++i) {
             nodes[i].pool_index = i;
-            nodes[i].next_free =
-                (i + 1U < static_cast<std::uint32_t>(kDispatchPoolCapacity))
-                    ? (i + 1U)
-                    : kInvalidNodeIdx;
+            nodes[i].next_free = (i + 1U < static_cast<std::uint32_t>(kDispatchPoolCapacity))
+                                     ? (i + 1U)
+                                     : kInvalidNodeIdx;
         }
         free_head = 0U;
     }
@@ -564,6 +604,10 @@ struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
 };
 
 void ShmDispatchNode::Execute() noexcept {
+    // 1. 先把所有共享所有权移入当前栈帧局部变量，再立刻归还派发节点本身：
+    //    - 缩短 DispatchNode 占用时间，提高节点池复用率；
+    //    - 即使本回调运行期间外层调用了 Stop()，局部变量 `region_ref` 仍保活共享内存映射，
+    //      保证 `PayloadAt(chunk)` 不会发生悬垂访问或段错误。
     auto pool_ref = std::move(pool);
     auto region_ref = std::move(region);
     auto sub_slot = std::move(slot);
@@ -575,6 +619,8 @@ void ShmDispatchNode::Execute() noexcept {
         pool_ref->Release(this);
     }
 
+    // 2. 直接构造指向共享内存物理页的只读视图并触发用户回调（零拷贝），完成后释放本订阅者持有的 1
+    // 份引用
     if (region_ref != nullptr && region_ref->IsValidHandle(handle)) {
         if (sub_slot != nullptr) {
             ShmChunkHeader* chunk = region_ref->ChunkAtHandle(handle);
@@ -589,6 +635,12 @@ void ShmDispatchNode::Execute() noexcept {
 }
 
 /// @brief 单调推进环槽序号至奇数 `target_odd`（防多写者并发套圈导致序号倒退）。
+/// @note Seqlock 协议约定：
+///       - 第 `ticket` 帧对应的“正在写入”状态为奇数 `2 * ticket + 1`；
+///       - “已发布可读”状态为偶数 `2 * ticket + 2`；
+///       - 在多写者并发场景下，若本写者领号后被 OS 调度暂停了整整一圈，导致该槽位已被更新的写者
+///         推进到 `cur >= target_odd`，本函数返回 `false`，写端直接放弃发布并回滚
+///         Chunk，绝不覆盖新帧。
 [[nodiscard]] bool AdvanceRingSeqToOdd(ShmRingEntry* entry, std::uint64_t target_odd) noexcept {
     std::uint64_t cur = entry->seq.load(std::memory_order_acquire);
     while (cur < target_odd) {
@@ -605,7 +657,13 @@ void ShmDispatchNode::Execute() noexcept {
  */
 class ShmTransport final : public ITransport {
 public:
-    /// @brief 构造共享内存传输后端（延迟至 `Start()` 映射共享内存与打开跨进程唤醒器）。
+    /**
+     * @brief 构造共享内存传输后端（仅保存配置与调度器引用，不分配共享内存或启动线程）。
+     *
+     * @param ctx 创建上下文，提供托管的 `EventLoop` / `ThreadPool` 指针、工作模式与 `ShmTransportConfig`。
+     * @note 实际的共享内存映射、跨进程初始化握手和接收线程均延迟至 `Start()` 执行；
+     *       `counters_` 使用 `shared_ptr` 独立托管，供异步派发节点在停机期间安全更新计数。
+     */
     explicit ShmTransport(const TransportCreateContext& ctx) noexcept
         : loop_(ctx.loop),
           pool_(ctx.pool),
@@ -613,17 +671,34 @@ public:
           shm_cfg_(ctx.shm_config != nullptr ? *ctx.shm_config : ShmTransportConfig{}),
           counters_(std::make_shared<ShmCounters>()) {}
 
-    /// @brief 析构函数，确保后台线程汇合、在途回调排空并安全解除映射。
+    /**
+     * @brief 析构函数：调用幂等的 `Stop()`，确保后台接收线程汇合、在途回调排空并安全卸载映射。
+     */
     ~ShmTransport() noexcept override { Stop(); }
 
-    /// @brief 返回传输后端类型（固定为 `TransportKind::kShm`）。
+    /**
+     * @brief 返回当前传输后端类型（固定为 `TransportKind::kShm`）。
+     */
     [[nodiscard]] TransportKind Kind() const noexcept override { return TransportKind::kShm; }
 
-    /// @brief 返回当前传输工作模式。
+    /**
+     * @brief 返回当前传输工作模式（默认 `TransportMode::kGeneral`）。
+     */
     [[nodiscard]] TransportMode Mode() const noexcept override { return mode_; }
 
     /**
-     * @brief 串行化启动后端：规划并打开多档分级 Slab 共享内存与内核唤醒器，启动事件驱动接收线程。
+     * @brief 串行化启动共享内存后端，完成以下 6 个阶段：
+     *        1. 参数校验：检查通道名非空、`slot_count >= 2` 且为 2 的幂次；
+     *        2. 布局规划：通过 `BuildSlabPlan` 计算控制块 + 环形索引区 + 多档 Slab 的总字节数与偏移；
+     *        3. 打开内核资源：创建/打开命名 `SharedMemory` 与 `CrossProcessNotifier`；
+     *        4. 多进程初始化握手：通过 `init_state` 原子 CAS (`0 -> 1 -> 2`) 竞选首创进程初始化空闲链，
+     *           非首创进程等待就绪并严格校验魔数、版本、环槽数与每档 Slab 参数完全一致；
+     *        5. 绑定本地 `region_` 与起始读游标 `initial_read_seq_`（仅消费启动后新发布的帧）；
+     *        6. 启动事件驱动后台接收线程 `axon_shm_rx`，失败时回滚状态并按配置 `Unlink`。
+     *
+     * @return 成功返回 `Result<void>::Ok()`；已运行返回 `kAlreadyExists`，参数非法/对端配置不匹配返回
+     *         `kInvalidArgument`，等待首创进程超时返回 `kTimeout`。
+     * @note 受 `lifecycle_mutex_` 保护，与 `Stop()` 严格串行，防止并发启停竞态。
      */
     [[nodiscard]] axon::core::Result<void> Start() noexcept override {
         axon::osal::LockGuard<axon::osal::Mutex> life_guard(lifecycle_mutex_);
@@ -698,6 +773,10 @@ public:
             region->tiers[t].chunk_count = planned_tiers[t].chunk_count;
         }
 
+        // 多进程并发打开同一共享内存段时的初始化握手（init_state: 0=未初始化, 1=初始化中,
+        // 2=就绪）：
+        // - 只有成功将 init_state 从 0 CAS 为 1 的进程负责写入魔数、环槽和所有档位空闲链表；
+        // - 其余同时启动的进程走 else 分支等待 init_state 变为 2，并严格校验双端配置完全一致。
         bool we_initialized = false;
         std::uint64_t expected_init = 0U;
         if (region->ctrl->init_state.compare_exchange_strong(expected_init, 1U,
@@ -714,12 +793,15 @@ public:
                                                     std::memory_order_relaxed);
             region->ctrl->waiting_readers.store(0U, std::memory_order_relaxed);
 
+            // 初始化环形索引槽：seq=0（偶数，尚无数据）、chunk_handle=无效
             for (std::uint32_t i = 0U; i < ring_count; ++i) {
                 region->ring_base[i].seq.store(0U, std::memory_order_relaxed);
                 region->ring_base[i].chunk_handle = kInvalidChunkHandle;
                 region->ring_base[i].reserved = 0U;
             }
 
+            // 将每一档 Slab 内的所有 Chunk 串联成单向空闲链表：0 -> 1 -> ... -> (N-1) ->
+            // kInvalidChunkIdx
             for (std::uint32_t t = 0U; t < tier_count; ++t) {
                 ShmSlabTierMeta& meta = region->ctrl->tiers[t];
                 meta.chunks_offset = planned_tiers[t].chunks_offset;
@@ -742,8 +824,10 @@ public:
                 region->ctrl->tiers[t].payload_bytes = 0U;
             }
 
+            // release 内存序发布 init_state=2，确保前面所有元数据与空闲链表写入对其他进程可见
             region->ctrl->init_state.store(2U, std::memory_order_release);
         } else {
+            // 非首创进程：最多等待 2s 直到初始化完成，并核对通道参数完全匹配
             const std::uint64_t deadline_ns = axon::osal::MonotonicNowNs() + 2'000'000'000ULL;
             while (region->ctrl->init_state.load(std::memory_order_acquire) != 2U) {
                 if (axon::osal::MonotonicNowNs() >= deadline_ns) {
@@ -753,8 +837,7 @@ public:
                 axon::osal::SleepFor(axon::osal::Microseconds(100));
             }
             if (region->ctrl->magic != kShmMagic || region->ctrl->version != kShmVersion ||
-                region->ctrl->ring_count != ring_count ||
-                region->ctrl->tier_count != tier_count ||
+                region->ctrl->ring_count != ring_count || region->ctrl->tier_count != tier_count ||
                 region->ctrl->max_payload_bytes != max_payload) {
                 return axon::core::Result<void>::Err(
                     MakeCommError(axon::core::StatusCode::kInvalidArgument));
@@ -774,6 +857,7 @@ public:
             axon::osal::WriteLockGuard guard(region_lock_);
             region_ = region;
         }
+        // 记录启动瞬间的全局写序号作为读游标起点（Volatile 语义：只消费启动之后新发布的帧）
         initial_read_seq_ = region->ctrl->write_seq.load(std::memory_order_acquire);
         running_.store(true, std::memory_order_release);
 
@@ -798,7 +882,15 @@ public:
     }
 
     /**
-     * @brief 幂等停机：置停机标志并立即内核唤醒读线程 → Join → 清空路由并排空回调 → 卸载映射。
+     * @brief 幂等停机：保证线程安全退出、满足“闭嘴原则”且不提前卸载仍在被异步回调引用的共享内存。
+     *
+     * 执行顺序（受 `lifecycle_mutex_` 保护）：
+     * 1. `running_.exchange(false)`：幂等拦截重复调用，并阻止新的 `Publish`/`Loan`/`Subscribe`；
+     * 2. 在 `region_lock_` 写锁下移出 `region_` 到局部变量 `region_ref`；
+     * 3. 立即调用 `notifier.Notify(1)` 唤醒可能正休眠在 `WaitFor(50ms)` 的 `rx_thread_`；
+     * 4. `rx_thread_.Join()` 等待接收线程彻底退出，确保不再产生新的投递任务；
+     * 5. 在 `route_lock_` 写锁下将全部订阅槽位 `active = false` 并移出路由表，放锁后逐一 `WaitSlotDrain`；
+     * 6. 释放 `region_ref`，若配置了 `unlink_on_stop` 则清理命名共享内存与唤醒器，最后通知 `kStopped`。
      */
     void Stop() noexcept override {
         axon::osal::LockGuard<axon::osal::Mutex> life_guard(lifecycle_mutex_);
@@ -806,6 +898,13 @@ public:
             return;
         }
 
+        // 停机顺序严格保证安全无悬垂：
+        // 1) 先切 running_=false 并摘出 region_（阻止新发包借用）；
+        // 2) 立刻触发 notifier 唤醒可能正阻塞在 WaitFor(50ms) 的接收线程，避免停机白等 50ms；
+        // 3) Join 接收线程，确保不再产生新的投递任务；
+        // 4) 清空路由表并等待全部在途回调排空（闭嘴原则）；
+        // 5) 最后才释放本对象持有的 region_ref（若仍有已投递的异步节点，它们各自持有
+        // shared_ptr<ShmRegion>）。
         std::shared_ptr<ShmRegion> region_ref{};
         {
             axon::osal::WriteLockGuard guard(region_lock_);
@@ -843,19 +942,33 @@ public:
         NotifyState(EndpointState::kStopped);
     }
 
-    /// @brief 查询后端是否正在运行。
+    /**
+     * @brief 查询后端是否处于运行状态（`acquire` 语义，无锁）。
+     */
     [[nodiscard]] bool IsRunning() const noexcept override {
         return running_.load(std::memory_order_acquire);
     }
 
-    /// @brief 注册链路状态变更监听器。
+    /**
+     * @brief 注册或清除链路状态变更监听器（如 `kReady` / `kDegraded` / `kStopped`）。
+     *
+     * @param listener 状态变更回调；传入空函数表示取消监听。
+     * @note 仅在 `state_listener_mutex_` 内保存回调副本，触发回调时绝不持锁（见 `NotifyState`）。
+     */
     void SetStateListener(TransportStateCallback listener) noexcept override {
         axon::osal::LockGuard<axon::osal::Mutex> guard(state_listener_mutex_);
         state_listener_ = std::move(listener);
     }
 
     /**
-     * @brief 两阶段零拷贝第一阶段：按 `payload_size` 从最小匹配分级 Slab 借出 Chunk 载荷区。
+     * @brief 两阶段零拷贝第一阶段：从共享内存分级 Slab 池借出一块可直接写入载荷的 Chunk。
+     *
+     * @param payload_size 期望写入的业务载荷字节数（允许为 0，上限 `max_payload_bytes`）。
+     * @return 成功返回独占 RAII 句柄 `LoanedBuffer`（其 `PayloadSpan()` 直指 SHM 物理页）；
+     *         未运行返回 `kUnavailable`，载荷超限或各可用档位均已耗尽返回 `kBufferTooSmall`。
+     * @note 1. 自动匹配最小可容纳档位，若该档已空则向上一档溢出借用；
+     *       2. 借出的 Chunk 初始 `ref_count = 1`，若调用方未 `CommitSendBuffer` 即析构 `LoanedBuffer`，
+     *          `on_abort` 会自动调用 `ReleaseChunk` 归还 Slab，完全不占用环形队列槽位。
      */
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanSendBuffer(
         std::size_t payload_size) noexcept override {
@@ -882,19 +995,32 @@ public:
                                         ? axon::core::ByteSpan{}
                                         : axon::core::ByteSpan(payload_ptr, payload_size);
 
+        // 若调用方拿到 LoanedBuffer 后未调用 CommitSendBuffer（例如序列化失败提前 return），
+        // 析构时直接把 Chunk 归还对应档位 Slab，完全不占用环形队列槽位。
         auto on_abort = [region_ref](std::uint64_t aborted_handle) noexcept {
             region_ref->ReleaseChunk(static_cast<std::uint32_t>(aborted_handle));
         };
         static_assert(sizeof(on_abort) <= sizeof(void*) * 2U,
                       "LoanedBuffer abort callback must fit inside std::function SBO");
 
+        // 同时把 region_ref 交给 LoanedBuffer::owner_：
+        // 1) 保活共享内存映射，防止发包期间 Stop() 导致写悬垂内存；
+        // 2) CommitSendBuffer 时通过 OwnerPtr() 校验归属，防止把 A 通道借出的缓冲提交到 B 通道。
         LoanedBuffer loaned(span, static_cast<std::uint64_t>(handle), region_ref,
                             std::move(on_abort));
         return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
     }
 
     /**
-     * @brief 两阶段零拷贝第二阶段：校验归属权、编码帧头、发布 `ChunkHandle` 至环形队列并按需内核唤醒。
+     * @brief 两阶段零拷贝第二阶段：将已填充载荷的 `LoanedBuffer` 原子发布到跨进程环形队列。
+     *
+     * @param topic 目标主题名（用于兜底计算 `endpoint_hash`），不能为空。
+     * @param header 通信帧头元数据（函数内部会自动规范化 `endpoint_hash` 与 `payload_size` 并签写 CRC32）。
+     * @param buffer 必须是由本 `ShmTransport` 实例 `LoanSendBuffer()` 借出的有效句柄。
+     * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，非本实例借出/句柄非法返回
+     *         `kInvalidArgument`，多写者极端并发被套圈抢占返回 `kTimeout`（同时自动回滚 Chunk）。
+     * @note 核心 7 步：校验归属 → 编码 40B 帧头至 Chunk → `write_seq` 领号 → Seqlock 推奇数 →
+     *       写入新 `handle` 并 CAS 推偶数 → 释放被覆盖的 `old_handle` → 若 `waiting_readers > 0` 内核唤醒。
      */
     [[nodiscard]] axon::core::Result<void> CommitSendBuffer(
         std::string_view topic, const FrameHeader& header,
@@ -905,6 +1031,7 @@ public:
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
+        // 校验缓冲有效且确实归属当前 ShmRegion 实例
         if (topic.empty() || !buffer.Valid() || buffer.OwnerPtr() != region_ref.get()) {
             buffer.Abort();
             return axon::core::Result<void>::Err(
@@ -919,6 +1046,8 @@ public:
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
 
+        // 1. 将规范小端 40B FrameHeader + CRC32 原地写入 Chunk 头部（载荷区已由调用方在阶段 1
+        // 写好）
         ShmChunkHeader* chunk = region_ref->ChunkAtHandle(handle);
         FrameHeader wire_header = header;
         if (wire_header.endpoint_hash == 0U) {
@@ -933,17 +1062,22 @@ public:
             return enc_res;
         }
 
+        // 2. 领取全局单调写票据 ticket，并定位对应的环形索引槽（ring_count 为 2
+        // 的幂次，位掩码取模）
         const std::uint64_t ticket =
             region_ref->ctrl->write_seq.fetch_add(1U, std::memory_order_acq_rel);
         ShmRingEntry* ring = region_ref->RingAt(ticket);
+
+        // 3. Seqlock 写前加锁：将 ring->seq 单调推进到奇数 2*ticket+1，通知所有读端“此槽正在更新”
         std::uint64_t expected_odd = 2U * ticket + 1U;
         if (!AdvanceRingSeqToOdd(ring, expected_odd)) {
             buffer.Abort();
             counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kTimeout));
+            return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kTimeout));
         }
 
+        // 4. 记下将被顶替的旧句柄，写入新句柄，再 CAS 将 seq 推进到偶数 2*ticket+2 完成原子发布
+        //    （若期间被更快写者套圈抢占，CAS 失败，则回滚本次 Chunk，绝不误放 old_handle）
         const std::uint32_t old_handle = ring->chunk_handle;
         ring->chunk_handle = handle;
 
@@ -952,13 +1086,14 @@ public:
                                                std::memory_order_acquire)) {
             buffer.Abort();
             counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kTimeout));
+            return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kTimeout));
         }
 
+        // 5. 提交成功：Chunk 的初始 1 份引用正式移交给环形槽位，取消 LoanedBuffer 的自动回滚
         const std::size_t bytes = buffer.Size();
         buffer.MarkCommitted();
 
+        // 6. 释放被覆盖的旧槽位引用：若已无慢读者引用 old_handle，它会在这里立即归还 Slab 池
         if (old_handle != kInvalidChunkHandle) {
             region_ref->ReleaseChunk(old_handle);
         }
@@ -966,6 +1101,8 @@ public:
         region_ref->ctrl->writer_heartbeat_ns.store(axon::osal::MonotonicNowNs(),
                                                     std::memory_order_relaxed);
 
+        // 7. 按需内核唤醒：只有在确有读端进入内核休眠（waiting_readers > 0）时才触发系统调用，
+        //    高吞吐连发场景下读端处于自旋态，waiting_readers == 0，写端零系统调用开销！
         const std::uint32_t waiters =
             region_ref->ctrl->waiting_readers.load(std::memory_order_acquire);
         if (waiters > 0U) {
@@ -978,7 +1115,14 @@ public:
     }
 
     /**
-     * @brief 向指定主题发布一帧数据（复用 `LoanSendBuffer` + `CommitSendBuffer`）。
+     * @brief 便捷单步发布接口：内部复用 `LoanSendBuffer()` + `memcpy` + `CommitSendBuffer()`。
+     *
+     * @param topic 目标主题名，不能为空。
+     * @param header 通信帧头元数据。
+     * @param payload 只读业务载荷视图。
+     * @return 成功返回 `Result<void>::Ok()`；失败透传借用或提交阶段的错误码。
+     * @note 相比外部直接走两阶段 `LoanSendBuffer` + 原地序列化，本接口多 1 次 `memcpy`，
+     *       适合上层已持有连续字节流（如原始 `Publisher::Publish` / RPC 帧转发）的场景。
      */
     [[nodiscard]] axon::core::Result<void> Publish(
         std::string_view topic, const FrameHeader& header,
@@ -999,7 +1143,15 @@ public:
     }
 
     /**
-     * @brief 订阅指定主题，在写锁内二次校验 `running_` 消除与 `Stop()` 的 TOCTOU 竞态。
+     * @brief 订阅指定主题，将回调槽位写入 `hash_routes_`（按 64 位哈希路由）与 `token_index_`（按句柄退订）。
+     *
+     * @param topic 目标主题名，不能为空。
+     * @param handler 收包回调函数，不能为空。
+     * @param dispatch_mode 期望的回调派发模式（`kEventLoop` / `kThreadPool` / `kInline`）。
+     * @return 成功返回唯一非零 `SubscriptionToken`；未运行返回 `kUnavailable`，入参非法返回
+     *         `kInvalidArgument`，内存不足返回 `kBufferTooSmall`。
+     * @note 在持有 `route_lock_` 写锁后二次检查 `running_`，彻底消除与并发 `Stop()` 之间的 TOCTOU 竞态
+     *       （防止 `Stop()` 清空路由表后又被漏网写入新槽位）。
      */
     [[nodiscard]] axon::core::Result<SubscriptionToken> Subscribe(
         std::string_view topic, FrameHandler handler,
@@ -1041,7 +1193,12 @@ public:
     }
 
     /**
-     * @brief 按句柄退订并同步等待在途回调排空（闭嘴原则）。
+     * @brief 按订阅句柄注销路由，并同步阻塞等待该槽位所有在途回调执行完毕（严格满足闭嘴原则）。
+     *
+     * @param token 订阅时返回的非零句柄。
+     * @return 成功返回 `Result<void>::Ok()`；句柄为 0 返回 `kInvalidArgument`，未找到返回 `kNotFound`。
+     * @note 并发安全要点：先在 `route_lock_` 写锁内将 `target->active` 置为 `false` 并从双索引表移除，
+     *       **释放写锁后**再调用 `WaitSlotDrain(*target)`，避免与正在执行中的回调发生锁顺序死锁。
      */
     [[nodiscard]] axon::core::Result<void> Unsubscribe(SubscriptionToken token) noexcept override {
         if (token == kInvalidToken) {
@@ -1080,7 +1237,12 @@ public:
         return axon::core::Result<void>::Ok();
     }
 
-    /// @brief 采样共享内存传输层统计指标快照。
+    /**
+     * @brief 无锁采样当前共享内存传输层的收发统计指标快照。
+     *
+     * @return 包含 `tx_frames`、`rx_frames`、`tx_bytes`、`rx_bytes`、`dropped_frames` 的值拷贝快照。
+     * @note 使用 `memory_order_relaxed` 读取，仅用于监控观测，不对热路径引入额外内存屏障。
+     */
     [[nodiscard]] CommMetrics SnapshotMetrics() const noexcept override {
         CommMetrics m{};
         m.tx_frames = counters_->tx_frames.load(std::memory_order_relaxed);
@@ -1092,12 +1254,31 @@ public:
     }
 
 private:
+    /**
+     * @brief 在 `region_lock_` 读锁保护下获取当前 `ShmRegion` 的共享所有权拷贝。
+     *
+     * @return 运行中返回有效的 `shared_ptr<ShmRegion>`；已停机时返回空指针。
+     * @note 拿到局部 `shared_ptr` 后即可放锁安全访问共享内存，即使另一线程同时调用 `Stop()`
+     *       移走 `region_`，底层 mmap 映射也会由该局部引用保活至当前操作结束。
+     */
     [[nodiscard]] std::shared_ptr<ShmRegion> AcquireRegion() const noexcept {
         axon::osal::ReadLockGuard guard(region_lock_);
         return region_;
     }
 
-    /// @brief 事件驱动接收循环：短自旋 + 内核阻塞等待（0% 空载 CPU），零拷贝获取多档 Chunk 引用并派发。
+    /**
+     * @brief 后台接收线程 `axon_shm_rx` 的主循环（事件驱动 + Seqlock 零拷贝读帧）。
+     *
+     * @param region 启动时绑定的 `ShmRegion` 共享引用（保证循环退出前共享内存映射绝不失效）。
+     * @note 循环内依次处理 5 个分支：
+     *       - 分支 A（无新帧）：短自旋 `spin_iterations` 次 → `waiting_readers++` + 二次校验防丢失唤醒 →
+     *         `notifier.WaitFor(50ms)` 进入内核休眠（0% 空载 CPU）；
+     *       - 分支 B（慢读者套圈）：`latest > next_seq + ring_count` 时快进游标并累计 `dropped_frames`；
+     *       - 分支 C（槽位未就绪/写端卡死）：`seq1 < expected_done` 时短自旋/1ms 等待，超时 50ms 跳过并通知 `kDegraded`；
+     *       - 分支 D（读前已被覆盖）：`seq1 > expected_done` 时放弃旧帧并递增游标；
+     *       - 分支 E（就绪可读）：`TryAddRef(handle)` + 二次校验 `ring->seq == seq1` 双保险锁住 Chunk →
+     *         解码校验 40B 帧头 → 调用 `DispatchChunkZeroCopy` 扇出 → 释放本循环持有的 1 份引用。
+     */
     void PollLoop(const std::shared_ptr<ShmRegion>& region) noexcept {
         if (region == nullptr || region->ctrl == nullptr) {
             return;
@@ -1112,15 +1293,22 @@ private:
         while (running_.load(std::memory_order_acquire)) {
             const std::uint64_t latest = region->ctrl->write_seq.load(std::memory_order_acquire);
 
+            // 分支 A：暂无新帧（写序号尚未超过本地读游标）
             if (latest <= next_seq) {
                 stall_start_ns = 0U;
                 stall_spins = 0U;
+                // 先短自旋，兼顾高频突发流量的微秒级低延迟
                 if (idle_spins < shm_cfg_.spin_iterations) {
                     ++idle_spins;
                     std::this_thread::yield();
                     continue;
                 }
 
+                // 进入内核休眠前的经典“防丢失唤醒（Lost-Wakeup）”协议：
+                // 1) 先原子登记 waiting_readers++（acq_rel）；
+                // 2) 二次检查 running_ 与
+                // write_seq（若写端刚好在自旋结束和登记之间发了帧，直接跳过休眠）； 3)
+                // 确认仍无新帧才调用 WaitFor(50ms) 挂起，实现 0% 空载 CPU。
                 region->ctrl->waiting_readers.fetch_add(1U, std::memory_order_acq_rel);
                 if (running_.load(std::memory_order_acquire) &&
                     region->ctrl->write_seq.load(std::memory_order_acquire) <= next_seq) {
@@ -1133,6 +1321,8 @@ private:
 
             idle_spins = 0U;
 
+            // 分支 B：慢读者套圈检测——写端超前已超过整个环形队列容量，最旧帧必然已被覆盖，
+            // 直接快进 next_seq 到最新可读窗口起点并统计丢帧，保证读端永不卡死或读错圈。
             if (latest > next_seq + static_cast<std::uint64_t>(region->ring_count)) {
                 const std::uint64_t target =
                     latest - static_cast<std::uint64_t>(region->ring_count);
@@ -1143,9 +1333,12 @@ private:
             }
 
             ShmRingEntry* ring = region->RingAt(next_seq);
-            const std::uint64_t expected_done = 2U * next_seq + 2U;
+            const std::uint64_t expected_done =
+                2U * next_seq + 2U;  // 第 next_seq 帧已发布可读的偶数标志
             const std::uint64_t seq1 = ring->seq.load(std::memory_order_acquire);
 
+            // 分支 C：写端已领号（write_seq > next_seq），但尚未将本槽位推进到 expected_done
+            // （可能写端正在写，或写进程在持奇数状态时意外崩溃）
             if (seq1 < expected_done) {
                 const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
                 if (stall_start_ns == 0U || stalled_seq != next_seq) {
@@ -1154,6 +1347,7 @@ private:
                     stall_spins = 0U;
                 } else if (now_ns >= stall_start_ns &&
                            (now_ns - stall_start_ns) >= kStalledRingTimeoutNs) {
+                    // 超过 50ms 仍未完成发布，判定对端写进程异常：跳过此槽并通知链路降级
                     counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                     ++next_seq;
                     stall_start_ns = 0U;
@@ -1173,12 +1367,17 @@ private:
             stall_start_ns = 0U;
             stall_spins = 0U;
 
+            // 分支 D：本槽位已被更新一圈的帧覆盖（seq1 > expected_done），放弃旧帧并推进游标
             if (seq1 > expected_done) {
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                 ++next_seq;
                 continue;
             }
 
+            // 分支 E：seq1 == expected_done，执行 Seqlock + 跨进程引用计数双保险锁定 Chunk：
+            // 1) 读出 handle 并尝试 TryAddRef（+1），防止该 Chunk 刚巧被回收；
+            // 2) 再次校验 ring->seq == seq1：如果读 handle 期间写端刚好套圈改写了该槽位，
+            //    说明我们可能抓到了“新帧或旧帧的混合态”，立刻释放引用并放弃本帧。
             const std::uint32_t handle = ring->chunk_handle;
             if (!region->TryAddRef(handle)) {
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
@@ -1193,6 +1392,8 @@ private:
                 continue;
             }
 
+            // 至此本线程已安全持有该 Chunk 的 1 份跨进程引用，即使环形槽位下一微秒被覆盖，
+            // Chunk 载荷区也绝对不会被回收复用！
             ++next_seq;
 
             ShmChunkHeader* chunk = region->ChunkAtHandle(handle);
@@ -1205,15 +1406,28 @@ private:
                 continue;
             }
 
+            // 跳过内部心跳帧，按 endpoint_hash 零拷贝扇出给本地所有匹配订阅者
             if (header.type != FrameType::kHeartbeat) {
                 DispatchChunkZeroCopy(region, handle, header);
             }
 
+            // 释放 PollLoop 自身持有的这 1 份引用（异步订阅者已在 DispatchChunkZeroCopy
+            // 中各自加过引用）
             region->ReleaseChunk(handle);
         }
     }
 
-    /// @brief 端到端零拷贝扇出：同步与异步订阅者直接读取共享内存 Chunk，全程 0 memcpy、0 堆分配。
+    /**
+     * @brief 按 `header.endpoint_hash` 将共享内存 Chunk 零拷贝扇出给本地所有匹配订阅者。
+     *
+     * @param region 当前共享内存区域引用。
+     * @param handle 已由调用方锁住引用的 32 位 `ChunkHandle`。
+     * @param header 已解码验签完成的 40B 帧头。
+     * @note 1. 持 `route_lock_` 读锁把匹配槽位快照到栈上 `StaticVector`（无堆分配），**立刻释放读锁**；
+     *       2. 若存在 `async_count` 个异步订阅者，在投递任务前一次性 `chunk->ref_count.fetch_add(async_count)`；
+     *       3. 同步订阅者（`kInline` 或调度器不可用）直接调用 `InvokeShmSlot`，异步订阅者从 `dispatch_pool_`
+     *          借用节点并投递单指针 lambda（落入 SBO）至 `EventLoop` / `ThreadPool`；投递失败时回退释放节点与 Chunk 引用。
+     */
     void DispatchChunkZeroCopy(const std::shared_ptr<ShmRegion>& region, std::uint32_t handle,
                                const FrameHeader& header) noexcept {
         axon::core::StaticVector<std::shared_ptr<ShmSubscriptionSlot>, kMaxInlineMatchedSlots>
@@ -1271,43 +1485,45 @@ private:
                 ? axon::core::ConstByteSpan{}
                 : axon::core::ConstByteSpan(region->PayloadAt(chunk), header.payload_size);
 
+        // 批量预先增加异步订阅者所需的引用计数（只需 1 次原子操作，且必须在投递任务之前完成；
+        // 若某次 Acquire/Post 失败，下方会逐一调用 ReleaseChunk 回补，保证引用计数严格守恒）
         if (async_count > 0U) {
             chunk->ref_count.fetch_add(async_count, std::memory_order_acq_rel);
         }
 
-        auto dispatch_one = [this, &region, handle, &header, direct_payload, pool_available,
-                             loop_available](
-                                const std::shared_ptr<ShmSubscriptionSlot>& slot) noexcept {
-            const bool use_pool =
-                (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
-            const bool use_loop =
-                (slot->dispatch_mode != DispatchMode::kInline && !use_pool && loop_available);
+        auto dispatch_one =
+            [this, &region, handle, &header, direct_payload, pool_available,
+             loop_available](const std::shared_ptr<ShmSubscriptionSlot>& slot) noexcept {
+                const bool use_pool =
+                    (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
+                const bool use_loop =
+                    (slot->dispatch_mode != DispatchMode::kInline && !use_pool && loop_available);
 
-            if (!use_pool && !use_loop) {
-                InvokeShmSlot(slot, header, direct_payload, counters_);
-                return;
-            }
+                if (!use_pool && !use_loop) {
+                    InvokeShmSlot(slot, header, direct_payload, counters_);
+                    return;
+                }
 
-            ShmDispatchNode* node =
-                dispatch_pool_->Acquire(region, handle, header, slot, counters_);
-            if (node == nullptr) {
-                counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-                region->ReleaseChunk(handle);
-                return;
-            }
+                ShmDispatchNode* node =
+                    dispatch_pool_->Acquire(region, handle, header, slot, counters_);
+                if (node == nullptr) {
+                    counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
+                    region->ReleaseChunk(handle);
+                    return;
+                }
 
-            auto task = [node]() noexcept { node->Execute(); };
-            static_assert(sizeof(task) <= sizeof(void*) * 2U,
-                          "SHM async dispatch lambda must fit inside std::function SBO");
+                auto task = [node]() noexcept { node->Execute(); };
+                static_assert(sizeof(task) <= sizeof(void*) * 2U,
+                              "SHM async dispatch lambda must fit inside std::function SBO");
 
-            const auto res =
-                use_pool ? pool_->Submit(std::move(task)) : loop_->Post(std::move(task));
-            if (!res.HasValue()) {
-                counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-                dispatch_pool_->Release(node);
-                region->ReleaseChunk(handle);
-            }
-        };
+                const auto res =
+                    use_pool ? pool_->Submit(std::move(task)) : loop_->Post(std::move(task));
+                if (!res.HasValue()) {
+                    counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
+                    dispatch_pool_->Release(node);
+                    region->ReleaseChunk(handle);
+                }
+            };
 
         for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
             dispatch_one(inline_slots[i]);
@@ -1317,6 +1533,13 @@ private:
         }
     }
 
+    /**
+     * @brief 阻塞等待目标订阅槽位的所有在途回调执行完毕（闭嘴原则的同步屏障）。
+     *
+     * @param slot 已被标记 `active = false` 的订阅槽位。
+     * @note 若当前线程正是该槽位的回调执行线程（`g_shm_active_callback_token == slot.token`，
+     *       即用户在回调内部调用了 `Unsubscribe` 退订自己），直接返回以防自死锁。
+     */
     static void WaitSlotDrain(ShmSubscriptionSlot& slot) noexcept {
         if (g_shm_active_callback_token == slot.token) {
             return;
@@ -1325,6 +1548,12 @@ private:
         slot.inflight_cv.Wait(lock, [&slot]() noexcept { return slot.inflight_count == 0U; });
     }
 
+    /**
+     * @brief 在完全释放内部锁之后，安全触发外部注册的链路状态变更回调。
+     *
+     * @param state 新的端点状态（`kReady` / `kDegraded` / `kStopped`）。
+     * @note 先在 `state_listener_mutex_` 内拷贝回调对象再放锁调用，并用 `try/catch(...)` 隔离用户异常。
+     */
     void NotifyState(EndpointState state) noexcept {
         TransportStateCallback cb{};
         {
@@ -1340,24 +1569,27 @@ private:
         }
     }
 
+    // 非拥有调度器指针（生命周期由上层 CommRuntime 托管）与基础配置
     axon::io::EventLoop* loop_{nullptr};
     axon::io::ThreadPool* pool_{nullptr};
     TransportMode mode_{TransportMode::kGeneral};
     ShmTransportConfig shm_cfg_{};
-    std::shared_ptr<ShmCounters> counters_{};
-    std::shared_ptr<ShmDispatchPool> dispatch_pool_{};
+    std::shared_ptr<ShmCounters> counters_{};          ///< 独立托管的统计计数器（供异步任务安全共享）
+    std::shared_ptr<ShmDispatchPool> dispatch_pool_{}; ///< 预分配异步派发节点池（防热路径堆分配）
 
-    axon::osal::Mutex lifecycle_mutex_{};
-    mutable axon::osal::RwLock region_lock_{};
-    std::shared_ptr<ShmRegion> region_{};
-    std::uint64_t initial_read_seq_{0U};
-    axon::osal::Thread rx_thread_{};
+    // 生命周期与共享内存映射状态（锁序：lifecycle_mutex_ -> region_lock_ -> route_lock_）
+    axon::osal::Mutex lifecycle_mutex_{};              ///< 串行化 Start() 与 Stop()
+    mutable axon::osal::RwLock region_lock_{};         ///< 保护 region_ 指针的读写并发
+    std::shared_ptr<ShmRegion> region_{};              ///< 当前映射的共享内存与跨进程唤醒器句柄
+    std::uint64_t initial_read_seq_{0U};               ///< Start() 瞬间采样的起始读游标
+    axon::osal::Thread rx_thread_{};                   ///< 事件驱动后台收包线程（axon_shm_rx）
 
-    std::atomic<bool> running_{false};
-    std::atomic<SubscriptionToken> next_token_{1U};
-    axon::osal::Mutex state_listener_mutex_{};
-    TransportStateCallback state_listener_{};
+    std::atomic<bool> running_{false};                 ///< 运行状态标志
+    std::atomic<SubscriptionToken> next_token_{1U};    ///< 单调递增订阅句柄发号器
+    axon::osal::Mutex state_listener_mutex_{};         ///< 保护 state_listener_
+    TransportStateCallback state_listener_{};          ///< 链路状态变更监听器
 
+    // 本地双索引订阅路由表（SHM 按 64 位 endpoint_hash 匹配路由，token_index_ 用于 O(1) 退订）
     mutable axon::osal::RwLock route_lock_{};
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<ShmSubscriptionSlot>>>
         hash_routes_{};
