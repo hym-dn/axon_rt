@@ -79,15 +79,24 @@ enum class BackpressurePolicy : std::uint8_t {
 };
 
 /**
- * @brief 共享内存传输后端配置（预留给 Phase 2.2a SHM 后端）。
+ * @brief 共享内存分级 Slab 档位配置。
+ */
+struct ShmSlabTierConfig {
+    std::uint32_t payload_bytes{0U};  ///< 本档单 Chunk 最大业务载荷字节数
+    std::uint32_t chunk_count{0U};    ///< 本档预分配 Chunk 数量（须 >= 2）
+};
+
+/**
+ * @brief 共享内存传输后端配置（支持自动多档分级或自定义 Slab 档位）。
  */
 struct ShmTransportConfig {
     std::string channel_name{"axon_default_shm"};  ///< 共享内存通道逻辑名
-    std::uint32_t slot_count{64U};                 ///< 环形槽位数量（须为 2 的幂次）
+    std::uint32_t slot_count{64U};                 ///< 环形索引队列容量（须为 2 的幂次）
     std::uint32_t max_payload_bytes{4096U};        ///< 单帧最大业务载荷字节数
-    std::uint32_t spin_iterations{200U};           ///< 读端自适应自旋次数
-    std::uint32_t poll_sleep_us{200U};             ///< 读端空闲退避休眠微秒数
-    bool unlink_on_stop{false};                    ///< 停机时是否清理共享内存对象
+    std::uint32_t spin_iterations{200U};           ///< 读端进入内核阻塞前的短自旋次数
+    std::uint32_t poll_sleep_us{200U};             ///< 兼容保留字段（事件驱动模式下优先内核唤醒）
+    bool unlink_on_stop{false};                    ///< 停机时是否清理共享内存与通知器对象
+    std::vector<ShmSlabTierConfig> slab_tiers{};   ///< 可选自定义分级 Slab（为空时按 max_payload_bytes 自动分级）
 };
 
 /**

@@ -2,6 +2,7 @@
 #include <axon/osal/clock.h>
 #include <axon/osal/env.h>
 #include <axon/osal/file.h>
+#include <axon/osal/ipc_notifier.h>
 #include <axon/osal/platform.h>
 #include <axon/osal/process.h>
 #include <axon/osal/shared_memory.h>
@@ -296,6 +297,40 @@ void TestRwLockEnvProcessAndFile() {
     AXON_ASSERT(!FileExists(file_path));
 }
 
+void TestCrossProcessNotifier() {
+    using namespace axon::osal;
+
+    const std::string name = "ut_ipc_ntf_" + std::to_string(CurrentPid());
+    (void)CrossProcessNotifier::Unlink(name);
+
+    auto a_res = CrossProcessNotifier::Open(name);
+    auto b_res = CrossProcessNotifier::Open(name);
+    AXON_ASSERT(a_res.HasValue() && a_res.Value().IsOpen());
+    AXON_ASSERT(b_res.HasValue() && b_res.Value().IsOpen());
+
+    CrossProcessNotifier producer = std::move(a_res).Value();
+    CrossProcessNotifier consumer = std::move(b_res).Value();
+
+    // 空信号超时测试
+    AXON_ASSERT(!consumer.WaitFor(Milliseconds(10)));
+
+    // 跨线程唤醒测试（验证内核阻塞与即时唤醒）
+    std::atomic<bool> woken{false};
+    Thread waiter;
+    AXON_ASSERT(waiter
+                    .Start(ThreadConfig{"ipc_waiter", 0},
+                           [&]() { woken.store(consumer.WaitFor(Milliseconds(500))); })
+                    .HasValue());
+    SleepFor(Milliseconds(15));
+    producer.Notify(1U);
+    waiter.Join();
+    AXON_ASSERT(woken.load());
+
+    consumer.Close();
+    producer.Close();
+    AXON_ASSERT(CrossProcessNotifier::Unlink(name).HasValue());
+}
+
 }  // namespace
 
 int main() {
@@ -303,6 +338,7 @@ int main() {
     TestSyncAndThread();
     TestSharedMemory();
     TestRwLockEnvProcessAndFile();
+    TestCrossProcessNotifier();
     std::cout << "AxonRT osal tests passed on " << axon::osal::CurrentOsName() << ".\n";
     return 0;
 }

@@ -10,6 +10,7 @@ axon_add_library(
         src/sync.cpp
         src/thread.cpp
         src/shared_memory.cpp
+        src/ipc_notifier.cpp
     HEADERS
         include/axon/osal/platform.h
         include/axon/osal/clock.h
@@ -19,6 +20,7 @@ axon_add_library(
         include/axon/osal/sync.h
         include/axon/osal/thread.h
         include/axon/osal/shared_memory.h
+        include/axon/osal/ipc_notifier.h
     PUBLIC_DEPS
         axon::base
         Threads::Threads

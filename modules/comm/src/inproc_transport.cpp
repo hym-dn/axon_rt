@@ -574,6 +574,10 @@ public:
             slot->dispatch_mode = dispatch_mode;
 
             axon::osal::WriteLockGuard guard(route_lock_);
+            if (!running_.load(std::memory_order_acquire)) {
+                return axon::core::Result<SubscriptionToken>::Err(
+                    MakeCommError(axon::core::StatusCode::kUnavailable));
+            }
             topic_routes_[topic_hash].push_back(slot);
             token_index_[token] = std::move(slot);
         } catch (const std::bad_alloc&) {

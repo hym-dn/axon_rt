@@ -801,7 +801,7 @@ void TestShmZeroAllocAndStalledSlotRecovery() {
     }
     AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 32U);
 
-    // 模拟写进程崩溃/长时间卡死（通过 LoanSendBuffer 占位不提交，再发下一帧，验证读端超时跳过防队头死锁）
+    // 模拟写进程借用 MemPool Chunk 后长期未提交（v2 MemPool 架构下不占用环形队列，绝不造成队头阻塞）
     axon::comm::TransportCreateContext direct_ctx{};
     direct_ctx.shm_config = &entry.shm;
     auto raw_tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, direct_ctx);
@@ -812,21 +812,54 @@ void TestShmZeroAllocAndStalledSlotRecovery() {
     auto stalled_loan = raw_tr->LoanSendBuffer(128U);
     AXON_EXPECT(stalled_loan.HasValue());
 
-    // 在 stalled_loan 未提交期间，发布后续正常帧
+    // 在 stalled_loan 未提交期间，发布后续正常帧应立即无阻塞送达且零丢帧、无降级
     AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
 
-    // 读端应在 ~50ms 超时后跳过卡死槽位，上报 kDegraded 并成功收到第 33 帧
     wait_ms = 0;
-    while (rx_count.load(std::memory_order_acquire) < 33U && wait_ms < 1000) {
-        axon::osal::SleepFor(axon::osal::Milliseconds(5));
-        wait_ms += 5;
+    while (rx_count.load(std::memory_order_acquire) < 33U && wait_ms < 500) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        wait_ms += 2;
     }
     AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 33U);
-    AXON_EXPECT(saw_degraded.load(std::memory_order_acquire));
-    AXON_EXPECT(rt.SnapshotMetrics().dropped_frames >= 1U);
+    AXON_EXPECT(!saw_degraded.load(std::memory_order_acquire));
+    AXON_EXPECT(rt.SnapshotMetrics().dropped_frames == 0U);
 
-    // 主动释放卡死租借，验证墓碑提交不会引发异常或崩溃
+    // 主动释放未提交的租借 Chunk，归还共享内存 MemPool，验证无异常且不泄漏
     stalled_loan.Value().Abort();
+
+    // 验证多档分级 Slab 自动匹配：64B -> Tier 0 (256B), 1024B -> Tier 1 (4KB), 8192B -> Tier 2 (max)
+    axon::comm::ShmTransportConfig tiered_cfg{};
+    tiered_cfg.channel_name = "axon_ut_shm_tiers_" + std::to_string(axon::osal::CurrentPid());
+    tiered_cfg.slot_count = 16U;
+    tiered_cfg.max_payload_bytes = 16384U;
+    tiered_cfg.unlink_on_stop = true;
+    axon::comm::TransportCreateContext tier_ctx{};
+    tier_ctx.shm_config = &tiered_cfg;
+    auto tier_tr_res =
+        axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, tier_ctx);
+    AXON_EXPECT(tier_tr_res.HasValue());
+    auto tier_tr = std::move(tier_tr_res.Value());
+    AXON_EXPECT(tier_tr->Start().HasValue());
+
+    auto small_loan = tier_tr->LoanSendBuffer(64U);
+    auto med_loan = tier_tr->LoanSendBuffer(1024U);
+    auto large_loan = tier_tr->LoanSendBuffer(8192U);
+    AXON_EXPECT(small_loan.HasValue());
+    AXON_EXPECT(med_loan.HasValue());
+    AXON_EXPECT(large_loan.HasValue());
+    if (small_loan.HasValue() && med_loan.HasValue() && large_loan.HasValue()) {
+        AXON_EXPECT((small_loan.Value().SlotToken() >> 24U) == 0U);
+        AXON_EXPECT((med_loan.Value().SlotToken() >> 24U) == 1U);
+        AXON_EXPECT((large_loan.Value().SlotToken() >> 24U) == 2U);
+        // 跨通道归属权保护：将 tier_tr 借出的 buffer 提交给 raw_tr 必须被拒绝
+        axon::comm::FrameHeader dummy_hdr{};
+        auto wrong_owner = raw_tr->CommitSendBuffer("wrong/owner", dummy_hdr,
+                                                    std::move(small_loan.Value()));
+        AXON_EXPECT(!wrong_owner.HasValue());
+        AXON_EXPECT(wrong_owner.Error().code == axon::core::StatusCode::kInvalidArgument);
+    }
+    tier_tr->Stop();
+
     raw_tr->Stop();
     sub_res.Value().Stop();
     pub_res.Value().Stop();

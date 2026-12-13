@@ -115,6 +115,9 @@ public:
     /// @brief 获取后端槽位/票据标识。
     [[nodiscard]] std::uint64_t SlotToken() const noexcept { return slot_token_; }
 
+    /// @brief 获取底层内存持有者只读地址（供后端在 `CommitSendBuffer` 时校验归属权，防跨通道混交）。
+    [[nodiscard]] const void* OwnerPtr() const noexcept { return owner_.get(); }
+
     /// @brief 查询借用缓冲是否有效（允许 0 字节载荷）。
     [[nodiscard]] bool Valid() const noexcept { return valid_; }
 
