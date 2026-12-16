@@ -1,6 +1,6 @@
 /**
  * @file ipc_notifier.h
- * @brief 定义跨进程内核事件/信号量唤醒原语 `CrossProcessNotifier`（消除 SHM 空闲轮询）。
+ * @brief 定义跨进程内核二值事件唤醒原语 `CrossProcessNotifier`（消除 SHM 空闲轮询与信号量雪崩）。
  */
 
 #pragma once
@@ -16,10 +16,14 @@
 namespace axon::osal {
 
 /**
- * @brief 跨进程命名内核唤醒原语的独占 RAII 封装（POSIX/QNX 命名信号量 / Win32 命名信号量）。
+ * @brief 跨进程命名内核二值事件（Auto-Reset Binary Event）的独占 RAII 封装。
  *
- * @note 配合共享内存中的原子等待者计数使用，实现空闲态 0% CPU 挂起阻塞与微秒级按需内核唤醒；
- *       仅支持移动语义，析构时自动关闭本进程句柄。
+ * @note 语义约束：
+ *       - 严格二值信号语义（0/1）：连续多次 `Notify()` 最多保留 1 次待消费信号，彻底杜绝计数信号量雪崩；
+ *       - Windows 下映射为命名 Auto-Reset Event（`CreateEventA` / `SetEvent` / `ResetEvent`）；
+ *       - Linux/QNX 下映射为受二值限幅保护的 POSIX 命名信号量（QNX 使用单调时钟 `sem_timedwait_monotonic`）；
+ *       - 配合共享内存 Per-Reader 槽位与 `seq_cst` 协议使用，实现多读端隔离（FFI）与空闲 0% CPU；
+ *       - 仅支持移动语义，析构时自动关闭本进程句柄。
  */
 class CrossProcessNotifier : private axon::core::NonCopyable {
 public:
@@ -36,7 +40,7 @@ public:
     ~CrossProcessNotifier() noexcept;
 
     /**
-     * @brief 创建或打开指定逻辑名称的跨进程通知器。
+     * @brief 创建或打开指定逻辑名称的跨进程二值事件通知器。
      *
      * @param name 逻辑名称（非空、长度 < 64、不含路径分隔符）。
      * @return 成功返回已打开的 `CrossProcessNotifier`；入参非法或系统调用失败返回
@@ -60,14 +64,17 @@ public:
     [[nodiscard]] bool IsOpen() const noexcept { return handle_ != 0; }
 
     /**
-     * @brief 唤醒指定数量的阻塞等待者（跨进程安全）。
-     *
-     * @param wake_count 期望唤醒的等待者数量（为 0 时不执行系统调用）。
+     * @brief 触发一次二值唤醒信号（幂等，连续多次触发不会累积计数）。
      */
-    void Notify(std::uint32_t wake_count = 1U) noexcept;
+    void Notify() noexcept;
 
     /**
-     * @brief 在内核中阻塞等待唤醒信号或超时（空闲 0% CPU）。
+     * @brief 清空可能残留的未消费信号（用于新读端接管复用槽位时消除历史脏信号）。
+     */
+    void Drain() noexcept;
+
+    /**
+     * @brief 在内核中阻塞等待唤醒信号或超时（空闲 0% CPU；消费后自动复位为未触发态）。
      *
      * @param timeout 最大阻塞时长（<= 0 时执行非阻塞尝试获取）。
      * @return 被唤醒信号触发返回 `true`，超时或未打开返回 `false`。

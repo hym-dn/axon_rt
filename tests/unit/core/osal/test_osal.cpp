@@ -322,9 +322,26 @@ void TestCrossProcessNotifier() {
                            [&]() { woken.store(consumer.WaitFor(Milliseconds(500))); })
                     .HasValue());
     SleepFor(Milliseconds(15));
-    producer.Notify(1U);
+    producer.Notify();
     waiter.Join();
     AXON_ASSERT(woken.load());
+
+    // 二值事件幂等性验证：连续触发 10 次 Notify，最多只消费 1 次，杜绝计数雪崩
+    for (int i = 0; i < 10; ++i) {
+        producer.Notify();
+    }
+    AXON_ASSERT(consumer.WaitFor(Milliseconds(50)));
+    AXON_ASSERT(!consumer.WaitFor(Milliseconds(0)));
+
+    // Drain 清空残留信号验证
+    producer.Notify();
+    consumer.Drain();
+    AXON_ASSERT(!consumer.WaitFor(Milliseconds(0)));
+
+    // 纯用户态自旋指令可用性验证
+    for (int i = 0; i < 8; ++i) {
+        CpuRelax();
+    }
 
     consumer.Close();
     producer.Close();

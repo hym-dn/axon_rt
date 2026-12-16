@@ -1,11 +1,13 @@
 /**
  * @file ipc_notifier.cpp
- * @brief `CrossProcessNotifier` 跨平台实现（Win32 命名信号量 / POSIX & QNX 命名信号量）。
+ * @brief `CrossProcessNotifier` 跨平台二值事件实现（Win32 Auto-Reset Event / POSIX & QNX
+ * 二值限幅信号量）。
  */
 
 #include <axon/osal/ipc_notifier.h>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 
 #if defined(_WIN32)
@@ -25,8 +27,6 @@ namespace axon::osal {
 
 namespace {
 
-constexpr std::uint32_t kMaxWakeBatch = 1024U;
-
 bool IsValidNotifierName(std::string_view name) noexcept {
     if (name.empty() || name.size() >= 64U) {
         return false;
@@ -41,10 +41,10 @@ bool IsValidNotifierName(std::string_view name) noexcept {
 
 bool FormatPlatformNotifierName(std::string_view name, std::array<char, 96U>& out_buf) noexcept {
 #if defined(_WIN32)
-    const int written = std::snprintf(out_buf.data(), out_buf.size(), "Local\\axon_ipc_%.*s",
+    const int written = std::snprintf(out_buf.data(), out_buf.size(), "Local\\axon_evt_%.*s",
                                       static_cast<int>(name.size()), name.data());
 #else
-    const int written = std::snprintf(out_buf.data(), out_buf.size(), "/axon_ipc_%.*s",
+    const int written = std::snprintf(out_buf.data(), out_buf.size(), "/axon_evt_%.*s",
                                       static_cast<int>(name.size()), name.data());
 #endif
     return written > 0 && static_cast<std::size_t>(written) < out_buf.size();
@@ -86,7 +86,8 @@ axon::core::Result<CrossProcessNotifier> CrossProcessNotifier::Open(
     }
 
 #if defined(_WIN32)
-    HANDLE h = CreateSemaphoreA(nullptr, 0, 0x7FFFFFFF, platform_name.data());
+    // Auto-Reset Event：连续 SetEvent 幂等保持二值状态（0/1），WaitForSingleObject 唤醒后自动复位
+    HANDLE h = CreateEventA(nullptr, FALSE, FALSE, platform_name.data());
     if (h == nullptr) {
         return axon::core::Result<CrossProcessNotifier>::Err(axon::core::MakeError(
             axon::core::ErrorDomain::kOsal, axon::core::StatusCode::kInternalError));
@@ -138,17 +139,33 @@ void CrossProcessNotifier::Close() noexcept {
     handle_ = 0;
 }
 
-void CrossProcessNotifier::Notify(std::uint32_t wake_count) noexcept {
-    if (handle_ == 0 || wake_count == 0U) {
+void CrossProcessNotifier::Notify() noexcept {
+    if (handle_ == 0) {
         return;
     }
-    const std::uint32_t clamped = wake_count > kMaxWakeBatch ? kMaxWakeBatch : wake_count;
 #if defined(_WIN32)
-    (void)ReleaseSemaphore(reinterpret_cast<HANDLE>(handle_), static_cast<LONG>(clamped), nullptr);
+    (void)SetEvent(reinterpret_cast<HANDLE>(handle_));
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+    sem_t* sem = reinterpret_cast<sem_t*>(handle_);
+    int val = 0;
+    if (sem_getvalue(sem, &val) == 0 && val > 0) {
+        return;  // 二值限幅：已有待消费信号时不重复递增，杜绝计数雪崩
+    }
+    (void)sem_post(sem);
+#endif
+}
+
+void CrossProcessNotifier::Drain() noexcept {
+    if (handle_ == 0) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)ResetEvent(reinterpret_cast<HANDLE>(handle_));
 #else
     sem_t* sem = reinterpret_cast<sem_t*>(handle_);
-    for (std::uint32_t i = 0U; i < clamped; ++i) {
-        (void)sem_post(sem);
+    while (sem_trywait(sem) == 0) {
+        // 排空历史残留信号
     }
 #endif
 }
@@ -158,17 +175,28 @@ bool CrossProcessNotifier::WaitFor(Milliseconds timeout) noexcept {
         return false;
     }
 #if defined(_WIN32)
-    const DWORD ms = timeout.count() <= 0 ? 0UL : static_cast<DWORD>(timeout.count());
+    DWORD ms = 0UL;
+    if (timeout.count() > 0) {
+        const auto raw = static_cast<std::uint64_t>(timeout.count());
+        ms = raw >= static_cast<std::uint64_t>(INFINITE) ? (INFINITE - 1UL)
+                                                         : static_cast<DWORD>(raw);
+    }
     const DWORD rc = WaitForSingleObject(reinterpret_cast<HANDLE>(handle_), ms);
     return rc == WAIT_OBJECT_0;
 #else
     sem_t* sem = reinterpret_cast<sem_t*>(handle_);
     if (timeout.count() <= 0) {
-        return sem_trywait(sem) == 0;
+        if (sem_trywait(sem) != 0) {
+            return false;
+        }
+        while (sem_trywait(sem) == 0) {
+        }
+        return true;
     }
 
     struct timespec ts{};
-#if defined(__QNX__)
+#if defined(__QNX__) || (defined(__linux__) && defined(__GLIBC__) && \
+                         (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30)))
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return false;
     }
@@ -185,10 +213,16 @@ bool CrossProcessNotifier::WaitFor(Milliseconds timeout) noexcept {
     for (;;) {
 #if defined(__QNX__)
         const int rc = sem_timedwait_monotonic(sem, &ts);
+#elif defined(__linux__) && defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+        const int rc = sem_clockwait(sem, CLOCK_MONOTONIC, &ts);
 #else
         const int rc = sem_timedwait(sem, &ts);
 #endif
         if (rc == 0) {
+            // 排空并发竞争产生的偶发多余计数，保持严格二值事件语义
+            while (sem_trywait(sem) == 0) {
+            }
             return true;
         }
         if (errno != EINTR) {

@@ -866,6 +866,147 @@ void TestShmZeroAllocAndStalledSlotRecovery() {
     rt.Stop();
 }
 
+void TestShmPerReaderBroadcastWakeupAndReclaim() {
+    const std::string chan = "axon_ut_shm_mrd_" + std::to_string(axon::osal::CurrentPid());
+
+    // 1. 校验超长通道名被安全拒绝（防止每槽通知器名称超 64B）
+    {
+        axon::comm::ShmTransportConfig bad_cfg{};
+        bad_cfg.channel_name.assign(60U, 'x');
+        axon::comm::TransportCreateContext bad_ctx{};
+        bad_ctx.shm_config = &bad_cfg;
+        auto bad_tr = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, bad_ctx);
+        AXON_EXPECT(bad_tr.HasValue());
+        auto start_res = bad_tr.Value()->Start();
+        AXON_EXPECT(!start_res.HasValue());
+        AXON_EXPECT(start_res.Error().code == axon::core::StatusCode::kInvalidArgument);
+    }
+
+    // 2. 多读端纯事件休眠广播唤醒（spin_iterations=0 强制进入内核休眠，验证 0 抢票饿死）
+    axon::comm::ShmTransportConfig writer_cfg{};
+    writer_cfg.channel_name = chan;
+    writer_cfg.slot_count = 64U;
+    writer_cfg.max_payload_bytes = 512U;
+    writer_cfg.spin_iterations = 0U;
+    writer_cfg.stalled_ring_timeout_ms = 20U;
+    writer_cfg.reader_stale_timeout_ms = 200U;
+    writer_cfg.unlink_on_stop = true;
+
+    axon::comm::TransportCreateContext writer_ctx{};
+    writer_ctx.shm_config = &writer_cfg;
+    auto writer_res =
+        axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, writer_ctx);
+    AXON_EXPECT(writer_res.HasValue());
+    auto writer = std::move(writer_res.Value());
+    AXON_EXPECT(writer->Start().HasValue());
+
+    constexpr int kNumReaders = 3;
+    std::array<std::unique_ptr<axon::comm::ITransport>, kNumReaders> readers{};
+    std::array<std::atomic<std::uint32_t>, kNumReaders> rx_counts{};
+    std::array<std::atomic<std::uint64_t>, kNumReaders> rx_wake_ns{};
+    axon::comm::ShmTransportConfig reader_cfg = writer_cfg;
+    reader_cfg.unlink_on_stop = false;
+
+    for (int i = 0; i < kNumReaders; ++i) {
+        rx_counts[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
+        rx_wake_ns[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
+        axon::comm::TransportCreateContext r_ctx{};
+        r_ctx.shm_config = &reader_cfg;
+        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
+        AXON_EXPECT(r_res.HasValue());
+        readers[static_cast<std::size_t>(i)] = std::move(r_res.Value());
+        AXON_EXPECT(readers[static_cast<std::size_t>(i)]->Start().HasValue());
+        auto sub = readers[static_cast<std::size_t>(i)]->Subscribe(
+            "vehicle/shm/broadcast_wake",
+            [&rx_counts, &rx_wake_ns, i](const axon::comm::FrameView& frame) noexcept {
+                if (frame.payload.Size() == 32U) {
+                    rx_wake_ns[static_cast<std::size_t>(i)].store(axon::osal::MonotonicNowNs(),
+                                                                  std::memory_order_release);
+                    rx_counts[static_cast<std::size_t>(i)].fetch_add(1U, std::memory_order_release);
+                }
+            },
+            axon::comm::DispatchMode::kInline);
+        AXON_EXPECT(sub.HasValue());
+    }
+
+    // 等待全部 3 个读端进入内核 WaitFor(50ms) 休眠态
+    axon::osal::SleepFor(axon::osal::Milliseconds(15));
+
+    std::array<std::uint8_t, 32U> msg{};
+    msg.fill(0x5AU);
+    axon::comm::FrameHeader hdr{};
+    hdr.type = axon::comm::FrameType::kPublish;
+    const std::uint64_t send_ns = axon::osal::MonotonicNowNs();
+    AXON_EXPECT(writer->Publish("vehicle/shm/broadcast_wake", hdr,
+                                axon::core::ConstByteSpan(msg.data(), msg.size()))
+                    .HasValue());
+
+    // 所有 3 个读端都必须通过各自独立二值事件被及时唤醒（远小于 50ms 兜底超时）
+    int wait_ms = 0;
+    while (wait_ms < 200) {
+        bool all_done = true;
+        for (int i = 0; i < kNumReaders; ++i) {
+            if (rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) < 1U) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) {
+            break;
+        }
+        axon::osal::SleepFor(axon::osal::Milliseconds(1));
+        ++wait_ms;
+    }
+    for (int i = 0; i < kNumReaders; ++i) {
+        AXON_EXPECT(rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) == 1U);
+        const std::uint64_t done_ns =
+            rx_wake_ns[static_cast<std::size_t>(i)].load(std::memory_order_acquire);
+        // 只要不是撞上 50ms 兜底超时（< 35ms），即证明 3 个读端全部被精准唤醒、无抢票饥饿
+        AXON_EXPECT(done_ns >= send_ns && (done_ns - send_ns) < 35'000'000ULL);
+    }
+
+    // 3. 突发连发 32 帧（验证无信号量雪崩）后再次静默 15ms 再发 1 帧验证精准唤醒
+    for (int f = 0; f < 32; ++f) {
+        AXON_EXPECT(writer->Publish("vehicle/shm/broadcast_wake", hdr,
+                                    axon::core::ConstByteSpan(msg.data(), msg.size()))
+                        .HasValue());
+    }
+    wait_ms = 0;
+    while (wait_ms < 500) {
+        bool all_done = true;
+        for (int i = 0; i < kNumReaders; ++i) {
+            if (rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) < 33U) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) {
+            break;
+        }
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        wait_ms += 2;
+    }
+    for (int i = 0; i < kNumReaders; ++i) {
+        AXON_EXPECT(rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) == 33U);
+    }
+
+    for (int i = 0; i < kNumReaders; ++i) {
+        readers[static_cast<std::size_t>(i)]->Stop();
+    }
+
+    // 4. 连续 20 次读端启停循环（超过 16 槽位上限），验证 UnregisterReaderSlot 零槽位泄漏
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        axon::comm::TransportCreateContext r_ctx{};
+        r_ctx.shm_config = &reader_cfg;
+        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
+        AXON_EXPECT(r_res.HasValue());
+        AXON_EXPECT(r_res.Value()->Start().HasValue());
+        r_res.Value()->Stop();
+    }
+
+    writer->Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -878,6 +1019,7 @@ int main() {
     TestShmTwoRuntimesAndLargeTypedRpc();
     TestInProcZeroAllocHotPath();
     TestShmZeroAllocAndStalledSlotRecovery();
+    TestShmPerReaderBroadcastWakeupAndReclaim();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

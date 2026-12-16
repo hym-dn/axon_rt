@@ -8,9 +8,16 @@
 #include <axon/core/non_copyable.h>
 #include <axon/osal/clock.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
+
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
 
 namespace axon::osal {
 
@@ -259,5 +266,25 @@ public:
 private:
     RwLock& lock_;
 };
+
+/**
+ * @brief 纯用户态短自旋让步指令（不触发内核 `sched_yield` 系统调用，避免 RTOS 优先级抖动）。
+ *
+ * @note x86/x64 下发射 `pause`（`_mm_pause`），ARM64/ARM 下发射 `yield` 硬件提示指令，
+ *       降低自旋功耗并避免流水线内存序清空惩罚。
+ */
+inline void CpuRelax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
 
 }  // namespace axon::osal
