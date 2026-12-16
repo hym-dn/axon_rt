@@ -1007,6 +1007,215 @@ void TestShmPerReaderBroadcastWakeupAndReclaim() {
     writer->Stop();
 }
 
+struct FixedRpcPing {
+    std::uint32_t seq{0U};
+    std::uint32_t payload{0U};
+
+    AXON_SERDE_FIELDS(seq, payload)
+};
+
+void TestRpcFixedSlotPoolZeroAllocAndAbaSafety() {
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start(cfg).HasValue());
+
+    // 1. max_pending_rpc == 0 必须被拒绝
+    axon::comm::QosPolicy zero_qos{};
+    zero_qos.max_pending_rpc = 0U;
+    auto bad_client = rt.CreateRpcClient(zero_qos);
+    AXON_EXPECT(!bad_client.HasValue());
+    AXON_EXPECT(bad_client.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    // 2. 验证定长槽位池 + Call + TypedCall 在热路径真正零堆分配
+    axon::comm::QosPolicy direct_qos{};
+    direct_qos.dispatch_mode = axon::comm::DispatchMode::kInline;
+    direct_qos.max_pending_rpc = 8U;
+
+    auto direct_srv_res = rt.CreateRpcServer("zero_alloc_svc", direct_qos);
+    AXON_EXPECT(direct_srv_res.HasValue());
+    auto direct_srv = std::move(direct_srv_res.Value());
+    AXON_EXPECT(direct_srv
+                    .RegisterMethod("echo",
+                                    [](axon::comm::RpcContext& ctx) {
+                                        (void)ctx.Reply(ctx.RequestPayload());
+                                    })
+                    .HasValue());
+
+    auto direct_cli_res = rt.CreateRpcClient(direct_qos);
+    AXON_EXPECT(direct_cli_res.HasValue());
+    auto direct_cli = std::move(direct_cli_res.Value());
+
+    // 预热一次
+    std::array<std::uint8_t, 16U> req_bytes{1U, 2U, 3U, 4U};
+    std::array<std::uint8_t, 32U> resp_bytes{};
+    AXON_EXPECT(direct_cli
+                    .Call("zero_alloc_svc", "echo",
+                          axon::core::ConstByteSpan(req_bytes.data(), 4U),
+                          axon::core::ByteSpan(resp_bytes.data(), resp_bytes.size()),
+                          axon::osal::Milliseconds(200))
+                    .HasValue());
+
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (std::uint32_t i = 0U; i < 50U; ++i) {
+        auto r = direct_cli.Call("zero_alloc_svc", "echo",
+                                 axon::core::ConstByteSpan(req_bytes.data(), 4U),
+                                 axon::core::ByteSpan(resp_bytes.data(), resp_bytes.size()),
+                                 axon::osal::Milliseconds(200));
+        AXON_EXPECT(r.HasValue() && r.Value() == 4U);
+
+        FixedRpcPing ping{i, i * 10U};
+        auto tr = direct_cli.TypedCall<FixedRpcPing, FixedRpcPing>(
+            "zero_alloc_svc", "echo", ping, axon::osal::Milliseconds(200));
+        AXON_EXPECT(tr.HasValue() && tr.Value().seq == i && tr.Value().payload == i * 10U);
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    // 3. 验证定长槽位满背压（闭嘴原则）+ generation 代次防迟到包 ABA 污染
+    axon::comm::QosPolicy pool_srv_qos{};
+    pool_srv_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto pool_srv_res = rt.CreateRpcServer("aba_svc", pool_srv_qos);
+    AXON_EXPECT(pool_srv_res.HasValue());
+    auto pool_srv = std::move(pool_srv_res.Value());
+
+    std::atomic<int> slow_finished{0};
+    AXON_EXPECT(pool_srv
+                    .RegisterMethod("slow",
+                                    [&slow_finished](axon::comm::RpcContext& ctx) {
+                                        axon::osal::SleepFor(axon::osal::Milliseconds(100));
+                                        const std::uint8_t late_tag = 0xAAU;
+                                        (void)ctx.Reply(axon::core::ConstByteSpan(&late_tag, 1U));
+                                        slow_finished.fetch_add(1, std::memory_order_release);
+                                    })
+                    .HasValue());
+    AXON_EXPECT(pool_srv
+                    .RegisterMethod("fast",
+                                    [](axon::comm::RpcContext& ctx) {
+                                        const std::uint8_t ok_tag = 0xBBU;
+                                        (void)ctx.Reply(axon::core::ConstByteSpan(&ok_tag, 1U));
+                                    })
+                    .HasValue());
+    AXON_EXPECT(pool_srv
+                    .RegisterMethod("bad_payload",
+                                    [](axon::comm::RpcContext& ctx) {
+                                        const std::uint8_t broken = 0xFFU;
+                                        (void)ctx.Reply(axon::core::ConstByteSpan(&broken, 1U));
+                                    })
+                    .HasValue());
+    AXON_EXPECT(pool_srv
+                    .RegisterMethod("never_reply",
+                                    [](axon::comm::RpcContext&) {
+                                        // 刻意不回包，用于验证 Stop() 唤醒阻塞 TypedCall
+                                    })
+                    .HasValue());
+
+    axon::comm::QosPolicy small_cli_qos{};
+    small_cli_qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+    small_cli_qos.max_pending_rpc = 2U;
+    auto small_cli_res = rt.CreateRpcClient(small_cli_qos);
+    AXON_EXPECT(small_cli_res.HasValue());
+    auto small_cli = std::move(small_cli_res.Value());
+
+    std::atomic<int> timeout_count{0};
+    std::atomic<int> rejected_cb_count{0};
+    for (int i = 0; i < 2; ++i) {
+        auto ar = small_cli.AsyncCall(
+            "aba_svc", "slow", axon::core::ConstByteSpan(req_bytes.data(), 1U),
+            axon::osal::Milliseconds(25),
+            [&timeout_count](axon::core::Result<axon::core::ConstByteSpan> resp) {
+                if (!resp.HasValue() && resp.Error().code == axon::core::StatusCode::kTimeout) {
+                    timeout_count.fetch_add(1, std::memory_order_release);
+                }
+            });
+        AXON_EXPECT(ar.HasValue());
+    }
+
+    // 第 3 个并发请求应立刻因槽位满同步报错，且绝不触发回调（闭嘴原则）
+    auto full_res = small_cli.AsyncCall(
+        "aba_svc", "fast", axon::core::ConstByteSpan(req_bytes.data(), 1U),
+        axon::osal::Milliseconds(100),
+        [&rejected_cb_count](axon::core::Result<axon::core::ConstByteSpan>) {
+            rejected_cb_count.fetch_add(1, std::memory_order_release);
+        });
+    AXON_EXPECT(!full_res.HasValue());
+    AXON_EXPECT(full_res.Error().code == axon::core::StatusCode::kBufferTooSmall);
+
+    // 等前 2 个请求超时并释放槽位
+    for (int w = 0; w < 200 && timeout_count.load(std::memory_order_acquire) < 2; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(timeout_count.load(std::memory_order_acquire) == 2);
+    AXON_EXPECT(rejected_cb_count.load(std::memory_order_acquire) == 0);
+
+    // 复用同一批槽位（新 generation），即使旧 slow 请求迟到回包也绝不污染新请求
+    for (int i = 0; i < 6; ++i) {
+        std::array<std::uint8_t, 4U> out{};
+        auto r = small_cli.Call("aba_svc", "fast", axon::core::ConstByteSpan(req_bytes.data(), 1U),
+                                axon::core::ByteSpan(out.data(), out.size()),
+                                axon::osal::Milliseconds(200));
+        AXON_EXPECT(r.HasValue() && r.Value() == 1U && out[0] == 0xBBU);
+    }
+
+    // 等 slow 迟到回包全部发出并被丢弃
+    for (int w = 0; w < 200 && slow_finished.load(std::memory_order_acquire) < 2; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    axon::osal::SleepFor(axon::osal::Milliseconds(20));
+    const auto metrics_after_late = rt.SnapshotMetrics();
+    AXON_EXPECT(metrics_after_late.rpc_late_responses_dropped >= 2U);
+
+    // 4. 验证 TypedAsyncCall 反序列化失败会递增 serialize_errors
+    const std::uint64_t ser_err_before = rt.SnapshotMetrics().serialize_errors;
+    std::atomic<bool> bad_de_done{false};
+    auto bad_de_res = small_cli.TypedAsyncCall<FixedRpcPing, FixedRpcPing>(
+        "aba_svc", "bad_payload", FixedRpcPing{1U, 2U}, axon::osal::Milliseconds(200),
+        [&bad_de_done](axon::core::Result<FixedRpcPing> resp) {
+            AXON_EXPECT(!resp.HasValue());
+            bad_de_done.store(true, std::memory_order_release);
+        });
+    AXON_EXPECT(bad_de_res.HasValue());
+    for (int w = 0; w < 200 && !bad_de_done.load(std::memory_order_acquire); ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(bad_de_done.load(std::memory_order_acquire));
+    AXON_EXPECT(rt.SnapshotMetrics().serialize_errors > ser_err_before);
+
+    // 5. 验证 Stop() 能安全唤醒阻塞中的栈化 TypedCall，返回 kUnavailable 无 UAF
+    std::atomic<bool> call_started{false};
+    std::atomic<int> stop_err_code{0};
+    axon::osal::Thread blocked_thread;
+    axon::osal::ThreadConfig tcfg{};
+    tcfg.name = "rpc_stop_test";
+    AXON_EXPECT(blocked_thread
+                    .Start(tcfg,
+                           [&small_cli, &call_started, &stop_err_code]() {
+                               call_started.store(true, std::memory_order_release);
+                               auto r = small_cli.TypedCall<FixedRpcPing, FixedRpcPing>(
+                                   "aba_svc", "never_reply", FixedRpcPing{7U, 8U},
+                                   axon::osal::Milliseconds(5000));
+                               if (!r.HasValue()) {
+                                   stop_err_code.store(static_cast<int>(r.Error().code),
+                                                       std::memory_order_release);
+                               }
+                           })
+                    .HasValue());
+    while (!call_started.load(std::memory_order_acquire)) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(1));
+    }
+    axon::osal::SleepFor(axon::osal::Milliseconds(25));
+    small_cli.Stop();
+    blocked_thread.Join();
+    AXON_EXPECT(stop_err_code.load(std::memory_order_acquire) ==
+                static_cast<int>(axon::core::StatusCode::kUnavailable));
+
+    direct_cli.Stop();
+    direct_srv.Stop();
+    pool_srv.Stop();
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1020,6 +1229,7 @@ int main() {
     TestInProcZeroAllocHotPath();
     TestShmZeroAllocAndStalledSlotRecovery();
     TestShmPerReaderBroadcastWakeupAndReclaim();
+    TestRpcFixedSlotPoolZeroAllocAndAbaSafety();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");
