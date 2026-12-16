@@ -35,18 +35,18 @@ CommMonitor& CommMonitor::operator=(CommMonitor&& other) noexcept {
     return *this;
 }
 
-CommMonitor::~CommMonitor() noexcept { Stop(); }
+CommMonitor::~CommMonitor() noexcept {
+    Stop();
+}
 
-axon::core::Result<void> CommMonitor::Start(
-    axon::osal::Milliseconds period, MonitorCallback callback) noexcept {
+axon::core::Result<void> CommMonitor::Start(axon::osal::Milliseconds period,
+                                            MonitorCallback callback) noexcept {
     if (running_) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kAlreadyExists));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
     auto loop = loop_.lock();
     if (loop == nullptr || !loop->IsRunning() || !provider_) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (period.count() <= 0 || !callback) {
         return axon::core::Result<void>::Err(

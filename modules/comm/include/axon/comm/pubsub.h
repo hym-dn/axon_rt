@@ -27,7 +27,7 @@
 #include <vector>
 
 namespace axon::comm {
-
+    
 namespace detail {
 struct RuntimeMetricsStore;
 }  // namespace detail
@@ -61,10 +61,10 @@ public:
      * @brief 向绑定主题发布一帧原始字节载荷。
      *
      * @param payload 只读载荷字节视图（允许为空，表示零载荷事件通知）。
-     * @return 成功返回 `Result<void>::Ok()`；未就绪返回 `kUnavailable`，载荷超限返回 `kInvalidArgument`。
+     * @return 成功返回 `Result<void>::Ok()`；未就绪返回 `kUnavailable`，载荷超限返回
+     * `kInvalidArgument`。
      */
-    [[nodiscard]] axon::core::Result<void> Publish(
-        axon::core::ConstByteSpan payload) noexcept;
+    [[nodiscard]] axon::core::Result<void> Publish(axon::core::ConstByteSpan payload) noexcept;
 
     /**
      * @brief 两阶段零拷贝第一阶段：从底层传输后端借用指定长度的可写发送缓冲。
@@ -104,8 +104,7 @@ private:
     friend class CommRuntime;
 
     Publisher(std::weak_ptr<ITransport> transport,
-              std::shared_ptr<detail::RuntimeMetricsStore> metrics,
-              std::string topic,
+              std::shared_ptr<detail::RuntimeMetricsStore> metrics, std::string topic,
               QosPolicy qos) noexcept;
 
     std::weak_ptr<ITransport> transport_{};
@@ -151,8 +150,7 @@ public:
 private:
     friend class CommRuntime;
 
-    Subscriber(std::weak_ptr<ITransport> transport,
-               std::string topic,
+    Subscriber(std::weak_ptr<ITransport> transport, std::string topic,
                SubscriptionToken token) noexcept;
 
     std::weak_ptr<ITransport> transport_{};
@@ -165,7 +163,8 @@ private:
  * @brief 基于 `axon::serde` 的强类型发布者模板封装。
  *
  * @tparam T 支持 `axon::serde` 序列化的 C++ 类型（标量、标准容器或带反射结构体）。
- * @note 载荷不超过 4096 字节时直接在栈缓冲完成零堆序列化；超过时自动受控扩容并捕获 `std::bad_alloc`。
+ * @note 载荷不超过 4096 字节时直接在栈缓冲完成零堆序列化；超过时自动受控扩容并捕获
+ * `std::bad_alloc`。
  */
 template <typename T>
 class TypedPublisher : private axon::core::NonCopyable {
@@ -249,8 +248,7 @@ public:
      *
      * @param subscriber 已就绪的底层 `Subscriber` 实例。
      */
-    explicit TypedSubscriber(Subscriber subscriber) noexcept
-        : subscriber_(std::move(subscriber)) {}
+    explicit TypedSubscriber(Subscriber subscriber) noexcept : subscriber_(std::move(subscriber)) {}
 
     /// @brief 默认移动构造与移动赋值。
     TypedSubscriber(TypedSubscriber&&) noexcept = default;

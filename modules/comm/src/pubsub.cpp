@@ -10,8 +10,7 @@ namespace axon::comm {
 // --- Publisher ---
 
 Publisher::Publisher(std::weak_ptr<ITransport> transport,
-                     std::shared_ptr<detail::RuntimeMetricsStore> metrics,
-                     std::string topic,
+                     std::shared_ptr<detail::RuntimeMetricsStore> metrics, std::string topic,
                      QosPolicy qos) noexcept
     : transport_(std::move(transport)),
       metrics_(std::move(metrics)),
@@ -43,7 +42,6 @@ Publisher& Publisher::operator=(Publisher&& other) noexcept {
         qos_ = std::move(other.qos_);
         seq_.store(other.seq_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         state_ = other.state_;
-
         other.transport_.reset();
         other.topic_hash_ = 0U;
         other.state_ = EndpointState::kStopped;
@@ -51,13 +49,14 @@ Publisher& Publisher::operator=(Publisher&& other) noexcept {
     return *this;
 }
 
-Publisher::~Publisher() noexcept { Stop(); }
+Publisher::~Publisher() noexcept {
+    Stop();
+}
 
 axon::core::Result<void> Publisher::Publish(axon::core::ConstByteSpan payload) noexcept {
     auto transport = transport_.lock();
     if (transport == nullptr || state_ != EndpointState::kReady) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (payload.Size() > kMaxFramePayloadSize) {
         return axon::core::Result<void>::Err(
@@ -91,8 +90,7 @@ axon::core::Result<void> Publisher::Commit(LoanedBuffer&& buffer) noexcept {
     auto transport = transport_.lock();
     if (transport == nullptr || state_ != EndpointState::kReady) {
         buffer.Abort();
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (!buffer.Valid() || buffer.Size() > kMaxFramePayloadSize) {
         buffer.Abort();
@@ -138,8 +136,7 @@ void Publisher::RecordSerializeError() noexcept {
 
 // --- Subscriber ---
 
-Subscriber::Subscriber(std::weak_ptr<ITransport> transport,
-                       std::string topic,
+Subscriber::Subscriber(std::weak_ptr<ITransport> transport, std::string topic,
                        SubscriptionToken token) noexcept
     : transport_(std::move(transport)),
       topic_(std::move(topic)),
@@ -172,7 +169,9 @@ Subscriber& Subscriber::operator=(Subscriber&& other) noexcept {
     return *this;
 }
 
-Subscriber::~Subscriber() noexcept { Stop(); }
+Subscriber::~Subscriber() noexcept {
+    Stop();
+}
 
 void Subscriber::Stop() noexcept {
     if (auto transport = transport_.lock()) {
