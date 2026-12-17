@@ -5,6 +5,8 @@
 #include <axon/comm/runtime.h>
 #include <axon/comm/transport.h>
 #include <axon/comm/types.h>
+#include <axon/io/event_loop.h>
+#include <axon/io/thread_pool.h>
 #include <axon/osal/clock.h>
 #include <axon/osal/process.h>
 #include <axon/osal/sync.h>
@@ -1458,6 +1460,83 @@ void TestRpcSyncCallRejectedInEventLoopThread() {
     rt.Stop();
 }
 
+void TestInProcStopDrainsQueuedTasksNoUaf() {
+    axon::io::EventLoop loop{};
+    axon::io::ThreadPool pool{};
+    AXON_EXPECT(loop.Start("inproc_uaf_loop").HasValue());
+    AXON_EXPECT(pool.Start(axon::io::ThreadPoolConfig{1U, 256U, "inproc_uaf_pool"}).HasValue());
+
+    for (int round = 0; round < 5; ++round) {
+        axon::comm::TransportCreateContext ctx{};
+        ctx.loop = &loop;
+        ctx.pool = &pool;
+        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kInProc, ctx);
+        AXON_EXPECT(tr_res.HasValue());
+        auto tr = std::move(tr_res.Value());
+        AXON_EXPECT(tr->Start().HasValue());
+
+        std::atomic<int> cb_after_stop{0};
+        std::atomic<bool> stopped{false};
+
+        auto sub_loop = tr->Subscribe(
+            "vehicle/inproc/uaf_test",
+            [&stopped, &cb_after_stop](const axon::comm::FrameView&) noexcept {
+                if (stopped.load(std::memory_order_acquire)) {
+                    cb_after_stop.fetch_add(1, std::memory_order_relaxed);
+                }
+            },
+            axon::comm::DispatchMode::kEventLoop);
+        auto sub_pool = tr->Subscribe(
+            "vehicle/inproc/uaf_test",
+            [&stopped, &cb_after_stop](const axon::comm::FrameView&) noexcept {
+                if (stopped.load(std::memory_order_acquire)) {
+                    cb_after_stop.fetch_add(1, std::memory_order_relaxed);
+                }
+            },
+            axon::comm::DispatchMode::kThreadPool);
+        AXON_EXPECT(sub_loop.HasValue() && sub_pool.HasValue());
+
+        // 故意先在 EventLoop 里塞一个 20ms 阻塞任务，迫使后续 64 条 DispatchNode 全部积压在队列中
+        std::atomic<bool> blocker_entered{false};
+        AXON_EXPECT(loop.Post([&blocker_entered]() noexcept {
+                            blocker_entered.store(true, std::memory_order_release);
+                            axon::osal::SleepFor(axon::osal::Milliseconds(20));
+                        })
+                        .HasValue());
+        while (!blocker_entered.load(std::memory_order_acquire)) {
+            axon::osal::CpuRelax();
+        }
+
+        std::array<std::uint8_t, 32U> payload{};
+        payload.fill(0x5AU);
+        axon::comm::FrameHeader hdr{};
+        hdr.magic = axon::comm::kFrameMagic;
+        hdr.version = axon::comm::kFrameVersion;
+        hdr.type = axon::comm::FrameType::kPublish;
+        hdr.endpoint_hash = axon::comm::ComputeEndpointHash("vehicle/inproc/uaf_test");
+        hdr.payload_size = static_cast<std::uint32_t>(payload.size());
+        hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
+
+        for (int i = 0; i < 64; ++i) {
+            AXON_EXPECT(tr->Publish("vehicle/inproc/uaf_test", hdr,
+                                    axon::core::ConstByteSpan(payload.data(), payload.size()))
+                            .HasValue());
+        }
+
+        // 队列中仍有大量未执行 DispatchNode 时立刻 Stop() 并销毁 transport
+        tr->Stop();
+        stopped.store(true, std::memory_order_release);
+        tr.reset();
+
+        // 再等一会儿确保底层调度器没有任何延迟触发的回调或 UAF
+        axon::osal::SleepFor(axon::osal::Milliseconds(15));
+        AXON_EXPECT(cb_after_stop.load(std::memory_order_acquire) == 0);
+    }
+
+    pool.Stop();
+    loop.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1474,6 +1553,7 @@ int main() {
     TestRpcFixedSlotPoolZeroAllocAndAbaSafety();
     TestShmMultiWriterContentionAndZeroChunkLeak();
     TestRpcSyncCallRejectedInEventLoopThread();
+    TestInProcStopDrainsQueuedTasksNoUaf();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

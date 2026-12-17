@@ -154,24 +154,25 @@ struct FrameSlot {
  * 保证完全落入 `std::function<void()>` 的小对象优化缓冲区（SBO），消除堆分配。
  */
 struct DispatchNode {
-    AsyncPools* pools{nullptr};
+    std::shared_ptr<AsyncPools> pools{};
     std::shared_ptr<SubscriptionSlot> slot{};
     FrameSlot* frame{nullptr};
-    std::atomic<std::uint64_t>* rx_frames{nullptr};
-    std::atomic<std::uint64_t>* rx_bytes{nullptr};
     std::uint32_t pool_index{0U};
     std::uint32_t next_free{kInvalidPoolIndex};
 
     void Execute() noexcept;
 };
 
+thread_local const AsyncPools* g_active_inproc_pool = nullptr;
+
 /**
  * @brief `InProcTransport` 启动时一次性预分配的固定容量异步内存池集合。
  *
  * 包含 `FrameSlot` 载荷池与 `DispatchNode` 派发节点池，均采用 O(1) 侵入式空闲链表，
- * 避免稳态发包热路径发生任何动态堆分配。
+ * 避免稳态发包热路径发生任何动态堆分配；通过 `shared_ptr` 保活与 `pending_tasks` 计数，
+ * 保证 `Stop()` 后绝不会对已入队任务产生 UAF。
  */
-struct AsyncPools {
+struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     AsyncPools() noexcept {
         for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kFramePoolCapacity); ++i) {
             frame_slots[i].pool_index = i;
@@ -242,42 +243,97 @@ struct AsyncPools {
     }
 
     [[nodiscard]] DispatchNode* AcquireNode(const std::shared_ptr<SubscriptionSlot>& sub_slot,
-                                            FrameSlot* frame_slot,
-                                            std::atomic<std::uint64_t>* rx_frames_ptr,
-                                            std::atomic<std::uint64_t>* rx_bytes_ptr) noexcept {
+                                            FrameSlot* frame_slot) noexcept {
         DispatchNode* node = nullptr;
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
-            if (dispatch_free_head == kInvalidPoolIndex) {
+            if (stopping || dispatch_free_head == kInvalidPoolIndex) {
                 return nullptr;
             }
             const std::uint32_t idx = dispatch_free_head;
             node = &dispatch_nodes[idx];
             dispatch_free_head = node->next_free;
             node->next_free = kInvalidPoolIndex;
+            ++pending_tasks;
         }
 
-        node->pools = this;
+        node->pools = shared_from_this();
         node->slot = sub_slot;
         node->frame = frame_slot;
-        node->rx_frames = rx_frames_ptr;
-        node->rx_bytes = rx_bytes_ptr;
         return node;
     }
 
-    void ReleaseNode(DispatchNode* node) noexcept {
+    /// @brief 仅归还派发节点槽位，不递减 `pending_tasks`（用于 `Execute()` 执行前缩短槽位占用）。
+    void ReleaseNodeSlotOnly(DispatchNode* node) noexcept {
         if (node == nullptr) {
             return;
         }
         node->slot.reset();
-        node->pools = nullptr;
+        node->pools.reset();
         node->frame = nullptr;
-        node->rx_frames = nullptr;
-        node->rx_bytes = nullptr;
 
         axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
         node->next_free = dispatch_free_head;
         dispatch_free_head = node->pool_index;
+    }
+
+    /// @brief 投递失败时回滚已借用节点并递减 `pending_tasks`。
+    void CancelAcquiredNode(DispatchNode* node) noexcept {
+        if (node == nullptr) {
+            return;
+        }
+        node->slot.reset();
+        node->pools.reset();
+        node->frame = nullptr;
+
+        bool notify = false;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+            node->next_free = dispatch_free_head;
+            dispatch_free_head = node->pool_index;
+            if (pending_tasks > 0U) {
+                --pending_tasks;
+            }
+            notify = (pending_tasks == 0U);
+        }
+        if (notify) {
+            drain_cv.NotifyAll();
+        }
+    }
+
+    /// @brief 标记单条异步派发任务彻底执行完毕（含回调与帧释放），归零时唤醒 `Stop()`。
+    void OnTaskCompleted() noexcept {
+        bool notify = false;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+            if (pending_tasks > 0U) {
+                --pending_tasks;
+            }
+            notify = (pending_tasks == 0U);
+        }
+        if (notify) {
+            drain_cv.NotifyAll();
+        }
+    }
+
+    void ResetForStart() noexcept {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+        stopping = false;
+    }
+
+    void BeginStop() noexcept {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
+        stopping = true;
+    }
+
+    void WaitDrain(const axon::io::EventLoop* loop) noexcept {
+        // 若当前线程就是本池正在执行的异步回调线程或 EventLoop 线程，跳过阻塞等待防止自死锁；
+        // 仍在途的任务各自持有 shared_ptr<AsyncPools> 保活，绝不产生 UAF。
+        if (g_active_inproc_pool == this || (loop != nullptr && loop->IsInLoopThread())) {
+            return;
+        }
+        axon::osal::UniqueLock lock(dispatch_mutex);
+        drain_cv.Wait(lock, [this]() noexcept { return pending_tasks == 0U; });
     }
 
     void ReturnFrameToFreeList(FrameSlot* slot) noexcept {
@@ -286,33 +342,47 @@ struct AsyncPools {
         frame_free_head = slot->pool_index;
     }
 
+    std::atomic<std::uint64_t> rx_frames{0U};
+    std::atomic<std::uint64_t> rx_bytes{0U};
+
     axon::osal::Mutex frame_mutex{};
     std::uint32_t frame_free_head{kInvalidPoolIndex};
     std::array<FrameSlot, kFramePoolCapacity> frame_slots{};
 
     axon::osal::Mutex dispatch_mutex{};
+    axon::osal::ConditionVariable drain_cv{};
+    bool stopping{false};
+    std::size_t pending_tasks{0U};
     std::uint32_t dispatch_free_head{kInvalidPoolIndex};
     std::array<DispatchNode, kDispatchPoolCapacity> dispatch_nodes{};
 };
 
 void DispatchNode::Execute() noexcept {
-    AsyncPools* p = pools;
+    // 先把共享所有权移入局部栈变量，确保即便外层立即析构 InProcTransport，对象池与计数器依然存活
+    std::shared_ptr<AsyncPools> p = std::move(pools);
     std::shared_ptr<SubscriptionSlot> sub_slot = std::move(slot);
     FrameSlot* f = frame;
-    std::atomic<std::uint64_t>* rx_f = rx_frames;
-    std::atomic<std::uint64_t>* rx_b = rx_bytes;
 
-    // 先将派发节点归还对象池，再执行用户回调，缩短节点占用周期
+    const AsyncPools* prev_pool = g_active_inproc_pool;
+    g_active_inproc_pool = p.get();
+
+    // 先将派发节点槽位归还空闲链表，缩短槽位占用周期（pending_tasks 保持非零直至本函数收尾）
     if (p != nullptr) {
-        p->ReleaseNode(this);
+        p->ReleaseNodeSlotOnly(this);
     }
 
-    if (sub_slot != nullptr && f != nullptr && rx_f != nullptr && rx_b != nullptr) {
-        InvokeSlot(sub_slot, f->header, f->PayloadSpan(), *rx_f, *rx_b);
+    if (p != nullptr && sub_slot != nullptr && f != nullptr) {
+        InvokeSlot(sub_slot, f->header, f->PayloadSpan(), p->rx_frames, p->rx_bytes);
     }
 
     if (p != nullptr && f != nullptr) {
         p->ReleaseFrame(f);
+    }
+
+    g_active_inproc_pool = prev_pool;
+
+    if (p != nullptr) {
+        p->OnTaskCompleted();
     }
 }
 
@@ -350,18 +420,22 @@ public:
                 MakeCommError(axon::core::StatusCode::kAlreadyExists));
         }
 
-        if (async_pools_ == nullptr) {
-            try {
-                async_pools_ = std::make_unique<AsyncPools>();
-            } catch (const std::bad_alloc&) {
-                running_.store(false, std::memory_order_release);
-                return axon::core::Result<void>::Err(
-                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-            } catch (...) {
-                running_.store(false, std::memory_order_release);
-                return axon::core::Result<void>::Err(
-                    MakeCommError(axon::core::StatusCode::kInternalError));
+        {
+            axon::osal::WriteLockGuard guard(route_lock_);
+            if (async_pools_ == nullptr) {
+                try {
+                    async_pools_ = std::make_shared<AsyncPools>();
+                } catch (const std::bad_alloc&) {
+                    running_.store(false, std::memory_order_release);
+                    return axon::core::Result<void>::Err(
+                        MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                } catch (...) {
+                    running_.store(false, std::memory_order_release);
+                    return axon::core::Result<void>::Err(
+                        MakeCommError(axon::core::StatusCode::kInternalError));
+                }
             }
+            async_pools_->ResetForStart();
         }
 
         NotifyState(EndpointState::kReady);
@@ -380,6 +454,7 @@ public:
         }
 
         std::vector<std::shared_ptr<SubscriptionSlot>> all_slots{};
+        std::shared_ptr<AsyncPools> pools_ref{};
         {
             axon::osal::WriteLockGuard guard(route_lock_);
             for (auto& kv : token_index_) {
@@ -388,11 +463,19 @@ public:
             }
             token_index_.clear();
             topic_routes_.clear();
+            pools_ref = async_pools_;
         }
 
-        // 释放路由锁后逐一等待所有在途回调结束，满足闭嘴原则
+        if (pools_ref != nullptr) {
+            pools_ref->BeginStop();
+        }
+
+        // 释放路由锁后逐一等待所有在途回调与已入队异步派发任务彻底排空，满足闭嘴原则与零 UAF
         for (const auto& slot : all_slots) {
             WaitSlotDrain(*slot);
+        }
+        if (pools_ref != nullptr) {
+            pools_ref->WaitDrain(loop_);
         }
         NotifyState(EndpointState::kStopped);
     }
@@ -453,8 +536,14 @@ public:
             return loop_available;
         };
 
+        std::shared_ptr<AsyncPools> pools_ref{};
         {
             axon::osal::ReadLockGuard guard(route_lock_);
+            pools_ref = async_pools_;
+            if (pools_ref == nullptr) {
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kUnavailable));
+            }
             const auto it = topic_routes_.find(topic_hash);
             if (it == topic_routes_.end() || it->second.empty()) {
                 return axon::core::Result<void>::Ok();
@@ -489,7 +578,7 @@ public:
         // 第二阶段：若存在异步订阅者，从预分配 FrameSlabPool 申请唯一帧槽位供所有异步订阅者共享
         FrameSlot* shared_frame = nullptr;
         if (async_count > 0U) {
-            shared_frame = async_pools_->AcquireFrame(header, payload, async_count);
+            shared_frame = pools_ref->AcquireFrame(header, payload, async_count);
             if (shared_frame == nullptr) {
                 dropped_frames_.fetch_add(async_count, std::memory_order_relaxed);
                 return axon::core::Result<void>::Err(
@@ -498,7 +587,7 @@ public:
         }
 
         // 第三阶段：无锁按各订阅者的 DispatchMode 派发
-        auto dispatch_one = [this, &header, payload, shared_frame, pool_available,
+        auto dispatch_one = [this, &pools_ref, &header, payload, shared_frame, pool_available,
                              loop_available](const std::shared_ptr<SubscriptionSlot>& slot) noexcept {
             const bool use_pool =
                 (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
@@ -506,15 +595,14 @@ public:
                 (slot->dispatch_mode != DispatchMode::kInline && !use_pool && loop_available);
 
             if (!use_pool && !use_loop) {
-                InvokeSlot(slot, header, payload, rx_frames_, rx_bytes_);
+                InvokeSlot(slot, header, payload, pools_ref->rx_frames, pools_ref->rx_bytes);
                 return;
             }
 
-            DispatchNode* node =
-                async_pools_->AcquireNode(slot, shared_frame, &rx_frames_, &rx_bytes_);
+            DispatchNode* node = pools_ref->AcquireNode(slot, shared_frame);
             if (node == nullptr) {
                 dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
-                async_pools_->ReleaseFrame(shared_frame);
+                pools_ref->ReleaseFrame(shared_frame);
                 return;
             }
 
@@ -527,8 +615,8 @@ public:
                                       : loop_->Post(std::move(task));
             if (!res.HasValue()) {
                 dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
-                async_pools_->ReleaseNode(node);
-                async_pools_->ReleaseFrame(shared_frame);
+                pools_ref->CancelAcquiredNode(node);
+                pools_ref->ReleaseFrame(shared_frame);
             }
         };
 
@@ -643,10 +731,17 @@ public:
     [[nodiscard]] CommMetrics SnapshotMetrics() const noexcept override {
         CommMetrics m{};
         m.tx_frames = tx_frames_.load(std::memory_order_relaxed);
-        m.rx_frames = rx_frames_.load(std::memory_order_relaxed);
         m.tx_bytes = tx_bytes_.load(std::memory_order_relaxed);
-        m.rx_bytes = rx_bytes_.load(std::memory_order_relaxed);
         m.dropped_frames = dropped_frames_.load(std::memory_order_relaxed);
+        std::shared_ptr<AsyncPools> pools_ref{};
+        {
+            axon::osal::ReadLockGuard guard(route_lock_);
+            pools_ref = async_pools_;
+        }
+        if (pools_ref != nullptr) {
+            m.rx_frames = pools_ref->rx_frames.load(std::memory_order_relaxed);
+            m.rx_bytes = pools_ref->rx_bytes.load(std::memory_order_relaxed);
+        }
         return m;
     }
 
@@ -690,8 +785,8 @@ private:
     axon::osal::Mutex state_listener_mutex_{};
     TransportStateCallback state_listener_{};
 
-    // 启动阶段一次性预分配的异步载荷池与派发节点池
-    std::unique_ptr<AsyncPools> async_pools_{};
+    // 启动阶段一次性预分配的异步载荷池与派发节点池（shared_ptr 保活，杜绝停机后 UAF）
+    std::shared_ptr<AsyncPools> async_pools_{};
 
     // 双索引路由表：topic_routes_ 按 64 位哈希索引（热路径零分配），token_index_ 用于 O(1) 退订
     mutable axon::osal::RwLock route_lock_{};
@@ -699,11 +794,9 @@ private:
         topic_routes_{};
     std::unordered_map<SubscriptionToken, std::shared_ptr<SubscriptionSlot>> token_index_{};
 
-    // 传输层无锁统计计数器（relaxed 语义，仅用于观测快照）
+    // 传输层无锁统计计数器（relaxed 语义，仅用于观测快照；rx_frames/rx_bytes 随 AsyncPools 保活）
     std::atomic<std::uint64_t> tx_frames_{0U};
-    std::atomic<std::uint64_t> rx_frames_{0U};
     std::atomic<std::uint64_t> tx_bytes_{0U};
-    std::atomic<std::uint64_t> rx_bytes_{0U};
     std::atomic<std::uint64_t> dropped_frames_{0U};
 };
 
