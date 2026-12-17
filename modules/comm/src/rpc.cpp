@@ -386,7 +386,7 @@ void RpcServer::Stop() noexcept {
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
-        impl_->transport.reset();
+        // 不调用 impl_->transport.reset()，保持 weak_ptr 构造后只读，消除与并发 RegisterMethod/UnregisterMethod 的数据竞争
         impl_->state = EndpointState::kStopped;
     }
 }
@@ -418,6 +418,10 @@ EndpointState RpcServer::State() const noexcept {
 
 // --- RpcClient ---
 
+namespace {
+thread_local const void* g_active_rpc_client_cb = nullptr;
+}  // namespace
+
 struct RpcClient::Impl {
     static constexpr std::uint32_t kInvalidSlotIndex = 0xFFFFFFFFU;
 
@@ -445,9 +449,11 @@ struct RpcClient::Impl {
     SubscriptionToken reply_token{kInvalidToken};
 
     mutable axon::osal::Mutex pending_mutex{};
+    axon::osal::ConditionVariable drain_cv{};
     std::vector<PendingSlot> slots{};
     std::uint32_t free_head{kInvalidSlotIndex};
     std::size_t active_count{0U};
+    std::size_t inflight_callbacks{0U};
     EndpointState state{EndpointState::kStopped};
 
     [[nodiscard]] bool AllocateSlotLocked(RpcResponseCallback&& cb, std::uint64_t start_ns,
@@ -508,6 +514,35 @@ struct RpcClient::Impl {
         return true;
     }
 
+    void InvokeCallbackGuarded(const RpcResponseCallback& cb,
+                               axon::core::Result<axon::core::ConstByteSpan> res) noexcept {
+        if (!cb) {
+            return;
+        }
+        const void* prev = g_active_rpc_client_cb;
+        g_active_rpc_client_cb = this;
+        try {
+            cb(std::move(res));
+        } catch (...) {
+            // 隔离客户端业务回调异常
+        }
+        g_active_rpc_client_cb = prev;
+    }
+
+    void FinishInflightCallback() noexcept {
+        bool notify = false;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(pending_mutex);
+            if (inflight_callbacks > 0U) {
+                --inflight_callbacks;
+            }
+            notify = (inflight_callbacks == 0U);
+        }
+        if (notify) {
+            drain_cv.NotifyAll();
+        }
+    }
+
     void OnReplyFrame(const FrameView& frame) noexcept {
         if (frame.header.type != FrameType::kRpcResponse &&
             frame.header.type != FrameType::kRpcError) {
@@ -519,6 +554,9 @@ struct RpcClient::Impl {
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(pending_mutex);
             found = TakeSlotLocked(frame.header.correlation_id, call);
+            if (found) {
+                ++inflight_callbacks;
+            }
         }
 
         if (!found) {
@@ -546,23 +584,15 @@ struct RpcClient::Impl {
                 remote_err.code = static_cast<axon::core::StatusCode>(
                     axon::core::ReadLittleEndian16(frame.payload.Subspan(2U, 2U)).Value());
             }
-            if (call.callback) {
-                try {
-                    call.callback(axon::core::Result<axon::core::ConstByteSpan>::Err(remote_err));
-                } catch (...) {
-                    // 隔离客户端业务回调异常
-                }
-            }
+            InvokeCallbackGuarded(call.callback,
+                                  axon::core::Result<axon::core::ConstByteSpan>::Err(remote_err));
+            FinishInflightCallback();
             return;
         }
 
-        if (call.callback) {
-            try {
-                call.callback(axon::core::Result<axon::core::ConstByteSpan>::Ok(frame.payload));
-            } catch (...) {
-                // 隔离客户端业务回调异常
-            }
-        }
+        InvokeCallbackGuarded(call.callback,
+                              axon::core::Result<axon::core::ConstByteSpan>::Ok(frame.payload));
+        FinishInflightCallback();
     }
 
     void OnTimeout(std::uint64_t correlation_id) noexcept {
@@ -571,6 +601,9 @@ struct RpcClient::Impl {
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(pending_mutex);
             found = TakeSlotLocked(correlation_id, call);
+            if (found) {
+                ++inflight_callbacks;
+            }
         }
 
         if (!found) {
@@ -580,14 +613,9 @@ struct RpcClient::Impl {
         if (metrics != nullptr) {
             metrics->rpc_timeouts.fetch_add(1U, std::memory_order_relaxed);
         }
-        if (call.callback) {
-            try {
-                call.callback(axon::core::Result<axon::core::ConstByteSpan>::Err(
-                    MakeCommError(axon::core::StatusCode::kTimeout)));
-            } catch (...) {
-                // 隔离客户端业务回调异常
-            }
-        }
+        InvokeCallbackGuarded(call.callback, axon::core::Result<axon::core::ConstByteSpan>::Err(
+                                                 MakeCommError(axon::core::StatusCode::kTimeout)));
+        FinishInflightCallback();
     }
 };
 
@@ -900,24 +928,35 @@ axon::core::Result<std::size_t> RpcClient::Call(std::string_view service, std::s
 }
 
 void RpcClient::Stop() noexcept {
-    if (impl_ == nullptr) {
+    // 局部强引用保活 Impl，防止在回调内移动/销毁外部 RpcClient 包装对象时悬垂访问 impl_
+    auto impl = impl_;
+    if (impl == nullptr) {
         return;
     }
 
     std::shared_ptr<ITransport> transport{};
     std::shared_ptr<axon::io::EventLoop> loop{};
     SubscriptionToken reply_token = kInvalidToken;
+    const bool in_own_cb = (g_active_rpc_client_cb == impl.get());
 
     {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
-        if (impl_->state == EndpointState::kStopped || impl_->state == EndpointState::kStopping) {
+        axon::osal::UniqueLock lock(impl->pending_mutex);
+        if (impl->state == EndpointState::kStopped || impl->state == EndpointState::kStopping) {
+            // 即使另一线程或回调自停已将状态置为 kStopping/kStopped，外部调用方仍须等到
+            // state == kStopped 且全部在途回调归零后才返回，严格保证闭嘴原则与零 UAF。
+            if (!in_own_cb) {
+                impl->drain_cv.Wait(lock, [&impl]() noexcept {
+                    return impl->state == EndpointState::kStopped &&
+                           impl->inflight_callbacks == 0U;
+                });
+            }
             return;
         }
-        impl_->state = EndpointState::kStopping;
-        transport = impl_->transport.lock();
-        loop = impl_->loop.lock();
-        reply_token = impl_->reply_token;
-        impl_->reply_token = kInvalidToken;
+        impl->state = EndpointState::kStopping;
+        transport = impl->transport.lock();
+        loop = impl->loop.lock();
+        reply_token = impl->reply_token;
+        impl->reply_token = kInvalidToken;
     }
 
     // 先在锁外退订响应通道，阻断新的 OnReplyFrame 进入
@@ -926,21 +965,21 @@ void RpcClient::Stop() noexcept {
     }
 
     // 零堆分配逐槽排空全部挂起请求（无需临时 std::vector 分配，杜绝 noexcept 路径 OOM）
-    for (std::size_t i = 0U; i < impl_->slots.size(); ++i) {
+    for (std::size_t i = 0U; i < impl->slots.size(); ++i) {
         Impl::PendingCall call{};
         bool has_call = false;
         {
-            axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
-            Impl::PendingSlot& slot = impl_->slots[i];
+            axon::osal::LockGuard<axon::osal::Mutex> guard(impl->pending_mutex);
+            Impl::PendingSlot& slot = impl->slots[i];
             if (slot.active) {
                 call = std::move(slot.call);
                 slot.call = Impl::PendingCall{};
                 slot.correlation_id = 0U;
                 slot.active = false;
-                slot.next_free = impl_->free_head;
-                impl_->free_head = static_cast<std::uint32_t>(i);
-                if (impl_->active_count > 0U) {
-                    --impl_->active_count;
+                slot.next_free = impl->free_head;
+                impl->free_head = static_cast<std::uint32_t>(i);
+                if (impl->active_count > 0U) {
+                    --impl->active_count;
                 }
                 has_call = true;
             }
@@ -951,22 +990,24 @@ void RpcClient::Stop() noexcept {
         if (loop != nullptr && call.timer_handle.Valid()) {
             (void)loop->CancelTimer(call.timer_handle);
         }
-        if (call.callback) {
-            try {
-                call.callback(axon::core::Result<axon::core::ConstByteSpan>::Err(
-                    MakeCommError(axon::core::StatusCode::kUnavailable)));
-            } catch (...) {
-                // 隔离客户端业务回调异常
-            }
-        }
+        impl->InvokeCallbackGuarded(
+            call.callback, axon::core::Result<axon::core::ConstByteSpan>::Err(
+                               MakeCommError(axon::core::StatusCode::kUnavailable)));
+    }
+
+    // 同步等待已进入 OnReplyFrame / OnTimeout 的在途用户回调全部执行完毕（严格闭嘴原则）
+    if (!in_own_cb) {
+        axon::osal::UniqueLock lock(impl->pending_mutex);
+        impl->drain_cv.Wait(lock,
+                            [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
     }
 
     {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
-        impl_->transport.reset();
-        impl_->loop.reset();
-        impl_->state = EndpointState::kStopped;
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl->pending_mutex);
+        // 不调用 impl->transport.reset() / loop.reset()，保持 weak_ptr 构造后只读，消除并发 lock() 的数据竞争
+        impl->state = EndpointState::kStopped;
     }
+    impl->drain_cv.NotifyAll();
 }
 
 EndpointState RpcClient::State() const noexcept {

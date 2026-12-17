@@ -53,6 +53,9 @@ public:
      */
     void Stop() noexcept;
 
+    /// @brief 非阻塞请求事件循环退出（仅置停止标志并唤醒，不执行线程汇合；供回调线程安全触发停机）。
+    void RequestStopAsync() noexcept;
+
     /**
      * @brief 查询事件循环当前是否处于运行状态。
      *
@@ -122,8 +125,11 @@ private:
 
     mutable axon::osal::Mutex mutex_{};
     axon::osal::ConditionVariable cv_{};
+    axon::osal::ConditionVariable stop_done_cv_{};
     axon::osal::Thread worker_{};
     bool running_{false};
+    bool starting_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     std::uint64_t next_timer_id_{1U};
     std::uint32_t next_generation_{1U};

@@ -109,13 +109,14 @@ enum class E2ECheckStatus : std::uint8_t {
     kRepeated = 1U,       ///< 收到重复 Counter 帧
     kWrongSequence = 2U,  ///< Counter 跳变超过允许阈值
     kError = 3U,          ///< CRC / DataID / 长度校验失败
-    kNotAvailable = 4U,   ///< 尚未收到有效数据
-    kNoNewData = 5U,      ///< 本周期无新数据到达
-    kInitial = 6U,        ///< 初始化后的首帧（仅 CRC 通过，尚无法校验 Counter 连续性）
+    kInitial = 4U,        ///< 初始化后的首帧（仅 CRC 通过，尚无法校验 Counter 连续性）
 };
 
 /**
- * @brief 端点级可选 E2E 端到端保护配置（关闭时热路径零开销）。
+ * @brief 端点级可选 E2E 端到端保护配置（适用于 Pub/Sub 端点，关闭时热路径零开销）。
+ *
+ * @note 启用 E2E 时，订阅端 Alive Counter 校验需要严格保序；若同时配置了
+ *       `DispatchMode::kThreadPool`，`CommRuntime::CreateSubscriber` 将自动切回 `kEventLoop` 保序执行。
  */
 struct E2EConfig {
     bool enabled{false};                 ///< 是否启用 E2E 校验与保护
@@ -149,7 +150,12 @@ struct CommConfig {
 };
 
 /**
- * @brief 单个通信端点的 QoS 与序列化策略配置（全部字段均被运行时真实消费，无空壳配置）。
+ * @brief 单个通信端点的 QoS 与序列化策略配置（全部字段均有明确消费路径，无空壳配置）。
+ *
+ * @note 适用范围说明：
+ *       - `dispatch_mode` / `codec` / `transport_name`：Pub/Sub 与 RPC 均消费；
+ *       - `lifespan_ms` / `e2e`：适用于 Pub/Sub 端点（`CreatePublisher` / `CreateSubscriber`）；
+ *       - `max_pending_rpc`：适用于 RPC 客户端（`CreateRpcClient`）。
  */
 struct QosPolicy {
     DispatchMode dispatch_mode{DispatchMode::kEventLoop};  ///< 回调派发模式

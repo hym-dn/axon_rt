@@ -69,6 +69,12 @@ public:
      */
     void Stop(bool drain_pending = true) noexcept;
 
+    /// @brief 非阻塞请求线程池停止并排空已入队任务（不汇合线程；供工作线程内安全触发停机）。
+    void RequestStopAsync() noexcept;
+
+    /// @brief 查询当前调用线程是否正是本线程池的工作线程（无锁、线程安全）。
+    [[nodiscard]] bool IsInWorkerThread() const noexcept;
+
     /**
      * @brief 向线程池提交一个带优先级的异步任务。
      *
@@ -114,11 +120,14 @@ private:
 
     mutable axon::osal::Mutex mutex_{};
     axon::osal::ConditionVariable cv_{};
+    axon::osal::ConditionVariable stop_done_cv_{};
     std::vector<axon::osal::Thread> workers_{};
     std::vector<QueuedTask> queue_{};
     std::size_t max_queue_size_{1024U};
     std::uint64_t next_sequence_{1U};
     bool running_{false};
+    bool starting_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     bool drain_on_stop_{true};
 };

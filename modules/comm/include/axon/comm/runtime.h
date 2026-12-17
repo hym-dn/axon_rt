@@ -80,7 +80,7 @@ public:
      *
      * @param name 传输实例逻辑名（不能为空，且不能与已有名称重复）。
      * @param kind 目标传输后端类型（如 `TransportKind::kShm`）。
-     * @param shm_override 当 `kind == kShm` 时可选的独立共享内存配置（为空时使用 `CommConfig::shm`）。
+     * @param shm_override 当 `kind == kShm` 时可选的独立共享内存配置（为空时使用 `ShmTransportConfig` 默认值）。
      * @param mode 传输工作模式（默认 `kGeneral`）。
      * @return 成功返回 `Result<void>::Ok()`；重名返回 `kAlreadyExists`，未运行返回 `kUnavailable`。
      */
@@ -175,7 +175,11 @@ public:
                     metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
                 }
                 if (err_cb) {
-                    err_cb(MakeCommError(axon::core::StatusCode::kSerializationFailed));
+                    try {
+                        err_cb(MakeCommError(axon::core::StatusCode::kSerializationFailed));
+                    } catch (...) {
+                        // 隔离用户错误回调异常
+                    }
                 }
                 return;
             }
@@ -186,11 +190,19 @@ public:
                     metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
                 }
                 if (err_cb) {
-                    err_cb(de.Error());
+                    try {
+                        err_cb(de.Error());
+                    } catch (...) {
+                        // 隔离用户错误回调异常
+                    }
                 }
                 return;
             }
-            cb(obj);
+            try {
+                cb(obj);
+            } catch (...) {
+                // 隔离用户业务回调异常，防止 noexcept 边界触发 std::terminate
+            }
         };
 
         auto sub_res = CreateSubscriber(topic, std::move(adapter), qos);
@@ -249,8 +261,11 @@ public:
 private:
     [[nodiscard]] std::shared_ptr<ITransport> ResolveTransportLocked(
         std::string_view transport_name) const noexcept;
+    [[nodiscard]] bool IsOnManagedThreadLocked() const noexcept;
+    void PerformFullStopAndUnlock(axon::osal::UniqueLock& lock) noexcept;
 
     mutable axon::osal::Mutex lifecycle_mutex_{};
+    axon::osal::ConditionVariable stop_cv_{};
     CommConfig config_{};
     std::shared_ptr<axon::io::EventLoop> event_loop_{};
     std::shared_ptr<axon::io::ThreadPool> thread_pool_{};
@@ -259,6 +274,12 @@ private:
     std::shared_ptr<detail::RuntimeMetricsStore> metrics_{};
     std::shared_ptr<detail::RuntimeSnapshotHub> snapshot_hub_{};
     bool running_{false};
+    bool stopping_{false};
+    // 外部 Stop() 正在排空期间的只读观察指针（仅在 lifecycle_mutex_ 下读写，所有受管线程汇合后即置空）
+    const axon::io::EventLoop* stopping_loop_{nullptr};
+    const axon::io::ThreadPool* stopping_pool_{nullptr};
+    const std::unordered_map<std::string, std::shared_ptr<ITransport>>* stopping_transports_{
+        nullptr};
 };
 
 }  // namespace axon::comm

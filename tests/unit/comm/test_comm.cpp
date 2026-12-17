@@ -2099,6 +2099,301 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
     }
 }
 
+void TestRuntimeStopFromAllCallbackThreadsAndWarnings() {
+    // 1. B1 场景 A: 在 kEventLoop 订阅回调内直接调用 rt.Stop()，绝不 UAF / terminate
+    {
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start().HasValue());
+        std::atomic<bool> ran{false};
+        axon::comm::QosPolicy qos{};
+        qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+        auto sub = rt.CreateSubscriber(
+            "vehicle/stop_from_loop",
+            [&rt, &ran](const axon::comm::FrameView&) noexcept {
+                rt.Stop();
+                ran.store(true, std::memory_order_release);
+            },
+            qos);
+        auto pub = rt.CreatePublisher("vehicle/stop_from_loop");
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+        const std::uint8_t b = 1U;
+        AXON_EXPECT(pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U)).HasValue());
+        for (int w = 0; w < 200 && !ran.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(ran.load(std::memory_order_acquire));
+        AXON_EXPECT(!rt.IsRunning());
+        // 作用域结束时由主线程 ~CommRuntime() -> Stop() 完成最终 Join 清理
+    }
+
+    // 2. B1 场景 B: 在 kThreadPool 订阅回调内直接调用 rt.Stop()，绝不自汇合 / terminate
+    {
+        axon::comm::CommConfig cfg{};
+        cfg.io.worker_threads = 2U;
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+        std::atomic<bool> ran{false};
+        axon::comm::QosPolicy qos{};
+        qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+        auto sub = rt.CreateSubscriber(
+            "vehicle/stop_from_pool",
+            [&rt, &ran](const axon::comm::FrameView&) noexcept {
+                rt.Stop();
+                ran.store(true, std::memory_order_release);
+            },
+            qos);
+        auto pub = rt.CreatePublisher("vehicle/stop_from_pool");
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+        const std::uint8_t b = 2U;
+        AXON_EXPECT(pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U)).HasValue());
+        for (int w = 0; w < 200 && !ran.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(ran.load(std::memory_order_acquire));
+        AXON_EXPECT(!rt.IsRunning());
+    }
+
+    // 3. B1 场景 C: 在 SHM kInline 回调（axon_shm_rx 线程）内直接调用 rt.Stop()，绝不自汇合 / terminate
+    {
+        axon::comm::CommConfig cfg{};
+        axon::comm::TransportEntryConfig entry{};
+        entry.name = "shm";
+        entry.kind = axon::comm::TransportKind::kShm;
+        entry.shm.channel_name =
+            "axon_ut_shm_rtstop_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+        entry.shm.slot_count = 8U;
+        entry.shm.max_payload_bytes = 256U;
+        entry.shm.unlink_on_stop = true;
+        cfg.transports.push_back(entry);
+        cfg.default_transport_name = "shm";
+
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+        std::atomic<bool> ran{false};
+        axon::comm::QosPolicy qos{};
+        qos.dispatch_mode = axon::comm::DispatchMode::kInline;
+        auto sub = rt.CreateSubscriber(
+            "vehicle/stop_from_shm_rx",
+            [&rt, &ran](const axon::comm::FrameView&) noexcept {
+                rt.Stop();
+                ran.store(true, std::memory_order_release);
+            },
+            qos);
+        auto pub = rt.CreatePublisher("vehicle/stop_from_shm_rx");
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+        const std::uint8_t b = 3U;
+        AXON_EXPECT(pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U)).HasValue());
+        for (int w = 0; w < 200 && !ran.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(ran.load(std::memory_order_acquire));
+        AXON_EXPECT(!rt.IsRunning());
+    }
+
+    // 4. W4 & W6: E2E + kThreadPool 自动强制保序（0 kWrongSequence）且 header.payload_size 一致
+    {
+        axon::comm::CommConfig cfg{};
+        cfg.io.worker_threads = 2U;
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+
+        axon::comm::QosPolicy e2e_qos{};
+        e2e_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+        e2e_qos.e2e.enabled = true;
+        e2e_qos.e2e.data_id = 0x55AAU;
+        e2e_qos.e2e.max_delta_counter = 1U;
+
+        std::atomic<int> rx_cnt{0};
+        std::atomic<int> wrong_seq_cnt{0};
+        std::atomic<int> size_mismatch_cnt{0};
+        auto sub = rt.CreateSubscriber(
+            "vehicle/e2e/ordered",
+            [&rx_cnt, &wrong_seq_cnt, &size_mismatch_cnt](const axon::comm::FrameView& fv) noexcept {
+                if (fv.e2e_status == axon::comm::E2ECheckStatus::kWrongSequence ||
+                    fv.e2e_status == axon::comm::E2ECheckStatus::kError) {
+                    wrong_seq_cnt.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (fv.header.payload_size != fv.payload.Size()) {
+                    size_mismatch_cnt.fetch_add(1, std::memory_order_relaxed);
+                }
+                rx_cnt.fetch_add(1, std::memory_order_relaxed);
+            },
+            e2e_qos);
+        auto pub = rt.CreatePublisher("vehicle/e2e/ordered", e2e_qos);
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+
+        std::array<std::uint8_t, 8U> data{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        for (int i = 0; i < 40; ++i) {
+            AXON_EXPECT(pub.Value()
+                            .Publish(axon::core::ConstByteSpan(data.data(), data.size()))
+                            .HasValue());
+        }
+        for (int w = 0; w < 200 && rx_cnt.load(std::memory_order_acquire) < 40; ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(rx_cnt.load(std::memory_order_acquire) == 40);
+        AXON_EXPECT(wrong_seq_cnt.load(std::memory_order_acquire) == 0);
+        AXON_EXPECT(size_mismatch_cnt.load(std::memory_order_acquire) == 0);
+
+        // 5. W3: InProc > kInProcMaxPayloadBytes (1 MiB) 返回一致的 kInvalidArgument
+        auto over_loan = pub.Value().Loan(axon::comm::kInProcMaxPayloadBytes + 1U);
+        AXON_EXPECT(!over_loan.HasValue());
+        AXON_EXPECT(over_loan.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+        // 6. W7: RpcClient::Stop() 同步等待在途 OnTimeout 回调彻底完成（闭嘴原则）
+        auto cli_res = rt.CreateRpcClient();
+        AXON_EXPECT(cli_res.HasValue());
+        auto cli = std::move(cli_res.Value());
+        std::atomic<bool> timeout_entered{false};
+        std::atomic<bool> timeout_done{false};
+        const std::uint8_t req_b = 0x01U;
+        AXON_EXPECT(cli.AsyncCall(
+                           "no_such_svc", "no_such_method", axon::core::ConstByteSpan(&req_b, 1U),
+                           axon::osal::Milliseconds(15),
+                           [&timeout_entered,
+                            &timeout_done](axon::core::Result<axon::core::ConstByteSpan>) noexcept {
+                               timeout_entered.store(true, std::memory_order_release);
+                               axon::osal::SleepFor(axon::osal::Milliseconds(30));
+                               timeout_done.store(true, std::memory_order_release);
+                           })
+                        .HasValue());
+        for (int w = 0; w < 200 && !timeout_entered.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(timeout_entered.load(std::memory_order_acquire));
+        cli.Stop();
+        AXON_EXPECT(timeout_done.load(std::memory_order_acquire));
+
+        rt.Stop();
+    }
+
+    // 7. 回归 P0-1 / P0-2：kThreadPool 有多条在队任务时在 worker 回调内触发 rt.Stop()，
+    //    排空不得丢弃队列任务导致 pending_tasks 永久死锁，且后续 rt.Start() 重启正常。
+    {
+        axon::comm::CommConfig cfg{};
+        cfg.io.worker_threads = 1U;
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+
+        std::atomic<int> cb_cnt{0};
+        axon::comm::QosPolicy qos{};
+        qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+        auto sub = rt.CreateSubscriber(
+            "vehicle/pool_drain_self_stop",
+            [&rt, &cb_cnt](const axon::comm::FrameView&) noexcept {
+                if (cb_cnt.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                    axon::osal::SleepFor(axon::osal::Milliseconds(10));
+                    rt.Stop();
+                }
+            },
+            qos);
+        auto pub = rt.CreatePublisher("vehicle/pool_drain_self_stop");
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+        const std::uint8_t b = 7U;
+        for (int i = 0; i < 12; ++i) {
+            (void)pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U));
+        }
+        for (int w = 0; w < 200 && cb_cnt.load(std::memory_order_acquire) == 0; ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(cb_cnt.load(std::memory_order_acquire) >= 1);
+        // 外部完整 Stop() + 重启必须顺利完成且绝不死锁
+        rt.Stop();
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+        rt.Stop();
+    }
+
+    // 8. 回归 P1-6：外部线程执行 rt.Stop() 排空期间，受管回调线程并发重入 rt.Stop() 绝不死锁
+    {
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start().HasValue());
+
+        std::atomic<bool> in_cb{false};
+        std::atomic<bool> external_stop_started{false};
+        std::atomic<bool> cb_stop_returned{false};
+        axon::comm::QosPolicy qos{};
+        qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+        auto sub = rt.CreateSubscriber(
+            "vehicle/concurrent_ext_and_cb_stop",
+            [&rt, &in_cb, &external_stop_started,
+             &cb_stop_returned](const axon::comm::FrameView&) noexcept {
+                in_cb.store(true, std::memory_order_release);
+                for (int w = 0; w < 200 && !external_stop_started.load(std::memory_order_acquire);
+                     ++w) {
+                    axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                }
+                axon::osal::SleepFor(axon::osal::Milliseconds(10));
+                rt.Stop();
+                cb_stop_returned.store(true, std::memory_order_release);
+            },
+            qos);
+        auto pub = rt.CreatePublisher("vehicle/concurrent_ext_and_cb_stop");
+        AXON_EXPECT(sub.HasValue() && pub.HasValue());
+        const std::uint8_t b = 9U;
+        AXON_EXPECT(pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U)).HasValue());
+        for (int w = 0; w < 200 && !in_cb.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(in_cb.load(std::memory_order_acquire));
+        external_stop_started.store(true, std::memory_order_release);
+        rt.Stop();
+        AXON_EXPECT(cb_stop_returned.load(std::memory_order_acquire));
+    }
+
+    // 9. 回归 P1-2 & P0-2：TransportStateCallback(kStopped) 内重入 rt.Stop()/rt.Start() 绝不自死锁；
+    //    并发外部调用 EventLoop::Stop() / ThreadPool::Stop() 绝不并发 Join/terminate。
+    {
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start().HasValue());
+        std::atomic<bool> listener_reentered{false};
+        std::atomic<bool> start_rejected{false};
+        AXON_EXPECT(rt.SetTransportStateListener(
+                          "",
+                          [&rt, &listener_reentered, &start_rejected](axon::comm::EndpointState s) {
+                              if (s == axon::comm::EndpointState::kStopped) {
+                                  rt.Stop();
+                                  auto sr = rt.Start();
+                                  start_rejected.store(!sr.HasValue(), std::memory_order_release);
+                                  listener_reentered.store(true, std::memory_order_release);
+                              }
+                          })
+                        .HasValue());
+        rt.Stop();
+        AXON_EXPECT(listener_reentered.load(std::memory_order_acquire));
+        AXON_EXPECT(start_rejected.load(std::memory_order_acquire));
+
+        // 并发外部 EventLoop::Stop() & ThreadPool::Stop() 压测
+        axon::io::EventLoop loop{};
+        AXON_EXPECT(loop.Start("ut_conc_loop").HasValue());
+        axon::io::ThreadPool pool{};
+        axon::io::ThreadPoolConfig pcfg{};
+        pcfg.worker_count = 2U;
+        pcfg.max_queue_size = 32U;
+        AXON_EXPECT(pool.Start(pcfg).HasValue());
+
+        axon::osal::Thread stopper_a{};
+        axon::osal::Thread stopper_b{};
+        AXON_EXPECT(stopper_a
+                        .Start(axon::osal::ThreadConfig{"ut_stop_a", 0},
+                               [&loop, &pool]() noexcept {
+                                   loop.Stop();
+                                   pool.Stop(true);
+                               })
+                        .HasValue());
+        AXON_EXPECT(stopper_b
+                        .Start(axon::osal::ThreadConfig{"ut_stop_b", 0},
+                               [&loop, &pool]() noexcept {
+                                   loop.Stop();
+                                   pool.Stop(true);
+                               })
+                        .HasValue());
+        stopper_a.Join();
+        stopper_b.Join();
+        AXON_EXPECT(!loop.IsRunning());
+        AXON_EXPECT(!pool.IsRunning());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2121,6 +2416,7 @@ int main() {
     TestE2EProtectionAndLifespanQos();
     TestShmReentrantStopAndPubSubConcurrency();
     TestWarningsMultiRuntimeClientIdAndMonitorDrain();
+    TestRuntimeStopFromAllCallbackThreadsAndWarnings();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

@@ -31,7 +31,7 @@
  *  | 1. ShmControlBlock (固定 1408B = 22 × 64B 缓存行)                                            |
  *  +---------------------------------------------------------------------------------------------+
  *  | CL0  [0x0000..0x003F] 只读配置与初始化栅栏:                                                   |
- *  |      init_state(0/1/2) | magic("AXSM") | version(4) | ring_count | tier_count | max_payload |
+ *  |      init_state(0/1/2) | magic("AXSM") | version(5) | ring_count | tier_count | max_payload |
  *  |      max_readers(16)                                                                        |
  *  +---------------------------------------------------------------------------------------------+
  *  | CL1  [0x0040..0x007F] 热路径全局控制 (与 CL0 隔离，消除伪共享):                                |
@@ -1020,10 +1020,11 @@ public:
 
         // 多进程并发打开同一共享内存段时的初始化握手（init_state 打包 [高32位 gen | 低32位 state]）：
         // - state: 0=未初始化, 1=首创进程初始化中, 2=就绪；
-        // - 若首创进程在 state==1 时崩溃，等待方超过 1s 未见 writer_heartbeat_ns 更新即可按代数 CAS 接管自愈。
-        constexpr std::uint64_t kStaleInitTakeoverNs = 1'000'000'000ULL;
+        // - 若首创进程在 state==1 时崩溃，等待方超过 1.5s 未见 writer_heartbeat_ns 更新即可按代数 CAS 接管自愈。
+        constexpr std::uint64_t kStaleInitTakeoverNs = 1'500'000'000ULL;
         bool we_initialized = false;
         std::uint32_t init_gen = 0U;
+        std::uint64_t zero_hb_since_ns = 0U;
 
         auto try_claim_init = [&]() noexcept -> bool {
             std::uint64_t cur = region->ctrl->init_state.load(std::memory_order_acquire);
@@ -1042,7 +1043,23 @@ public:
                 const std::uint64_t hb =
                     region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
                 const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
-                if (hb == 0U || (now_ns > hb && (now_ns - hb) >= kStaleInitTakeoverNs)) {
+                bool stale = false;
+                if (hb == 0U) {
+                    // 首创进程刚 CAS 完尚未写心跳时 hb 暂为 0，绝不可在 0ns 立刻抢占；
+                    // 须自首次观察到 (st==1 && hb==0) 起持续超过 kStaleInitTakeoverNs 才接管。
+                    if (zero_hb_since_ns == 0U) {
+                        zero_hb_since_ns = now_ns;
+                    } else if (now_ns > zero_hb_since_ns &&
+                               (now_ns - zero_hb_since_ns) >= kStaleInitTakeoverNs) {
+                        stale = true;
+                    }
+                } else {
+                    zero_hb_since_ns = 0U;
+                    if (now_ns > hb && (now_ns - hb) >= kStaleInitTakeoverNs) {
+                        stale = true;
+                    }
+                }
+                if (stale) {
                     const std::uint32_t next_gen = UnpackReaderGen(cur) + 1U;
                     if (region->ctrl->init_state.compare_exchange_strong(
                             cur, PackReaderStateGen(next_gen, 1U), std::memory_order_acq_rel,
@@ -1118,6 +1135,16 @@ public:
                 meta.chunk_count = planned_tiers[t].chunk_count;
                 meta.reserved = 0U;
                 for (std::uint32_t i = 0U; i < meta.chunk_count; ++i) {
+                    if ((i & 63U) == 0U) {
+                        // 若本初始化代次已被其它进程接管，立即提前中止写入，杜绝覆盖新代次空闲链表
+                        if (region->ctrl->init_state.load(std::memory_order_acquire) !=
+                            PackReaderStateGen(init_gen, 1U)) {
+                            return axon::core::Result<void>::Err(
+                                MakeCommError(axon::core::StatusCode::kTimeout));
+                        }
+                        region->ctrl->writer_heartbeat_ns.store(axon::osal::MonotonicNowNs(),
+                                                                std::memory_order_release);
+                    }
                     ShmChunkHeader* chunk = region->ChunkAt(static_cast<std::uint8_t>(t), i);
                     chunk->ref_count.store(0U, std::memory_order_relaxed);
                     chunk->next_free = (i + 1U < meta.chunk_count) ? (i + 1U) : kInvalidChunkIdx;
@@ -1186,14 +1213,34 @@ public:
         }
         // 记录启动瞬间的全局写序号作为读游标起点（Volatile 语义：只消费启动之后新发布的帧）
         initial_read_seq_ = region->ctrl->write_seq.load(std::memory_order_seq_cst);
+        state_.store(EndpointState::kStarting, std::memory_order_release);
         running_.store(true, std::memory_order_seq_cst);
 
         axon::osal::ThreadConfig th_cfg{};
         th_cfg.name = "axon_shm_rx";
         th_cfg.priority = shm_cfg_.rx_thread_priority;
-        auto th_res = rx_thread_.Start(th_cfg, [this, region]() noexcept { PollLoop(region); });
+        axon::core::Result<void> th_res = axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        try {
+            th_res = rx_thread_.Start(th_cfg, [this, region]() noexcept { PollLoop(region); });
+        } catch (const std::bad_alloc&) {
+            th_res = axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        } catch (...) {
+            th_res = axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInternalError));
+        }
         if (!th_res.HasValue()) {
             running_.store(false, std::memory_order_seq_cst);
+            state_.store(EndpointState::kStopped, std::memory_order_release);
+            {
+                axon::osal::WriteLockGuard guard(route_lock_);
+                for (auto& kv : token_index_) {
+                    kv.second->active.store(false, std::memory_order_release);
+                }
+                token_index_.clear();
+                hash_routes_.clear();
+            }
             {
                 axon::osal::WriteLockGuard guard(region_lock_);
                 region_.reset();
@@ -1206,10 +1253,15 @@ public:
             return axon::core::Result<void>::Err(th_res.Error());
         }
 
-        // 必须先释放 lifecycle_mutex_ 再触发外部状态回调，防止监听器内重入 Stop()/Start() 自死锁
-        state_.store(EndpointState::kReady, std::memory_order_release);
+        // 仅当仍处于 kStarting（未被并发 RequestStopAsync 抢先置为 kStopping）时才切到 kReady 并通知
+        EndpointState expected_starting = EndpointState::kStarting;
+        const bool became_ready = state_.compare_exchange_strong(
+            expected_starting, EndpointState::kReady, std::memory_order_acq_rel,
+            std::memory_order_acquire);
         life_lock.Unlock();
-        NotifyState(EndpointState::kReady);
+        if (became_ready) {
+            DispatchStateCallback(EndpointState::kReady);
+        }
         return axon::core::Result<void>::Ok();
     }
 
@@ -1226,15 +1278,47 @@ public:
      * 6. 释放 `region_ref`，若配置了 `unlink_on_stop` 则清理命名共享内存与唤醒器，最后通知
      * `kStopped`。
      */
+    [[nodiscard]] bool IsInTransportThread() const noexcept override {
+        return g_active_shm_rx_transport == this;
+    }
+
+    void RequestStopAsync() noexcept override {
+        running_.store(false, std::memory_order_seq_cst);
+        EndpointState cur = state_.load(std::memory_order_acquire);
+        while (cur == EndpointState::kReady || cur == EndpointState::kDegraded ||
+               cur == EndpointState::kStarting) {
+            if (state_.compare_exchange_weak(cur, EndpointState::kStopping,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                break;
+            }
+        }
+        // 立刻将全部订阅槽位标为失活，阻断已入队的 ShmDispatchNode 继续触发用户回调
+        {
+            axon::osal::ReadLockGuard guard(route_lock_);
+            for (const auto& kv : token_index_) {
+                kv.second->active.store(false, std::memory_order_release);
+            }
+        }
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> stop_guard(stop_wait_mutex_);
+        }
+        stop_wait_cv_.NotifyAll();
+        if (auto region_ref = AcquireRegion()) {
+            const std::uint32_t cur_slot =
+                region_ref->local_reader_slot.load(std::memory_order_acquire);
+            if (cur_slot < kMaxShmReaders) {
+                region_ref->reader_notifiers[cur_slot].Notify();
+            }
+        }
+    }
+
     void Stop() noexcept override {
         // 若在 rx_thread_ 的 kInline 回调或 kDegraded 监听器内自调用 Stop()：
-        // 严禁自汇合或提前拆映射，仅置 running_=false 并唤醒循环自行退出，留待外部线程安全 Join 清理。
-        if (g_active_shm_rx_transport == this) {
-            running_.store(false, std::memory_order_seq_cst);
-            {
-                axon::osal::LockGuard<axon::osal::Mutex> stop_guard(stop_wait_mutex_);
-            }
-            stop_wait_cv_.NotifyAll();
+        // 严禁自汇合或提前拆映射，仅置 running_=false / state_=kStopping 并唤醒循环自行退出，
+        // 留待外部线程 Stop() 或析构安全 Join 清理。
+        if (IsInTransportThread()) {
+            RequestStopAsync();
             return;
         }
 
@@ -1243,6 +1327,7 @@ public:
         if (!was_running && !rx_thread_.Joinable() && region_ == nullptr) {
             return;
         }
+        state_.store(EndpointState::kStopping, std::memory_order_release);
 
         // 停机顺序严格保证安全无悬垂：
         // 1) 先切 running_=false（seq_cst）并摘出 region_（阻止新发包借用）；
@@ -1298,10 +1383,10 @@ public:
             (void)axon::osal::SharedMemory::Unlink(shm_cfg_.channel_name);
             UnlinkAllReaderNotifiers(shm_cfg_.channel_name);
         }
-        // 先释放 lifecycle_mutex_ 再触发外部状态监听器，防止回调内重入 Start()/Stop() 死锁
+        // 先在锁内确定 kStopped，再释放 lifecycle_mutex_ 触发外部监听器（绝不反向覆写新状态）
         state_.store(EndpointState::kStopped, std::memory_order_release);
         life_lock.Unlock();
-        NotifyState(EndpointState::kStopped);
+        DispatchStateCallback(EndpointState::kStopped);
     }
 
     /**
@@ -1325,8 +1410,16 @@ public:
      * @note 仅在 `state_listener_mutex_` 内保存回调副本，触发回调时绝不持锁（见 `NotifyState`）。
      */
     void SetStateListener(TransportStateCallback listener) noexcept override {
+        std::shared_ptr<const TransportStateCallback> boxed{};
+        if (listener) {
+            try {
+                boxed = std::make_shared<const TransportStateCallback>(std::move(listener));
+            } catch (...) {
+                return;
+            }
+        }
         axon::osal::LockGuard<axon::osal::Mutex> guard(state_listener_mutex_);
-        state_listener_ = std::move(listener);
+        state_listener_ = std::move(boxed);
     }
 
     /**
@@ -1389,9 +1482,9 @@ public:
      * @param buffer 必须是由本 `ShmTransport` 实例 `LoanSendBuffer()` 借出的有效句柄。
      * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，非本实例借出/句柄非法返回
      *         `kInvalidArgument`，多写者极端并发被套圈抢占返回 `kTimeout`（同时自动回滚 Chunk）。
-     * @note 核心 7 步：校验归属 → 编码 40B 帧头至 Chunk → `write_seq` 领号（`seq_cst`）→ Seqlock
-     * 推奇数 → 写入新 `handle` 并 CAS 推偶数（`seq_cst`）→ 释放被覆盖的 `old_handle` →
-     * `WakeWaitingReaders()` 精确唤醒。
+     * @note 核心步骤：校验归属 → 编码 40B 帧头与 160 位主题指纹至 Chunk → `write_seq` 领号
+     *       （`seq_cst`）→ 单字 64 位原子 `packed` CAS 发布 `(target_lap, handle)` →
+     *       由 CAS 胜出者独占释放被覆盖的 `old_handle` → `WakeWaitingReaders()` 精确唤醒。
      */
     [[nodiscard]] axon::core::Result<void> CommitSendBuffer(
         std::string_view topic, const FrameHeader& header,
@@ -1652,7 +1745,7 @@ private:
     }
 
     /**
-     * @brief 后台接收线程 `axon_shm_rx` 的主循环（事件驱动 + Seqlock 零拷贝读帧）。
+     * @brief 后台接收线程 `axon_shm_rx` 的主循环（事件驱动 + 单字 64 位原子环槽零拷贝读帧）。
      *
      * @param region 启动时绑定的 `ShmRegion` 共享引用（保证循环退出前共享内存映射绝不失效）。
      * @note 循环内依次处理 5 个分支：
@@ -1704,16 +1797,14 @@ private:
         // 失槽自愈：若原槽位因极端阻塞被其他读端按代数回收，立刻上报 kDegraded 并尝试重注册新槽；
         // 成功则自愈回升 kReady，全满时在可被 Stop() 即时唤醒的条件变量上短等，绝不 SleepFor 轮询。
         auto recover_lost_slot = [&]() noexcept {
-            if (state_.load(std::memory_order_acquire) != EndpointState::kDegraded) {
-                NotifyState(EndpointState::kDegraded);
-            }
+            TransitionRuntimeState(EndpointState::kReady, EndpointState::kDegraded);
             const std::uint32_t reclaimed = region->RegisterReaderSlot(stale_timeout_ns);
             if (reclaimed < kMaxShmReaders) {
                 slot_idx = reclaimed;
                 my_gen = region->local_reader_gen.load(std::memory_order_acquire);
                 my_slot = &region->ctrl->readers[slot_idx];
                 my_notifier = &region->reader_notifiers[slot_idx];
-                NotifyState(EndpointState::kReady);
+                TransitionRuntimeState(EndpointState::kDegraded, EndpointState::kReady);
                 return;
             }
             axon::osal::UniqueLock lock(stop_wait_mutex_);
@@ -1741,7 +1832,7 @@ private:
                     const std::uint64_t wb_ns =
                         region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
                     if (wb_ns > last_degraded_writer_hb_ns) {
-                        NotifyState(EndpointState::kReady);
+                        TransitionRuntimeState(EndpointState::kDegraded, EndpointState::kReady);
                     }
                 }
                 // 先纯用户态短自旋（CpuRelax 不进内核，避免 RTOS sched_yield 抖动）
@@ -1824,7 +1915,7 @@ private:
                     stall_spins = 0U;
                     last_degraded_writer_hb_ns =
                         region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
-                    NotifyState(EndpointState::kDegraded);
+                    TransitionRuntimeState(EndpointState::kReady, EndpointState::kDegraded);
                     continue;
                 }
                 // 分支 C 同样走 seq_cst 休眠登记，写端一提交 ring->packed 即可毫秒内精确唤醒
@@ -1887,9 +1978,9 @@ private:
                 continue;
             }
 
-            // 收到有效帧：若此前处于降级态，自动自愈回升至 kReady
+            // 收到有效帧：若此前处于降级态，原子自愈回升至 kReady（绝不覆盖 kStopping/kStopped）
             if (state_.load(std::memory_order_acquire) == EndpointState::kDegraded) {
-                NotifyState(EndpointState::kReady);
+                TransitionRuntimeState(EndpointState::kDegraded, EndpointState::kReady);
             }
 
             // 跳过内部心跳帧，按 endpoint_hash 零拷贝扇出给本地所有匹配订阅者
@@ -2032,23 +2123,26 @@ private:
         slot.inflight_cv.Wait(lock, [&slot]() noexcept { return slot.inflight_count == 0U; });
     }
 
+    /// @brief 仅当状态仍等于 `expected` 时原子迁移到 `desired` 并触发回调（绝不覆盖 kStopping/kStopped）。
+    void TransitionRuntimeState(EndpointState expected, EndpointState desired) noexcept {
+        if (state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+            DispatchStateCallback(desired);
+        }
+    }
+
     /**
-     * @brief 在完全释放内部锁之后，安全触发外部注册的链路状态变更回调。
-     *
-     * @param state 新的端点状态（`kReady` / `kDegraded` / `kStopped`）。
-     * @note 先在 `state_listener_mutex_` 内拷贝回调对象再放锁调用，并用 `try/catch(...)`
-     * 隔离用户异常。
+     * @brief 在完全释放内部锁之后，安全触发外部注册的链路状态变更回调（只通知不写 state_、零堆拷贝）。
      */
-    void NotifyState(EndpointState state) noexcept {
-        state_.store(state, std::memory_order_release);
-        TransportStateCallback cb{};
+    void DispatchStateCallback(EndpointState state) noexcept {
+        std::shared_ptr<const TransportStateCallback> cb{};
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(state_listener_mutex_);
             cb = state_listener_;
         }
-        if (cb) {
+        if (cb != nullptr && *cb) {
             try {
-                cb(state);
+                (*cb)(state);
             } catch (...) {
                 // 隔离状态监听器异常
             }
@@ -2075,8 +2169,8 @@ private:
     axon::osal::Mutex stop_wait_mutex_{};                        ///< 失槽等待重注册的条件变量互斥锁
     axon::osal::ConditionVariable stop_wait_cv_{};               ///< Stop() 即时唤醒失槽读端
     std::atomic<SubscriptionToken> next_token_{1U};              ///< 单调递增订阅句柄发号器
-    axon::osal::Mutex state_listener_mutex_{};       ///< 保护 state_listener_
-    TransportStateCallback state_listener_{};        ///< 链路状态变更监听器
+    axon::osal::Mutex state_listener_mutex_{};                        ///< 保护 state_listener_
+    std::shared_ptr<const TransportStateCallback> state_listener_{};  ///< 链路状态变更监听器快照
 
     // 本地双索引订阅路由表（SHM 按 64 位 endpoint_hash 匹配路由，token_index_ 用于 O(1) 退订）
     mutable axon::osal::RwLock route_lock_{};

@@ -55,6 +55,19 @@ namespace {
 /// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在共享 SHM 上 client_id 冲突）。
 std::atomic<std::uint32_t> g_process_rpc_client_seq{1U};
 
+/// @brief 标识当前线程是否正在执行某 CommRuntime 的完整 Stop() 排空（防 TransportStateCallback 重入 Stop/Start 死锁）。
+thread_local const CommRuntime* g_stopping_runtime = nullptr;
+
+struct StoppingRuntimeGuard {
+    const CommRuntime* prev{nullptr};
+
+    explicit StoppingRuntimeGuard(const CommRuntime* self) noexcept : prev(g_stopping_runtime) {
+        g_stopping_runtime = self;
+    }
+
+    ~StoppingRuntimeGuard() noexcept { g_stopping_runtime = prev; }
+};
+
 [[nodiscard]] std::uint64_t AllocateProcessUniqueClientId() noexcept {
     static const std::uint32_t kProcessSalt = static_cast<std::uint32_t>(
         (axon::osal::CurrentPid() * 2654435761ULL) ^ (axon::osal::MonotonicNowNs() & 0xFFFFFFFFULL));
@@ -76,10 +89,26 @@ CommRuntime::CommRuntime() noexcept = default;
 CommRuntime::~CommRuntime() noexcept { Stop(); }
 
 axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
-    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-    if (running_) {
+    axon::osal::UniqueLock lock(lifecycle_mutex_);
+    if (g_stopping_runtime == this || IsOnManagedThreadLocked()) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kAlreadyExists));
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+    // 若另一外部线程正在执行 Stop()，或此前有回调线程触发的延迟停机残留资源，在同一把锁下原子接管排空，
+    // 彻底杜绝两个并发 Start() 间的 TOCTOU 竞态。
+    while (true) {
+        stop_cv_.Wait(lock, [this]() noexcept { return !stopping_; });
+        if (running_) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kAlreadyExists));
+        }
+        const bool has_deferred_resources =
+            !transports_.empty() || event_loop_ != nullptr || thread_pool_ != nullptr;
+        if (!has_deferred_resources) {
+            break;
+        }
+        PerformFullStopAndUnlock(lock);
+        lock.Lock();
     }
 
     auto rollback = [this]() noexcept {
@@ -180,14 +209,23 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             return start_res;
         }
 
+        bool inserted_transport = false;
+        std::string inserted_key{};
         try {
+            inserted_key = key;
+            transports_.emplace(std::move(key), shared_tr);
+            inserted_transport = true;
             {
                 axon::osal::LockGuard<axon::osal::Mutex> hub_guard(snapshot_hub_->mutex);
                 snapshot_hub_->transports.push_back(shared_tr);
             }
-            transports_.emplace(std::move(key), std::move(shared_tr));
         } catch (const std::bad_alloc&) {
-            shared_tr->Stop();
+            if (inserted_transport) {
+                transports_.erase(inserted_key);
+            }
+            if (shared_tr != nullptr) {
+                shared_tr->Stop();
+            }
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
         }
@@ -290,14 +328,23 @@ axon::core::Result<void> CommRuntime::AddTransport(
         return start_res;
     }
 
+    bool inserted_transport = false;
+    std::string inserted_key{};
     try {
+        inserted_key = key;
+        transports_.emplace(std::move(key), shared_tr);
+        inserted_transport = true;
         if (snapshot_hub_ != nullptr) {
             axon::osal::LockGuard<axon::osal::Mutex> hub_guard(snapshot_hub_->mutex);
             snapshot_hub_->transports.push_back(shared_tr);
         }
-        transports_.emplace(std::move(key), std::move(shared_tr));
     } catch (const std::bad_alloc&) {
-        shared_tr->Stop();
+        if (inserted_transport) {
+            transports_.erase(inserted_key);
+        }
+        if (shared_tr != nullptr) {
+            shared_tr->Stop();
+        }
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
@@ -323,33 +370,62 @@ axon::core::Result<void> CommRuntime::SetTransportStateListener(
     return axon::core::Result<void>::Ok();
 }
 
-void CommRuntime::Stop() noexcept {
+bool CommRuntime::IsOnManagedThreadLocked() const noexcept {
+    if (event_loop_ != nullptr && event_loop_->IsInLoopThread()) {
+        return true;
+    }
+    if (stopping_loop_ != nullptr && stopping_loop_->IsInLoopThread()) {
+        return true;
+    }
+    if (thread_pool_ != nullptr && thread_pool_->IsInWorkerThread()) {
+        return true;
+    }
+    if (stopping_pool_ != nullptr && stopping_pool_->IsInWorkerThread()) {
+        return true;
+    }
+    for (const auto& kv : transports_) {
+        if (kv.second != nullptr && kv.second->IsInTransportThread()) {
+            return true;
+        }
+    }
+    if (stopping_transports_ != nullptr) {
+        for (const auto& kv : *stopping_transports_) {
+            if (kv.second != nullptr && kv.second->IsInTransportThread()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void CommRuntime::PerformFullStopAndUnlock(axon::osal::UniqueLock& lock) noexcept {
     std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_to_stop{};
     std::shared_ptr<detail::RuntimeSnapshotHub> hub_to_clear{};
     std::shared_ptr<axon::io::ThreadPool> pool_to_stop{};
     std::shared_ptr<axon::io::EventLoop> loop_to_stop{};
-    bool should_stop_pool = false;
-    {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-        if (!running_) {
-            return;
-        }
-        running_ = false;
-        transports_to_stop = std::move(transports_);
-        transports_.clear();
-        hub_to_clear = std::move(snapshot_hub_);
-        should_stop_pool = pool_started_;
-        pool_started_ = false;
-        pool_to_stop = std::move(thread_pool_);
-        loop_to_stop = std::move(event_loop_);
-    }
+
+    running_ = false;
+    stopping_ = true;
+    transports_to_stop = std::move(transports_);
+    transports_.clear();
+    hub_to_clear = std::move(snapshot_hub_);
+    const bool should_stop_pool = pool_started_;
+    pool_started_ = false;
+    pool_to_stop = std::move(thread_pool_);
+    loop_to_stop = std::move(event_loop_);
+    stopping_transports_ = &transports_to_stop;
+    stopping_pool_ = pool_to_stop.get();
+    stopping_loop_ = loop_to_stop.get();
+    lock.Unlock();
+
+    StoppingRuntimeGuard stopping_guard(this);
 
     if (hub_to_clear != nullptr) {
         axon::osal::LockGuard<axon::osal::Mutex> hub_guard(hub_to_clear->mutex);
         hub_to_clear->transports.clear();
     }
 
-    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁 Transport
+    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁对象
     for (auto& kv : transports_to_stop) {
         if (kv.second != nullptr) {
             kv.second->Stop();
@@ -359,14 +435,77 @@ void CommRuntime::Stop() noexcept {
     if (should_stop_pool && pool_to_stop != nullptr) {
         pool_to_stop->Stop(true);
     }
-    pool_to_stop.reset();
 
     if (loop_to_stop != nullptr) {
         loop_to_stop->Stop();
     }
-    loop_to_stop.reset();
 
+    // 所有受管线程已彻底汇合退出，先摘除观察指针再销毁栈上持有的共享对象
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        stopping_transports_ = nullptr;
+        stopping_pool_ = nullptr;
+        stopping_loop_ = nullptr;
+    }
+
+    pool_to_stop.reset();
+    loop_to_stop.reset();
     transports_to_stop.clear();
+
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        stopping_ = false;
+    }
+    stop_cv_.NotifyAll();
+}
+
+void CommRuntime::Stop() noexcept {
+    if (g_stopping_runtime == this) {
+        // 正在当前外部线程执行 Stop()（如 TransportStateCallback(kStopped) 内重入），直接返回防自死锁
+        return;
+    }
+
+    axon::osal::UniqueLock lock(lifecycle_mutex_);
+
+    if (stopping_) {
+        // 若另一外部线程正在执行完整 Stop() 排空，外部并发 Stop() 必须等待其彻底完成再返回
+        // （防 UAF）；受管回调线程内重入（含正在停机的实例）则立即返回防自死锁。
+        if (!IsOnManagedThreadLocked()) {
+            stop_cv_.Wait(lock, [this]() noexcept { return !stopping_; });
+        }
+        return;
+    }
+
+    const bool has_resources =
+        !transports_.empty() || event_loop_ != nullptr || thread_pool_ != nullptr;
+    if (!running_ && !has_resources) {
+        return;
+    }
+
+    // 检测是否在任一受管回调/接收线程（EventLoop / ThreadPool / SHM rx）内触发 Stop()：
+    // 严禁在回调线程上自汇合或直接析构 Transport/Pool/Loop（会引发 std::terminate 或 UAF）；
+    // 仅发出非阻塞异步停机信号并保留对象存活，待外部线程 Stop() 或 ~CommRuntime() 完整 Join 清理。
+    if (IsOnManagedThreadLocked()) {
+        running_ = false;
+        if (snapshot_hub_ != nullptr) {
+            axon::osal::LockGuard<axon::osal::Mutex> hub_guard(snapshot_hub_->mutex);
+            snapshot_hub_->transports.clear();
+        }
+        for (auto& kv : transports_) {
+            if (kv.second != nullptr) {
+                kv.second->RequestStopAsync();
+            }
+        }
+        if (pool_started_ && thread_pool_ != nullptr) {
+            thread_pool_->RequestStopAsync();
+        }
+        if (event_loop_ != nullptr) {
+            event_loop_->RequestStopAsync();
+        }
+        return;
+    }
+
+    PerformFullStopAndUnlock(lock);
 }
 
 bool CommRuntime::IsRunning() const noexcept {
@@ -474,7 +613,11 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
                     }
                 }
                 if (!e2e_cfg.enabled) {
-                    user_cb(frame);
+                    try {
+                        user_cb(frame);
+                    } catch (...) {
+                        // 隔离用户回调异常，防止 noexcept 边界触发 std::terminate
+                    }
                     return;
                 }
                 axon::core::ConstByteSpan user_payload{};
@@ -486,9 +629,14 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
                 }
                 FrameView checked_view{};
                 checked_view.header = frame.header;
+                checked_view.header.payload_size = static_cast<std::uint32_t>(user_payload.Size());
                 checked_view.payload = user_payload;
                 checked_view.e2e_status = status;
-                user_cb(checked_view);
+                try {
+                    user_cb(checked_view);
+                } catch (...) {
+                    // 隔离用户回调异常，防止 noexcept 边界触发 std::terminate
+                }
             };
         } catch (const std::bad_alloc&) {
             return axon::core::Result<Subscriber>::Err(
@@ -496,7 +644,13 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
         }
     }
 
-    auto sub_res = transport->Subscribe(topic, std::move(effective_cb), qos.dispatch_mode);
+    // E2E Alive Counter 校验依赖严格到达保序：若同时配置了并发 kThreadPool，自动切回保序 kEventLoop
+    const DispatchMode effective_mode =
+        (qos.e2e.enabled && qos.dispatch_mode == DispatchMode::kThreadPool)
+            ? DispatchMode::kEventLoop
+            : qos.dispatch_mode;
+
+    auto sub_res = transport->Subscribe(topic, std::move(effective_cb), effective_mode);
     if (!sub_res.HasValue()) {
         return axon::core::Result<Subscriber>::Err(sub_res.Error());
     }

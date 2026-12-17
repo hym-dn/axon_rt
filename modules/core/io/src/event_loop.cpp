@@ -31,43 +31,72 @@ axon::core::Result<void> EventLoop::Start(std::string_view thread_name) noexcept
     using axon::core::Result;
     using axon::core::StatusCode;
 
+    if (IsInLoopThread()) {
+        return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kAlreadyExists));
+    }
+
     {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
-        if (running_) {
+        axon::osal::UniqueLock lock(mutex_);
+        stop_done_cv_.Wait(lock, [this]() noexcept { return !starting_ && !stopping_; });
+        if (running_ || worker_.Joinable()) {
             return Result<void>::Err(MakeError(ErrorDomain::kIo, StatusCode::kAlreadyExists));
         }
         stop_requested_ = false;
         running_ = true;
+        starting_ = true;
     }
 
     auto res = worker_.Start(axon::osal::ThreadConfig{thread_name, 0},
                              [this]() noexcept { RunLoop(); });
-    if (!res.HasValue()) {
+    {
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
-        running_ = false;
+        starting_ = false;
+        if (!res.HasValue()) {
+            running_ = false;
+            stop_requested_ = false;
+        }
+    }
+    stop_done_cv_.NotifyAll();
+
+    if (!res.HasValue()) {
         return Result<void>::Err(MakeError(ErrorDomain::kIo, res.Error().code));
     }
-
     return Result<void>::Ok();
 }
 
-void EventLoop::Stop() noexcept {
+void EventLoop::RequestStopAsync() noexcept {
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
-        if (!running_ && !worker_.Joinable()) {
+        if (!running_) {
             return;
         }
         stop_requested_ = true;
     }
     cv_.NotifyAll();
+}
 
+void EventLoop::Stop() noexcept {
     // 防止在回调线程内部自调用 Stop() 触发自汇合死锁
-    if (IsInLoopThread() || worker_.IsCurrentThread()) {
+    if (IsInLoopThread()) {
+        RequestStopAsync();
         return;
     }
 
-    // 必须在解锁后汇合线程，避免与 RunLoop 内加锁形成死锁
-    worker_.Join();
+    axon::osal::Thread worker_to_join{};
+    {
+        axon::osal::UniqueLock lock(mutex_);
+        stop_done_cv_.Wait(lock, [this]() noexcept { return !starting_ && !stopping_; });
+        if (!running_ && !worker_.Joinable()) {
+            return;
+        }
+        stop_requested_ = true;
+        stopping_ = true;
+        worker_to_join = std::move(worker_);
+    }
+    cv_.NotifyAll();
+
+    // 必须在解锁后汇合线程，避免与 RunLoop 内加锁形成死锁；并发外部 Stop() 由 stopping_ + stop_done_cv_ 串行化
+    worker_to_join.Join();
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
@@ -75,7 +104,9 @@ void EventLoop::Stop() noexcept {
         timers_.clear();
         running_ = false;
         stop_requested_ = false;
+        stopping_ = false;
     }
+    stop_done_cv_.NotifyAll();
 }
 
 bool EventLoop::IsRunning() const noexcept {
@@ -237,30 +268,32 @@ void EventLoop::RunLoop() noexcept {
                 immediate_queue_.pop_front();
             }
 
-            // 收集所有已到期的定时任务
-            const auto now = axon::osal::MonotonicNow();
-            std::size_t idx = 0U;
-            while (idx < timers_.size()) {
-                auto& entry = timers_[idx];
-                if (entry.deadline <= now) {
-                    if (entry.periodic) {
-                        try {
-                            ready_tasks.push_back(entry.callback);
-                        } catch (...) {
-                            // 忽略内存不足时的单次投递
+            // 收集所有已到期的定时任务（若已请求停机则不再触发新定时任务，仅排空 immediate_queue_）
+            if (!stop_requested_) {
+                const auto now = axon::osal::MonotonicNow();
+                std::size_t idx = 0U;
+                while (idx < timers_.size()) {
+                    auto& entry = timers_[idx];
+                    if (entry.deadline <= now) {
+                        if (entry.periodic) {
+                            try {
+                                ready_tasks.push_back(entry.callback);
+                            } catch (...) {
+                                // 忽略内存不足时的单次投递
+                            }
+                            entry.deadline = now + entry.interval;
+                            ++idx;
+                        } else {
+                            try {
+                                ready_tasks.push_back(std::move(entry.callback));
+                            } catch (...) {
+                                // 忽略内存不足时的单次投递
+                            }
+                            timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(idx));
                         }
-                        entry.deadline = now + entry.interval;
-                        ++idx;
                     } else {
-                        try {
-                            ready_tasks.push_back(std::move(entry.callback));
-                        } catch (...) {
-                            // 忽略内存不足时的单次投递
-                        }
-                        timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(idx));
+                        ++idx;
                     }
-                } else {
-                    ++idx;
                 }
             }
 

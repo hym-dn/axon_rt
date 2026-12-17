@@ -1,6 +1,6 @@
 /**
  * @file transport.h
- * @brief 定义可插拔传输层接口 `ITransport`、工厂接口 `ITransportFactory` 与后端注册表。
+ * @brief 定义可插拔传输层接口 `ITransport`、创建器 `TransportCreator` 与后端注册表 `TransportRegistry`。
  */
 
 #pragma once
@@ -33,6 +33,9 @@ using SubscriptionToken = std::uint64_t;
 
 /// @brief 无效订阅句柄常量。
 inline constexpr SubscriptionToken kInvalidToken = 0U;
+
+/// @brief `InProcTransport` 预分配三档 Slab 池支持的最大单帧业务载荷上限（1 MiB，热路径零堆分配）。
+inline constexpr std::size_t kInProcMaxPayloadBytes = 1024U * 1024U;
 
 /// @brief 传输层帧接收回调签名。
 using FrameHandler = std::function<void(const FrameView& frame)>;
@@ -247,6 +250,18 @@ public:
      * @brief 停止传输后端并排空/汇合所有后台线程（幂等）。
      */
     virtual void Stop() noexcept = 0;
+
+    /**
+     * @brief 非阻塞请求传输后端停止（不汇合后台线程，供回调线程安全触发停机）。
+     * @note 严禁在默认或自定义实现中同步调用可能阻塞/汇合线程的 `Stop()`；
+     *       拥有后台接收线程的传输后端必须覆写本接口实现非阻塞停机信号。
+     */
+    virtual void RequestStopAsync() noexcept {}
+
+    /**
+     * @brief 查询当前调用线程是否为该传输后端内部收包/回调线程（无锁、用于防自汇合）。
+     */
+    [[nodiscard]] virtual bool IsInTransportThread() const noexcept { return false; }
 
     /**
      * @brief 查询传输后端是否处于运行状态。
