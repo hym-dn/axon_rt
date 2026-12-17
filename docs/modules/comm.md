@@ -29,8 +29,8 @@ flowchart TB
     end
 
     subgraph EndpointLayer["SimpleAPI 端点层 (RAII 移动句柄, weak_ptr 绑定)"]
-        Pub["Publisher / TypedPublisher&lt;T&gt;<br/>两阶段零拷贝 Loan→Serialize→Commit + E2E 封装"]
-        Sub["Subscriber / TypedSubscriber&lt;T&gt;<br/>E2E 校验 / lifespan_ms 过滤 / 自动保序"]
+        Pub["Publisher / TypedPublisher(T)<br/>两阶段零拷贝 Loan→Serialize→Commit + E2E 封装"]
+        Sub["Subscriber / TypedSubscriber(T)<br/>E2E 校验 / lifespan_ms 过滤 / 自动保序"]
         RpcS["RpcServer<br/>Method 路由 / RpcContext 零拷贝应答"]
         RpcC["RpcClient<br/>预分配定长挂起池 / 防 ABA / 防 Loop 线程死锁"]
     end
@@ -136,36 +136,36 @@ modules/comm/
 sequenceDiagram
     autonumber
     participant App as 发送业务线程
-    participant Pub as TypedPublisher&lt;T&gt;
+    participant Pub as TypedPublisher(T)
     participant Serde as axon::serde
     participant Tr as ITransport (InProc / SHM)
-    participant Loop as EventLoop / 回调线程
+    participant EvLoop as EventLoop / 回调线程
     participant Sub as Subscriber 适配器 (E2E/Lifespan)
     participant Recv as 接收业务回调
 
     App->>Pub: Publish(const T& data)
     Pub->>Serde: CalcSerializedSize(data, codec)
     Serde-->>Pub: user_len
-    Pub->>Tr: LoanSendBuffer(user_len + [12B E2E])
-    Note right of Tr: InProc: 从 4K/64K/1M Slab 借槽<br/>SHM: 从共享内存无锁 Slab 弹 Chunk
+    Pub->>Tr: LoanSendBuffer(user_len + 12B E2E)
+    Note right of Tr: InProc 从 4K/64K/1M Slab 借槽<br/>SHM 从共享内存无锁 Slab 弹 Chunk
     Tr-->>Pub: LoanedBuffer (RAII, 失败自动归还)
     Pub->>Serde: SerializeTo(data, user_span, codec)
     opt E2E 启用
         Pub->>Pub: EncodeE2EHeader(data_id, ++counter, user_span)
     end
     Pub->>Tr: CommitSendBuffer(topic, header, std::move(loaned))
-    Tr-->>App: Result&lt;void&gt;::Ok() (全程 0 堆分配)
+    Tr-->>App: Result::Ok() (全程 0 堆分配)
 
-    Tr->>Loop: 投递 8B 单指针异步派发节点 (SBO 零堆)
-    Loop->>Sub: FrameView (零拷贝视图)
+    Tr->>EvLoop: 投递 8B 单指针异步派发节点 (SBO 零堆)
+    EvLoop->>Sub: FrameView (零拷贝视图)
     opt lifespan_ms > 0 且超期
-        Sub-->>Loop: 直接丢弃帧 (不触发回调)
+        Sub-->>EvLoop: 直接丢弃帧 (不触发回调)
     end
     opt E2E 启用
         Sub->>Sub: VerifyE2EPayload → 剥离 12B 头 + 更新 payload_size & e2e_status
     end
     Sub->>Recv: DeserializeFrom(view.payload) → callback(obj)
-    Loop->>Tr: 归还派发节点 & 释放 Slab/SHM Chunk ref_count
+    EvLoop->>Tr: 归还派发节点 & 释放 Slab/SHM Chunk ref_count
 ```
 
 ---
@@ -191,7 +191,7 @@ flowchart LR
         PT["pending_tasks + drain_cv (停机严格排空)"]
     end
 
-    Pub["Publish / CommitSendBuffer"] -->|"读锁栈上 StaticVector&lt;64&gt; 快照 → 解锁"| Route
+    Pub["Publish / CommitSendBuffer"] -->|"读锁栈上 StaticVector(64) 快照 → 解锁"| Route
     Pub -->|"按载荷选最小档位"| Pools
     DP -->|"kEventLoop"| EL["EventLoop"]
     DP -->|"kThreadPool"| TP["ThreadPool"]
@@ -245,7 +245,7 @@ sequenceDiagram
     autonumber
     participant P1 as 进程 A (首创者)
     participant SHM as ShmControlBlock.init_state
-    participant Ev as CrossProcessNotifier (<ch>_init)
+    participant Ev as CrossProcessNotifier (ch_init)
     participant P2 as 进程 B (并发打开者)
 
     P1->>SHM: CAS (0,0) → (gen=1, state=1) 胜出
@@ -321,29 +321,29 @@ sequenceDiagram
     autonumber
     participant Caller as 调用线程
     participant Cli as RpcClient (定长 slots[N])
-    participant Loop as EventLoop (定时器/回调)
+    participant EvLoop as EventLoop (定时器/回调)
     participant Tr as ITransport (InProc / SHM)
     participant Srv as RpcServer / Handler
 
     alt Caller 位于 EventLoop 线程且调用同步 Call()
         Caller->>Cli: Call() / TypedCall()
-        Cli->>Loop: IsInLoopThread() == true
+        Cli->>EvLoop: IsInLoopThread() == true
         Cli-->>Caller: 立即返回 kInvalidArgument (杜绝同步自死锁)
     end
 
     Caller->>Cli: AsyncCall / TypedCall (大包走 LoanRequestBuffer 零堆)
     Cli->>Cli: O(1) 从空闲链表领槽 slot[idx]，生成 cid = [32b gen | 32b idx]
-    Cli->>Loop: ScheduleOnce(timeout, OnTimeout(cid))
-    Cli->>Tr: Publish/CommitSendBuffer("axon/rpc/req/<svc>/<mtd>", [8B client_id | payload])
+    Cli->>EvLoop: ScheduleOnce(timeout, OnTimeout(cid))
+    Cli->>Tr: Publish/CommitSendBuffer("axon/rpc/req/{svc}/{mtd}", 8B client_id + payload)
     Tr->>Srv: 派发请求 → 构造 RpcContext(header, payload, reply_topic)
-    Srv->>Tr: ctx.Reply(resp) 或 ctx.ReplyError(err) → 发往 "axon/rpc/rep/<client_id>"
+    Srv->>Tr: ctx.Reply(resp) 或 ctx.ReplyError(err) → 发往 "axon/rpc/rep/{client_id}"
 
     par 正常响应到达 vs 超时触发 (竞争 TakeSlotLocked 原子摘除)
         Tr->>Cli: OnReplyFrame(frame) → TakeSlotLocked(cid)
         Note over Cli: 仅成功摘除者递增 inflight_callbacks、<br/>CancelTimer 并执行回调；迟到响应直接丢弃计入指标
         Cli->>Caller: InvokeCallbackGuarded(Ok(resp)) → FinishInflightCallback()
     and 超时定时器先触发
-        Loop->>Cli: OnTimeout(cid) → TakeSlotLocked(cid)
+        EvLoop->>Cli: OnTimeout(cid) → TakeSlotLocked(cid)
         Cli->>Caller: InvokeCallbackGuarded(Err(kTimeout)) → FinishInflightCallback()
     end
 
@@ -361,22 +361,22 @@ sequenceDiagram
     autonumber
     participant App as 业务线程
     participant Mon as CommMonitor (CallbackGate)
-    participant Loop as EventLoop
+    participant EvLoop as EventLoop
     participant Hub as RuntimeSnapshotHub (weak_ptr)
     participant Cb as MonitorCallback
 
     App->>Mon: Start(period, cb)
-    Mon->>Loop: SchedulePeriodic(period, OnTick)
+    Mon->>EvLoop: SchedulePeriodic(period, OnTick)
     loop 每 period 周期
-        Loop->>Mon: OnTick()
+        EvLoop->>Mon: OnTick()
         Mon->>Mon: gate->TryEnter() (stopping? 拒绝进入 : ++inflight)
         Mon->>Hub: weak_hub.lock() → 聚合全部存活 Transport + RuntimeMetricsStore
         Mon->>Cb: 锁外触发 cb(CommMetrics)
-        Mon->>Mon: gate->Leave() (--inflight; 若 == 0 唤醒 drain_cv)
+        Mon->>Mon: gate->Leave() (--inflight，若归零则唤醒 drain_cv)
     end
     App->>Mon: Stop()
     Mon->>Mon: gate->stopping = true
-    Mon->>Loop: CancelTimer(handle)
+    Mon->>EvLoop: CancelTimer(handle)
     Mon->>Mon: WaitDrain() (若在回调自身线程跳过，否则等 inflight == 0)
     Mon-->>App: 返回 (保证之后零回调，且 CommRuntime 先析构亦无 UAF)
 ```
@@ -389,7 +389,7 @@ sequenceDiagram
     participant Ext as 外部主线程 / ~CommRuntime
     participant CbTh as 受管回调线程 (EventLoop / ThreadPool / SHM rx)
     participant RT as CommRuntime
-    participant Tr as ITransport[]
+    participant Tr as ITransport 实例列表
     participant TP as ThreadPool
     participant EL as EventLoop
 
