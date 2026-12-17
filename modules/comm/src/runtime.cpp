@@ -8,6 +8,7 @@
 #include <axon/osal/clock.h>
 #include <axon/osal/process.h>
 
+#include <cassert>
 #include <new>
 #include <string>
 #include <utility>
@@ -86,7 +87,14 @@ struct StoppingRuntimeGuard {
 
 CommRuntime::CommRuntime() noexcept = default;
 
-CommRuntime::~CommRuntime() noexcept { Stop(); }
+CommRuntime::~CommRuntime() noexcept {
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+        assert(!IsOnManagedThreadLocked() &&
+               "CommRuntime must not be destroyed on one of its own managed callback threads");
+    }
+    Stop();
+}
 
 axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
     axon::osal::UniqueLock lock(lifecycle_mutex_);

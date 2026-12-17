@@ -419,7 +419,34 @@ EndpointState RpcServer::State() const noexcept {
 // --- RpcClient ---
 
 namespace {
-thread_local const void* g_active_rpc_client_cb = nullptr;
+
+struct RpcCbScope {
+    const void* impl{nullptr};
+    bool counted_inflight{false};
+    RpcCbScope* prev{nullptr};
+};
+
+thread_local RpcCbScope* g_rpc_cb_top = nullptr;
+
+[[nodiscard]] bool HasOwnCbOnCurrentThread(const void* target) noexcept {
+    for (const RpcCbScope* p = g_rpc_cb_top; p != nullptr; p = p->prev) {
+        if (p->impl == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::size_t CountOwnInflightOnCurrentThread(const void* target) noexcept {
+    std::size_t count = 0U;
+    for (const RpcCbScope* p = g_rpc_cb_top; p != nullptr; p = p->prev) {
+        if (p->impl == target && p->counted_inflight) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 }  // namespace
 
 struct RpcClient::Impl {
@@ -515,18 +542,19 @@ struct RpcClient::Impl {
     }
 
     void InvokeCallbackGuarded(const RpcResponseCallback& cb,
-                               axon::core::Result<axon::core::ConstByteSpan> res) noexcept {
+                               axon::core::Result<axon::core::ConstByteSpan> res,
+                               bool counted_inflight = true) noexcept {
         if (!cb) {
             return;
         }
-        const void* prev = g_active_rpc_client_cb;
-        g_active_rpc_client_cb = this;
+        RpcCbScope scope{this, counted_inflight, g_rpc_cb_top};
+        g_rpc_cb_top = &scope;
         try {
             cb(std::move(res));
         } catch (...) {
             // 隔离客户端业务回调异常
         }
-        g_active_rpc_client_cb = prev;
+        g_rpc_cb_top = scope.prev;
     }
 
     void FinishInflightCallback() noexcept {
@@ -536,7 +564,8 @@ struct RpcClient::Impl {
             if (inflight_callbacks > 0U) {
                 --inflight_callbacks;
             }
-            notify = (inflight_callbacks == 0U);
+            // 仅在停机阶段唤醒等待者（支持外部等待归零以及回调线程扣除自身后等待其余并发回调归零）
+            notify = (state != EndpointState::kReady);
         }
         if (notify) {
             drain_cv.NotifyAll();
@@ -937,13 +966,14 @@ void RpcClient::Stop() noexcept {
     std::shared_ptr<ITransport> transport{};
     std::shared_ptr<axon::io::EventLoop> loop{};
     SubscriptionToken reply_token = kInvalidToken;
-    const bool in_own_cb = (g_active_rpc_client_cb == impl.get());
+    const bool in_own_cb = HasOwnCbOnCurrentThread(impl.get());
+    const std::size_t own_inflight = CountOwnInflightOnCurrentThread(impl.get());
 
     {
         axon::osal::UniqueLock lock(impl->pending_mutex);
         if (impl->state == EndpointState::kStopped || impl->state == EndpointState::kStopping) {
-            // 即使另一线程或回调自停已将状态置为 kStopping/kStopped，外部调用方仍须等到
-            // state == kStopped 且全部在途回调归零后才返回，严格保证闭嘴原则与零 UAF。
+            // 外部调用方须等到 state == kStopped 且全部在途回调归零后才返回；
+            // 回调线程内重入时直接返回并尽快退出自身回调，防止多个并发回调同时调用 Stop() 互锁。
             if (!in_own_cb) {
                 impl->drain_cv.Wait(lock, [&impl]() noexcept {
                     return impl->state == EndpointState::kStopped &&
@@ -991,19 +1021,19 @@ void RpcClient::Stop() noexcept {
             (void)loop->CancelTimer(call.timer_handle);
         }
         impl->InvokeCallbackGuarded(
-            call.callback, axon::core::Result<axon::core::ConstByteSpan>::Err(
-                               MakeCommError(axon::core::StatusCode::kUnavailable)));
+            call.callback,
+            axon::core::Result<axon::core::ConstByteSpan>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable)),
+            false);
     }
 
-    // 同步等待已进入 OnReplyFrame / OnTimeout 的在途用户回调全部执行完毕（严格闭嘴原则）
-    if (!in_own_cb) {
-        axon::osal::UniqueLock lock(impl->pending_mutex);
-        impl->drain_cv.Wait(lock,
-                            [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
-    }
-
+    // 同步等待所有其他线程中已进入 OnReplyFrame / OnTimeout 的在途用户回调全部执行完毕
+    // （外部线程 own_inflight == 0，等待归零；自身回调线程扣除自身计数后等待其他并发回调归零）
     {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(impl->pending_mutex);
+        axon::osal::UniqueLock lock(impl->pending_mutex);
+        impl->drain_cv.Wait(lock, [&impl, own_inflight]() noexcept {
+            return impl->inflight_callbacks <= own_inflight;
+        });
         // 不调用 impl->transport.reset() / loop.reset()，保持 weak_ptr 构造后只读，消除并发 lock() 的数据竞争
         impl->state = EndpointState::kStopped;
     }

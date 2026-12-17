@@ -261,7 +261,7 @@ struct CommMetrics {
 - **`CommRuntime`**（不可拷贝、不可移动，统一托管 `EventLoop`、`ThreadPool` 与多个命名 `ITransport` 实例）：
   - `[[nodiscard]] axon::core::Result<void> Start(const CommConfig& config) noexcept;`（按 `config.transports` 统一挂载全部命名后端；列表为空时自动创建默认 `"default"` `InProc` 后端，并以 `config.default_transport_name` 作为默认路由目标）
   - `[[nodiscard]] axon::core::Result<void> AddTransport(std::string_view name, TransportKind kind, const ShmTransportConfig* shm_override = nullptr, TransportMode mode = TransportMode::kGeneral) noexcept;`（运行期动态挂载额外命名传输后端）
-  - `void Stop() noexcept;`（严格按反序停机：先停全部 `ITransport` → 排空 `ThreadPool` → 停 `EventLoop`）
+  - `void Stop() noexcept;`（严格按反序停机：先停全部 `ITransport` → `ThreadPool::Stop(true)` 排空 → 停 `EventLoop`；允许在受管回调线程内调用 `Stop()` 触发非阻塞异步停机，但**严禁**在受管回调线程内直接析构 `CommRuntime` / `ITransport` 实例，也严禁在外部裸用 `ThreadPool::Stop(false)` 丢弃仍挂有 `axon::comm` 派发节点的队列）
   - `[[nodiscard]] axon::core::Result<Publisher> CreatePublisher(std::string_view topic, const QosPolicy& qos = {}) noexcept;`（按 `qos.transport_name` 路由到对应后端，空串走 `"default"`）
   - `[[nodiscard]] axon::core::Result<Subscriber> CreateSubscriber(std::string_view topic, MessageCallback callback, const QosPolicy& qos = {}) noexcept;`
   - `[[nodiscard]] axon::core::Result<RpcServer> CreateRpcServer(std::string_view service, const QosPolicy& qos = {}) noexcept;`

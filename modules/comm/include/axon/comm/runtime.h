@@ -56,7 +56,11 @@ public:
     /// @brief 构造未启动的通信运行时。
     CommRuntime() noexcept;
 
-    /// @brief 析构函数，自动按反序执行确定性停机。
+    /**
+     * @brief 析构函数，自动按反序执行确定性停机。
+     * @warning 允许在受管回调线程（EventLoop / ThreadPool / SHM rx）内调用 `Stop()` 触发非阻塞停机，
+     *          但**严禁**在受管回调线程内直接析构 `CommRuntime` 实例本身；对象析构必须在外部线程完成。
+     */
     ~CommRuntime() noexcept;
 
     /**

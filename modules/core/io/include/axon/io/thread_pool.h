@@ -66,6 +66,8 @@ public:
      * @brief 停止接收新任务并安全关闭所有工作线程（幂等）。
      *
      * @param drain_pending 为 `true` 时执行完队列中已提交的任务再退出；为 `false` 时立即丢弃未开始任务并退出。
+     * @note 当线程池承载 `axon::comm` 等依赖任务执行释放池节点的异步派发任务时，必须使用 `Stop(true)`
+     *       或 `RequestStopAsync()` 排空，禁止直接调用 `Stop(false)` 丢弃未执行任务。
      */
     void Stop(bool drain_pending = true) noexcept;
 

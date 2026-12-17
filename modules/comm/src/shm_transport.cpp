@@ -81,6 +81,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -892,8 +893,14 @@ public:
 
     /**
      * @brief 析构函数：调用幂等的 `Stop()`，确保后台接收线程汇合、在途回调排空并安全卸载映射。
+     * @warning 严禁在 `ShmTransport` 自身的 `axon_shm_rx` 收包回调线程内直接析构该对象，
+     *          否则无法汇合自身后台线程。
      */
-    ~ShmTransport() noexcept override { Stop(); }
+    ~ShmTransport() noexcept override {
+        assert(!IsInTransportThread() &&
+               "ShmTransport must not be destroyed on its own rx callback thread");
+        Stop();
+    }
 
     /**
      * @brief 返回当前传输后端类型（固定为 `TransportKind::kShm`）。

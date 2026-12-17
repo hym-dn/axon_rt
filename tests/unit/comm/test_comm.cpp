@@ -2392,6 +2392,68 @@ void TestRuntimeStopFromAllCallbackThreadsAndWarnings() {
         AXON_EXPECT(!loop.IsRunning());
         AXON_EXPECT(!pool.IsRunning());
     }
+
+    // 10. 回归边界 Warning 3：RpcClient 在自身回调线程 A 调用 Stop() 时，扣除自身计数并等待另一线程 B 的并发回调完成
+    {
+        axon::comm::CommConfig cfg{};
+        cfg.io.worker_threads = 2U;
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start(cfg).HasValue());
+
+        axon::comm::QosPolicy tp_qos{};
+        tp_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+        auto srv_res = rt.CreateRpcServer("concurrent_rpc_cb_stop_svc", tp_qos);
+        auto cli_res = rt.CreateRpcClient(tp_qos);
+        AXON_EXPECT(srv_res.HasValue() && cli_res.HasValue());
+        auto srv = std::move(srv_res.Value());
+        auto cli = std::move(cli_res.Value());
+
+        AXON_EXPECT(srv.RegisterMethod("echo", [](axon::comm::RpcContext& ctx) {
+                           (void)ctx.Reply(ctx.RequestPayload());
+                       })
+                        .HasValue());
+
+        std::atomic<bool> slow_cb_entered{false};
+        std::atomic<bool> slow_cb_done{false};
+        std::atomic<bool> stop_waited_for_other_cb{false};
+        const std::uint8_t p1 = 1U;
+        const std::uint8_t p2 = 2U;
+
+        AXON_EXPECT(cli.AsyncCall(
+                           "concurrent_rpc_cb_stop_svc", "echo", axon::core::ConstByteSpan(&p1, 1U),
+                           axon::osal::Milliseconds(500),
+                           [&slow_cb_entered,
+                            &slow_cb_done](axon::core::Result<axon::core::ConstByteSpan>) noexcept {
+                               slow_cb_entered.store(true, std::memory_order_release);
+                               axon::osal::SleepFor(axon::osal::Milliseconds(35));
+                               slow_cb_done.store(true, std::memory_order_release);
+                           })
+                        .HasValue());
+        for (int w = 0; w < 200 && !slow_cb_entered.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(slow_cb_entered.load(std::memory_order_acquire));
+
+        AXON_EXPECT(cli.AsyncCall(
+                           "concurrent_rpc_cb_stop_svc", "echo", axon::core::ConstByteSpan(&p2, 1U),
+                           axon::osal::Milliseconds(500),
+                           [&cli, &slow_cb_done, &stop_waited_for_other_cb](
+                               axon::core::Result<axon::core::ConstByteSpan>) noexcept {
+                               cli.Stop();
+                               stop_waited_for_other_cb.store(
+                                   slow_cb_done.load(std::memory_order_acquire),
+                                   std::memory_order_release);
+                           })
+                        .HasValue());
+
+        for (int w = 0; w < 200 && !slow_cb_done.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        cli.Stop();
+        AXON_EXPECT(stop_waited_for_other_cb.load(std::memory_order_acquire));
+        srv.Stop();
+        rt.Stop();
+    }
 }
 
 }  // namespace

@@ -595,11 +595,11 @@ public:
 
         {
             axon::osal::UniqueLock life_lock(lifecycle_mutex_);
-            if (stopping_) {
-                if (g_active_inproc_owner != this) {
-                    stop_cv_.Wait(life_lock, [this]() noexcept { return !stopping_; });
+            while (stopping_) {
+                if (g_active_inproc_owner == this) {
+                    return;
                 }
-                return;
+                stop_cv_.Wait(life_lock, [this]() noexcept { return !stopping_; });
             }
             const bool was_running = running_.exchange(false, std::memory_order_seq_cst);
             if (!was_running && stopped_cleaned_.load(std::memory_order_acquire)) {

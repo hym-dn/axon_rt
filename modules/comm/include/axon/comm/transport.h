@@ -222,7 +222,10 @@ public:
  */
 class ITransport : private axon::core::NonMovable {
 public:
-    /// @brief 虚析构函数。
+    /**
+     * @brief 虚析构函数。
+     * @warning 严禁在传输后端自身的接收/回调线程内直接析构 `ITransport` 实例；对象销毁须在外部线程完成。
+     */
     virtual ~ITransport() noexcept = default;
 
     /**
@@ -395,7 +398,7 @@ struct TransportCreateContext {
     const ShmTransportConfig* shm_config{nullptr};  ///< 当 kind == kShm 时传入的共享内存配置
     TransportMode mode{TransportMode::kGeneral};    ///< 期望的传输工作模式
     axon::io::EventLoop* loop{nullptr};             ///< 托管事件循环（可为空，为空时回退内联派发）
-    axon::io::ThreadPool* pool{nullptr};            ///< 托管线程池（可为空）
+    axon::io::ThreadPool* pool{nullptr};            ///< 托管线程池（可为空；若直接外部管理，销毁前须先停 Transport 或调用 Stop(true) 排空）
 };
 
 /**
