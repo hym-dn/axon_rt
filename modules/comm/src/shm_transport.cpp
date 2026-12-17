@@ -301,6 +301,13 @@ struct LocalTierView {
     return written > 0 && static_cast<std::size_t>(written) < out_buf.size();
 }
 
+[[nodiscard]] bool FormatInitNotifierName(std::string_view channel_name,
+                                          std::array<char, 64U>& out_buf) noexcept {
+    const int written = std::snprintf(out_buf.data(), out_buf.size(), "%.*s_init",
+                                      static_cast<int>(channel_name.size()), channel_name.data());
+    return written > 0 && static_cast<std::size_t>(written) < out_buf.size();
+}
+
 void UnlinkAllReaderNotifiers(std::string_view channel_name) noexcept {
     std::array<char, 64U> name_buf{};
     for (std::uint32_t i = 0U; i < kMaxShmReaders; ++i) {
@@ -308,14 +315,17 @@ void UnlinkAllReaderNotifiers(std::string_view channel_name) noexcept {
             (void)axon::osal::CrossProcessNotifier::Unlink(name_buf.data());
         }
     }
+    if (FormatInitNotifierName(channel_name, name_buf)) {
+        (void)axon::osal::CrossProcessNotifier::Unlink(name_buf.data());
+    }
 }
 
 /// @brief 共享内存映射句柄、多档 Slab 寻址与每读端独立二值唤醒器封装。
 struct ShmRegion {
     axon::osal::SharedMemory shm{};
     std::array<axon::osal::CrossProcessNotifier, kMaxShmReaders> reader_notifiers{};
-    std::uint32_t local_reader_slot{kInvalidReaderSlot};
-    std::uint32_t local_reader_gen{0U};
+    std::atomic<std::uint32_t> local_reader_slot{kInvalidReaderSlot};
+    std::atomic<std::uint32_t> local_reader_gen{0U};
     ShmControlBlock* ctrl{nullptr};
     ShmRingEntry* ring_base{nullptr};
     std::uint32_t ring_count{0U};
@@ -348,8 +358,8 @@ struct ShmRegion {
                                                         std::memory_order_acquire)) {
                 return false;
             }
-            local_reader_slot = idx;
-            local_reader_gen = new_gen;
+            local_reader_slot.store(idx, std::memory_order_release);
+            local_reader_gen.store(new_gen, std::memory_order_release);
             return true;
         };
 
@@ -403,15 +413,12 @@ struct ShmRegion {
 
     /// @brief 停机时按 `(local_reader_gen, 1)` 精确匹配归还槽位，绝不误注销已接管的新读端。
     void UnregisterReaderSlot() noexcept {
-        if (ctrl == nullptr || local_reader_slot >= kMaxShmReaders) {
-            local_reader_slot = kInvalidReaderSlot;
-            local_reader_gen = 0U;
+        const std::uint32_t idx =
+            local_reader_slot.exchange(kInvalidReaderSlot, std::memory_order_acq_rel);
+        const std::uint32_t gen = local_reader_gen.exchange(0U, std::memory_order_acq_rel);
+        if (ctrl == nullptr || idx >= kMaxShmReaders) {
             return;
         }
-        const std::uint32_t idx = local_reader_slot;
-        const std::uint32_t gen = local_reader_gen;
-        local_reader_slot = kInvalidReaderSlot;
-        local_reader_gen = 0U;
 
         ShmReaderSlot& slot = ctrl->readers[idx];
         std::uint64_t expected = PackReaderStateGen(gen, 1U);
@@ -966,6 +973,21 @@ public:
             region->tiers[t].chunk_count = planned_tiers[t].chunk_count;
         }
 
+        // 打开初始化握手二值事件（消除非首创进程 SleepFor 定时轮询）
+        axon::osal::CrossProcessNotifier init_notifier{};
+        {
+            std::array<char, 64U> init_name_buf{};
+            if (!FormatInitNotifierName(shm_cfg_.channel_name, init_name_buf)) {
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kInvalidArgument));
+            }
+            auto init_n_res = axon::osal::CrossProcessNotifier::Open(init_name_buf.data());
+            if (!init_n_res.HasValue()) {
+                return axon::core::Result<void>::Err(init_n_res.Error());
+            }
+            init_notifier = std::move(init_n_res.Value());
+        }
+
         // 多进程并发打开同一共享内存段时的初始化握手（init_state: 0=未初始化, 1=初始化中,
         // 2=就绪）：
         // - 只有成功将 init_state 从 0 CAS 为 1 的进程负责写入魔数、环槽和所有档位空闲链表；
@@ -1025,17 +1047,26 @@ public:
                 region->ctrl->tiers[t].payload_bytes = 0U;
             }
 
-            // release 内存序发布 init_state=2，确保前面所有元数据与空闲链表写入对其他进程可见
+            // release 内存序发布 init_state=2，并立刻事件唤醒正在等待的并发启动进程
             region->ctrl->init_state.store(2U, std::memory_order_release);
+            init_notifier.Notify();
         } else {
-            // 非首创进程：最多等待 2s 直到初始化完成，并核对通道参数完全匹配
+            // 非首创进程：事件驱动等待初始化完成（零 SleepFor 轮询），最多等待 2s，并核对参数
             const std::uint64_t deadline_ns = axon::osal::MonotonicNowNs() + 2'000'000'000ULL;
             while (region->ctrl->init_state.load(std::memory_order_acquire) != 2U) {
-                if (axon::osal::MonotonicNowNs() >= deadline_ns) {
+                const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
+                if (now_ns >= deadline_ns) {
                     return axon::core::Result<void>::Err(
                         MakeCommError(axon::core::StatusCode::kTimeout));
                 }
-                axon::osal::SleepFor(axon::osal::Microseconds(100));
+                const std::uint64_t remain_ms = (deadline_ns - now_ns + 999'999ULL) / 1'000'000ULL;
+                const std::uint64_t wait_ms = remain_ms > 50ULL ? 50ULL : remain_ms;
+                (void)init_notifier.WaitFor(axon::osal::Milliseconds(wait_ms));
+                if (region->ctrl->init_state.load(std::memory_order_acquire) == 2U) {
+                    // 接力唤醒其他并发启动等待同一初始化事件的进程
+                    init_notifier.Notify();
+                    break;
+                }
             }
             if (region->ctrl->magic != kShmMagic || region->ctrl->version != kShmVersion ||
                 region->ctrl->ring_count != ring_count || region->ctrl->tier_count != tier_count ||
@@ -1135,8 +1166,17 @@ public:
             region_ref = std::move(region_);
         }
 
-        if (region_ref != nullptr && region_ref->local_reader_slot < kMaxShmReaders) {
-            region_ref->reader_notifiers[region_ref->local_reader_slot].Notify();
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> stop_guard(stop_wait_mutex_);
+        }
+        stop_wait_cv_.NotifyAll();
+
+        if (region_ref != nullptr) {
+            const std::uint32_t cur_slot =
+                region_ref->local_reader_slot.load(std::memory_order_acquire);
+            if (cur_slot < kMaxShmReaders) {
+                region_ref->reader_notifiers[cur_slot].Notify();
+            }
         }
 
         if (rx_thread_.Joinable()) {
@@ -1528,23 +1568,56 @@ private:
      * 扇出 → 释放本循环持有的 1 份引用。
      */
     void PollLoop(const std::shared_ptr<ShmRegion>& region) noexcept {
-        if (region == nullptr || region->ctrl == nullptr ||
-            region->local_reader_slot >= kMaxShmReaders) {
+        if (region == nullptr || region->ctrl == nullptr) {
             return;
         }
 
-        const std::uint32_t slot_idx = region->local_reader_slot;
-        const std::uint32_t my_gen = region->local_reader_gen;
-        ShmReaderSlot& my_slot = region->ctrl->readers[slot_idx];
-        axon::osal::CrossProcessNotifier& my_notifier = region->reader_notifiers[slot_idx];
+        std::uint32_t slot_idx = region->local_reader_slot.load(std::memory_order_acquire);
+        std::uint32_t my_gen = region->local_reader_gen.load(std::memory_order_acquire);
+        if (slot_idx >= kMaxShmReaders) {
+            return;
+        }
+        ShmReaderSlot* my_slot = &region->ctrl->readers[slot_idx];
+        axon::osal::CrossProcessNotifier* my_notifier = &region->reader_notifiers[slot_idx];
         const std::uint64_t stalled_timeout_ns =
             static_cast<std::uint64_t>(
                 shm_cfg_.stalled_ring_timeout_ms > 0U ? shm_cfg_.stalled_ring_timeout_ms : 50U) *
             1'000'000ULL;
+        const std::uint32_t clamped_stale_ms =
+            shm_cfg_.reader_stale_timeout_ms == 0U
+                ? 5000U
+                : (shm_cfg_.reader_stale_timeout_ms < 200U ? 200U
+                                                           : shm_cfg_.reader_stale_timeout_ms);
+        const std::uint64_t stale_timeout_ns =
+            static_cast<std::uint64_t>(clamped_stale_ms) * 1'000'000ULL;
 
-        auto owns_slot = [&my_slot, my_gen]() noexcept {
-            const std::uint64_t sg = my_slot.state_gen.load(std::memory_order_acquire);
+        auto owns_slot = [&my_slot, &my_gen]() noexcept {
+            if (my_slot == nullptr) {
+                return false;
+            }
+            const std::uint64_t sg = my_slot->state_gen.load(std::memory_order_acquire);
             return UnpackReaderGen(sg) == my_gen && UnpackReaderState(sg) == 1U;
+        };
+
+        // 失槽自愈：若原槽位因极端阻塞被其他读端按代数回收，立刻上报 kDegraded 并尝试重注册新槽；
+        // 成功则自愈回升 kReady，全满时在可被 Stop() 即时唤醒的条件变量上短等，绝不 SleepFor 轮询。
+        auto recover_lost_slot = [&]() noexcept {
+            if (state_.load(std::memory_order_acquire) != EndpointState::kDegraded) {
+                NotifyState(EndpointState::kDegraded);
+            }
+            const std::uint32_t reclaimed = region->RegisterReaderSlot(stale_timeout_ns);
+            if (reclaimed < kMaxShmReaders) {
+                slot_idx = reclaimed;
+                my_gen = region->local_reader_gen.load(std::memory_order_acquire);
+                my_slot = &region->ctrl->readers[slot_idx];
+                my_notifier = &region->reader_notifiers[slot_idx];
+                NotifyState(EndpointState::kReady);
+                return;
+            }
+            axon::osal::UniqueLock lock(stop_wait_mutex_);
+            (void)stop_wait_cv_.WaitFor(lock, axon::osal::Milliseconds(50), [this]() noexcept {
+                return !running_.load(std::memory_order_acquire);
+            });
         };
 
         std::uint64_t next_seq = initial_read_seq_;
@@ -1561,7 +1634,8 @@ private:
             if (latest <= next_seq) {
                 stall_start_ns = 0U;
                 stall_spins = 0U;
-                if (state_.load(std::memory_order_acquire) == EndpointState::kDegraded) {
+                if (state_.load(std::memory_order_acquire) == EndpointState::kDegraded &&
+                    owns_slot()) {
                     const std::uint64_t wb_ns =
                         region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
                     if (wb_ns > last_degraded_writer_hb_ns) {
@@ -1575,9 +1649,9 @@ private:
                     continue;
                 }
 
-                // 若极端慢阻塞导致原槽位已被新读端按代数回收，不再碰旧槽，退避休眠防双主冲突
+                // 若极端慢阻塞导致原槽位已被新读端按代数回收，触发失槽自愈重注册，绝不 1ms 轮询
                 if (!owns_slot()) {
-                    axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                    recover_lost_slot();
                     idle_spins = 0U;
                     continue;
                 }
@@ -1587,16 +1661,16 @@ private:
                 // 2) 以 seq_cst 二次检查 running_ 与 write_seq（与写端 write_seq.fetch_add(seq_cst)
                 //    + WakeWaitingReaders(seq_cst) 构成全局全序，数学上杜绝双边错失）；
                 // 3) 确认仍无新帧才阻塞在专属二值事件上（空闲 0% CPU、0 抢票、0 计数雪崩）。
-                my_slot.waiting.store(1U, std::memory_order_seq_cst);
-                my_slot.heartbeat_ns.store(axon::osal::MonotonicNowNs(), std::memory_order_relaxed);
+                my_slot->waiting.store(1U, std::memory_order_seq_cst);
+                my_slot->heartbeat_ns.store(axon::osal::MonotonicNowNs(), std::memory_order_relaxed);
                 if (running_.load(std::memory_order_seq_cst) &&
                     region->ctrl->write_seq.load(std::memory_order_seq_cst) <= next_seq) {
-                    (void)my_notifier.WaitFor(axon::osal::Milliseconds(50));
+                    (void)my_notifier->WaitFor(axon::osal::Milliseconds(50));
                 }
                 if (owns_slot()) {
-                    my_slot.waiting.store(0U, std::memory_order_seq_cst);
-                    my_slot.heartbeat_ns.store(axon::osal::MonotonicNowNs(),
-                                               std::memory_order_relaxed);
+                    my_slot->waiting.store(0U, std::memory_order_seq_cst);
+                    my_slot->heartbeat_ns.store(axon::osal::MonotonicNowNs(),
+                                                std::memory_order_relaxed);
                 }
                 idle_spins = 0U;
                 continue;
@@ -1605,7 +1679,8 @@ private:
             idle_spins = 0U;
             // 持续高负载收包不进分支 A 时，每 64 帧刷新一次心跳，防止被新读端误判为死槽回收
             if ((++hb_counter & 63U) == 0U && owns_slot()) {
-                my_slot.heartbeat_ns.store(axon::osal::MonotonicNowNs(), std::memory_order_relaxed);
+                my_slot->heartbeat_ns.store(axon::osal::MonotonicNowNs(),
+                                            std::memory_order_relaxed);
             }
 
             // 分支 B：慢读者套圈检测——写端超前已超过整个环形队列容量，最旧帧必然已被覆盖，
@@ -1652,18 +1727,18 @@ private:
                 }
                 // 分支 C 同样走 seq_cst 休眠登记，写端一提交 ring->packed 即可毫秒内精确唤醒
                 if (owns_slot()) {
-                    my_slot.waiting.store(1U, std::memory_order_seq_cst);
-                    my_slot.heartbeat_ns.store(now_ns, std::memory_order_relaxed);
+                    my_slot->waiting.store(1U, std::memory_order_seq_cst);
+                    my_slot->heartbeat_ns.store(now_ns, std::memory_order_relaxed);
                     if (running_.load(std::memory_order_seq_cst) &&
                         UnpackRingLap(ring->packed.load(std::memory_order_seq_cst)) <
                             expected_lap) {
-                        (void)my_notifier.WaitFor(axon::osal::Milliseconds(1));
+                        (void)my_notifier->WaitFor(axon::osal::Milliseconds(1));
                     }
                     if (owns_slot()) {
-                        my_slot.waiting.store(0U, std::memory_order_seq_cst);
+                        my_slot->waiting.store(0U, std::memory_order_seq_cst);
                     }
                 } else {
-                    axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                    recover_lost_slot();
                 }
                 continue;
             }
@@ -1887,6 +1962,8 @@ private:
 
     std::atomic<bool> running_{false};                           ///< 运行状态标志
     std::atomic<EndpointState> state_{EndpointState::kStopped};  ///< 实时链路状态（支持 kDegraded 自愈）
+    axon::osal::Mutex stop_wait_mutex_{};                        ///< 失槽等待重注册的条件变量互斥锁
+    axon::osal::ConditionVariable stop_wait_cv_{};               ///< Stop() 即时唤醒失槽读端
     std::atomic<SubscriptionToken> next_token_{1U};              ///< 单调递增订阅句柄发号器
     axon::osal::Mutex state_listener_mutex_{};       ///< 保护 state_listener_
     TransportStateCallback state_listener_{};        ///< 链路状态变更监听器
