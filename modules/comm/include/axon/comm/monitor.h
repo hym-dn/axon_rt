@@ -60,6 +60,7 @@ public:
 
 private:
     friend class CommRuntime;
+    struct CallbackGate;
 
     using SnapshotProvider = std::function<CommMetrics()>;
 
@@ -67,6 +68,7 @@ private:
 
     std::weak_ptr<axon::io::EventLoop> loop_{};
     SnapshotProvider provider_{};
+    std::shared_ptr<CallbackGate> gate_{};
     axon::io::TimerHandle timer_handle_{};
     bool running_{false};
 };

@@ -27,10 +27,9 @@ Publisher::Publisher(Publisher&& other) noexcept
       topic_hash_(other.topic_hash_),
       qos_(std::move(other.qos_)),
       seq_(other.seq_.load(std::memory_order_relaxed)),
-      state_(other.state_) {
+      state_(other.state_.exchange(EndpointState::kStopped, std::memory_order_acq_rel)) {
     other.transport_.reset();
     other.topic_hash_ = 0U;
-    other.state_ = EndpointState::kStopped;
 }
 
 Publisher& Publisher::operator=(Publisher&& other) noexcept {
@@ -42,10 +41,10 @@ Publisher& Publisher::operator=(Publisher&& other) noexcept {
         topic_hash_ = other.topic_hash_;
         qos_ = std::move(other.qos_);
         seq_.store(other.seq_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        state_ = other.state_;
+        state_.store(other.state_.exchange(EndpointState::kStopped, std::memory_order_acq_rel),
+                     std::memory_order_release);
         other.transport_.reset();
         other.topic_hash_ = 0U;
-        other.state_ = EndpointState::kStopped;
     }
     return *this;
 }
@@ -55,8 +54,11 @@ Publisher::~Publisher() noexcept {
 }
 
 axon::core::Result<void> Publisher::Publish(axon::core::ConstByteSpan payload) noexcept {
+    if (state_.load(std::memory_order_acquire) != EndpointState::kReady) {
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
     auto transport = transport_.lock();
-    if (transport == nullptr || state_ != EndpointState::kReady) {
+    if (transport == nullptr) {
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
 
@@ -111,8 +113,12 @@ axon::core::Result<void> Publisher::Publish(axon::core::ConstByteSpan payload) n
 }
 
 axon::core::Result<LoanedBuffer> Publisher::Loan(std::size_t payload_size) noexcept {
+    if (state_.load(std::memory_order_acquire) != EndpointState::kReady) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
     auto transport = transport_.lock();
-    if (transport == nullptr || state_ != EndpointState::kReady) {
+    if (transport == nullptr) {
         return axon::core::Result<LoanedBuffer>::Err(
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -132,8 +138,12 @@ axon::core::Result<LoanedBuffer> Publisher::Loan(std::size_t payload_size) noexc
 }
 
 axon::core::Result<void> Publisher::Commit(LoanedBuffer&& buffer) noexcept {
+    if (state_.load(std::memory_order_acquire) != EndpointState::kReady) {
+        buffer.Abort();
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
     auto transport = transport_.lock();
-    if (transport == nullptr || state_ != EndpointState::kReady) {
+    if (transport == nullptr) {
         buffer.Abort();
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
@@ -171,13 +181,14 @@ axon::core::Result<void> Publisher::Commit(LoanedBuffer&& buffer) noexcept {
 }
 
 void Publisher::Stop() noexcept {
-    state_ = EndpointState::kStopped;
-    transport_.reset();
+    // 仅原子置停机态而不改写 transport_（weak_ptr 保持只读，并发 Publish()/Loan()/State() 零数据竞争）
+    state_.store(EndpointState::kStopped, std::memory_order_release);
 }
 
 EndpointState Publisher::State() const noexcept {
-    if (state_ != EndpointState::kReady) {
-        return state_;
+    const EndpointState cur = state_.load(std::memory_order_acquire);
+    if (cur != EndpointState::kReady) {
+        return cur;
     }
     auto transport = transport_.lock();
     if (transport == nullptr) {
@@ -205,11 +216,9 @@ Subscriber::Subscriber(std::weak_ptr<ITransport> transport, std::string topic,
 Subscriber::Subscriber(Subscriber&& other) noexcept
     : transport_(std::move(other.transport_)),
       topic_(std::move(other.topic_)),
-      token_(other.token_),
-      state_(other.state_) {
+      token_(other.token_.exchange(kInvalidToken, std::memory_order_acq_rel)),
+      state_(other.state_.exchange(EndpointState::kStopped, std::memory_order_acq_rel)) {
     other.transport_.reset();
-    other.token_ = kInvalidToken;
-    other.state_ = EndpointState::kStopped;
 }
 
 Subscriber& Subscriber::operator=(Subscriber&& other) noexcept {
@@ -217,12 +226,11 @@ Subscriber& Subscriber::operator=(Subscriber&& other) noexcept {
         Stop();
         transport_ = std::move(other.transport_);
         topic_ = std::move(other.topic_);
-        token_ = other.token_;
-        state_ = other.state_;
-
+        token_.store(other.token_.exchange(kInvalidToken, std::memory_order_acq_rel),
+                     std::memory_order_release);
+        state_.store(other.state_.exchange(EndpointState::kStopped, std::memory_order_acq_rel),
+                     std::memory_order_release);
         other.transport_.reset();
-        other.token_ = kInvalidToken;
-        other.state_ = EndpointState::kStopped;
     }
     return *this;
 }
@@ -232,20 +240,21 @@ Subscriber::~Subscriber() noexcept {
 }
 
 void Subscriber::Stop() noexcept {
-    if (auto transport = transport_.lock()) {
-        if (token_ != kInvalidToken) {
-            state_ = EndpointState::kStopping;
-            (void)transport->Unsubscribe(token_);
+    // 原子抢占 token_ 退订且不改写 weak_ptr transport_，保证并发 Stop()/State() 零数据竞争
+    const SubscriptionToken tok = token_.exchange(kInvalidToken, std::memory_order_acq_rel);
+    if (tok != kInvalidToken) {
+        state_.store(EndpointState::kStopping, std::memory_order_release);
+        if (auto transport = transport_.lock()) {
+            (void)transport->Unsubscribe(tok);
         }
     }
-    transport_.reset();
-    token_ = kInvalidToken;
-    state_ = EndpointState::kStopped;
+    state_.store(EndpointState::kStopped, std::memory_order_release);
 }
 
 EndpointState Subscriber::State() const noexcept {
-    if (state_ != EndpointState::kReady || token_ == kInvalidToken) {
-        return state_;
+    const EndpointState cur = state_.load(std::memory_order_acquire);
+    if (cur != EndpointState::kReady || token_.load(std::memory_order_acquire) == kInvalidToken) {
+        return cur;
     }
     auto transport = transport_.lock();
     if (transport == nullptr) {

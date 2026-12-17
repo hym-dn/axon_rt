@@ -1869,6 +1869,236 @@ void TestE2EProtectionAndLifespanQos() {
     rt.Stop();
 }
 
+void TestShmReentrantStopAndPubSubConcurrency() {
+    // 1. Blocker 8: ShmTransport Start() 的 kReady 监听器内重入 Stop() 绝不死锁
+    {
+        axon::comm::ShmTransportConfig cfg{};
+        cfg.channel_name =
+            "axon_ut_shm_reent_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+        cfg.slot_count = 8U;
+        cfg.max_payload_bytes = 256U;
+        cfg.unlink_on_stop = true;
+
+        axon::comm::TransportCreateContext ctx{};
+        ctx.shm_config = &cfg;
+        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, ctx);
+        AXON_EXPECT(tr_res.HasValue());
+        auto tr = std::move(tr_res.Value());
+
+        std::atomic<bool> reentrant_stop_called{false};
+        std::atomic<bool> saw_stopped{false};
+        axon::comm::ITransport* raw_tr = tr.get();
+        tr->SetStateListener([raw_tr, &reentrant_stop_called,
+                              &saw_stopped](axon::comm::EndpointState st) noexcept {
+            if (st == axon::comm::EndpointState::kReady &&
+                !reentrant_stop_called.exchange(true, std::memory_order_acq_rel)) {
+                raw_tr->Stop();
+            } else if (st == axon::comm::EndpointState::kStopped) {
+                saw_stopped.store(true, std::memory_order_release);
+            }
+        });
+
+        AXON_EXPECT(tr->Start().HasValue());
+        AXON_EXPECT(reentrant_stop_called.load(std::memory_order_acquire));
+        AXON_EXPECT(saw_stopped.load(std::memory_order_acquire));
+        AXON_EXPECT(tr->State() == axon::comm::EndpointState::kStopped);
+    }
+
+    // 2. Blocker 9: ShmTransport rx_thread_ 的 kInline 回调内自调用 Stop() 不自汇合不崩溃
+    {
+        axon::comm::ShmTransportConfig cfg{};
+        cfg.channel_name =
+            "axon_ut_shm_selfstop_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+        cfg.slot_count = 8U;
+        cfg.max_payload_bytes = 256U;
+        cfg.unlink_on_stop = true;
+
+        axon::comm::TransportCreateContext ctx{};
+        ctx.shm_config = &cfg;
+        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, ctx);
+        AXON_EXPECT(tr_res.HasValue());
+        auto tr = std::move(tr_res.Value());
+        AXON_EXPECT(tr->Start().HasValue());
+
+        std::atomic<bool> cb_ran{false};
+        axon::comm::ITransport* raw_tr = tr.get();
+        auto sub = tr->Subscribe(
+            "vehicle/shm/self_stop",
+            [raw_tr, &cb_ran](const axon::comm::FrameView&) noexcept {
+                cb_ran.store(true, std::memory_order_release);
+                raw_tr->Stop();  // 在 rx_thread_ 内自调用 Stop()
+            },
+            axon::comm::DispatchMode::kInline);
+        AXON_EXPECT(sub.HasValue());
+
+        const std::uint8_t b = 0x77U;
+        axon::comm::FrameHeader hdr{};
+        hdr.magic = axon::comm::kFrameMagic;
+        hdr.version = axon::comm::kFrameVersion;
+        hdr.type = axon::comm::FrameType::kPublish;
+        hdr.endpoint_hash = axon::comm::ComputeEndpointHash("vehicle/shm/self_stop");
+        hdr.payload_size = 1U;
+        hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
+        AXON_EXPECT(tr->Publish("vehicle/shm/self_stop", hdr, axon::core::ConstByteSpan(&b, 1U))
+                        .HasValue());
+
+        for (int w = 0; w < 200 && !cb_ran.load(std::memory_order_acquire); ++w) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(2));
+        }
+        AXON_EXPECT(cb_ran.load(std::memory_order_acquire));
+        // 外部线程执行最终 Join 与清理，绝不自汇合也不 std::terminate
+        tr->Stop();
+        AXON_EXPECT(tr->State() == axon::comm::EndpointState::kStopped);
+    }
+
+    // 3. Blocker 10: Publisher / Subscriber 并发 Publish()/State() 与 Stop() 无数据竞争
+    {
+        axon::comm::CommRuntime rt{};
+        AXON_EXPECT(rt.Start().HasValue());
+        auto pub_res = rt.CreatePublisher("vehicle/pubsub/concurrent_stop");
+        auto sub_res = rt.CreateSubscriber("vehicle/pubsub/concurrent_stop",
+                                           [](const axon::comm::FrameView&) noexcept {});
+        AXON_EXPECT(pub_res.HasValue() && sub_res.HasValue());
+        auto pub = std::move(pub_res.Value());
+        auto sub = std::move(sub_res.Value());
+
+        std::atomic<bool> done{false};
+        axon::osal::Thread pub_worker{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "pubsub_race_w";
+        AXON_EXPECT(pub_worker
+                        .Start(tcfg,
+                               [&pub, &sub, &done]() {
+                                   const std::uint8_t v = 1U;
+                                   while (!done.load(std::memory_order_acquire)) {
+                                       (void)pub.Publish(axon::core::ConstByteSpan(&v, 1U));
+                                       (void)pub.State();
+                                       (void)sub.State();
+                                   }
+                               })
+                        .HasValue());
+
+        axon::osal::SleepFor(axon::osal::Milliseconds(10));
+        pub.Stop();
+        sub.Stop();
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        done.store(true, std::memory_order_release);
+        pub_worker.Join();
+
+        AXON_EXPECT(pub.State() == axon::comm::EndpointState::kStopped);
+        AXON_EXPECT(sub.State() == axon::comm::EndpointState::kStopped);
+        rt.Stop();
+    }
+}
+
+void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
+    // 1. Warning 1: 同进程两个 CommRuntime 连接同一 SHM 通道同时发 RPC，client_id 绝不冲突串扰
+    {
+        const std::string chan =
+            "axon_ut_shm_dualrt_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+        axon::comm::CommConfig cfg1{};
+        axon::comm::TransportEntryConfig e1{};
+        e1.name = "shm";
+        e1.kind = axon::comm::TransportKind::kShm;
+        e1.shm.channel_name = chan;
+        e1.shm.slot_count = 32U;
+        e1.shm.max_payload_bytes = 512U;
+        e1.shm.unlink_on_stop = true;
+        cfg1.transports.push_back(e1);
+        cfg1.default_transport_name = "shm";
+
+        axon::comm::CommConfig cfg2 = cfg1;
+        cfg2.transports[0].shm.unlink_on_stop = false;
+
+        axon::comm::CommRuntime rt1{};
+        axon::comm::CommRuntime rt2{};
+        AXON_EXPECT(rt1.Start(cfg1).HasValue());
+        AXON_EXPECT(rt2.Start(cfg2).HasValue());
+
+        auto srv_res = rt1.CreateRpcServer("dual_svc");
+        AXON_EXPECT(srv_res.HasValue());
+        auto srv = std::move(srv_res.Value());
+        AXON_EXPECT(srv.RegisterMethod("echo_tag",
+                                       [](axon::comm::RpcContext& ctx) {
+                                           (void)ctx.Reply(ctx.RequestPayload());
+                                       })
+                        .HasValue());
+
+        auto cli1_res = rt1.CreateRpcClient();
+        auto cli2_res = rt2.CreateRpcClient();
+        AXON_EXPECT(cli1_res.HasValue() && cli2_res.HasValue());
+        auto cli1 = std::move(cli1_res.Value());
+        auto cli2 = std::move(cli2_res.Value());
+
+        for (std::uint32_t i = 0U; i < 10U; ++i) {
+            auto r1 = cli1.TypedCall<FixedRpcPing, FixedRpcPing>(
+                "dual_svc", "echo_tag", FixedRpcPing{100U + i, 1U},
+                axon::osal::Milliseconds(500));
+            auto r2 = cli2.TypedCall<FixedRpcPing, FixedRpcPing>(
+                "dual_svc", "echo_tag", FixedRpcPing{200U + i, 2U},
+                axon::osal::Milliseconds(500));
+            AXON_EXPECT(r1.HasValue() && r1.Value().seq == 100U + i && r1.Value().payload == 1U);
+            AXON_EXPECT(r2.HasValue() && r2.Value().seq == 200U + i && r2.Value().payload == 2U);
+        }
+
+        cli2.Stop();
+        cli1.Stop();
+        srv.Stop();
+        rt2.Stop();
+        rt1.Stop();
+    }
+
+    // 2. Warning 2 & 3: CommMonitor::Stop() 排空在途回调（闭嘴原则）且长于 CommRuntime 生命周期无 UAF
+    {
+        axon::comm::CommMonitor dangling_mon{};
+        {
+            axon::comm::CommRuntime rt{};
+            AXON_EXPECT(rt.Start().HasValue());
+            auto mon_res = rt.CreateMonitor();
+            AXON_EXPECT(mon_res.HasValue());
+            auto mon = std::move(mon_res.Value());
+
+            std::atomic<bool> in_cb{false};
+            std::atomic<bool> cb_done{false};
+            std::atomic<int> cb_after_stop{0};
+            std::atomic<bool> stop_returned{false};
+
+            AXON_EXPECT(
+                mon.Start(axon::osal::Milliseconds(5),
+                          [&in_cb, &cb_done, &cb_after_stop,
+                           &stop_returned](const axon::comm::CommMetrics&) noexcept {
+                              if (stop_returned.load(std::memory_order_acquire)) {
+                                  cb_after_stop.fetch_add(1, std::memory_order_relaxed);
+                              }
+                              if (!in_cb.exchange(true, std::memory_order_acq_rel)) {
+                                  axon::osal::SleepFor(axon::osal::Milliseconds(30));
+                                  cb_done.store(true, std::memory_order_release);
+                              }
+                          })
+                    .HasValue());
+
+            for (int w = 0; w < 200 && !in_cb.load(std::memory_order_acquire); ++w) {
+                axon::osal::SleepFor(axon::osal::Milliseconds(2));
+            }
+            AXON_EXPECT(in_cb.load(std::memory_order_acquire));
+
+            // Stop() 必须等待正在执行的 30ms 回调完成后才返回
+            mon.Stop();
+            stop_returned.store(true, std::memory_order_release);
+            AXON_EXPECT(cb_done.load(std::memory_order_acquire));
+
+            axon::osal::SleepFor(axon::osal::Milliseconds(15));
+            AXON_EXPECT(cb_after_stop.load(std::memory_order_acquire) == 0);
+
+            // 把 monitor 移到外层，让 CommRuntime 先析构
+            dangling_mon = std::move(mon);
+            rt.Stop();
+        }
+        // CommRuntime 已析构，此时操作或析构 dangling_mon 绝不 UAF
+        dangling_mon.Stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1889,6 +2119,8 @@ int main() {
     TestFullSizeZeroAllocHotPaths();
     TestNoexceptStopAndUnregisterZeroAlloc();
     TestE2EProtectionAndLifespanQos();
+    TestShmReentrantStopAndPubSubConcurrency();
+    TestWarningsMultiRuntimeClientIdAndMonitorDrain();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

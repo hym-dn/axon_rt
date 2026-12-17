@@ -113,7 +113,7 @@ private:
     std::uint64_t topic_hash_{0U};
     QosPolicy qos_{};
     std::atomic<std::uint64_t> seq_{1U};
-    EndpointState state_{EndpointState::kStopped};
+    std::atomic<EndpointState> state_{EndpointState::kStopped};
 };
 
 /**
@@ -155,8 +155,8 @@ private:
 
     std::weak_ptr<ITransport> transport_{};
     std::string topic_{};
-    SubscriptionToken token_{kInvalidToken};
-    EndpointState state_{EndpointState::kStopped};
+    std::atomic<SubscriptionToken> token_{kInvalidToken};
+    std::atomic<EndpointState> state_{EndpointState::kStopped};
 };
 
 /**

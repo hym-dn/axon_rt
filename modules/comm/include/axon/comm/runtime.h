@@ -39,6 +39,8 @@ struct RuntimeMetricsStore {
     std::atomic<std::uint64_t> last_rpc_rtt_ns{0U};
 };
 
+struct RuntimeSnapshotHub;
+
 }  // namespace detail
 
 /**
@@ -255,7 +257,7 @@ private:
     bool pool_started_{false};
     std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_{};
     std::shared_ptr<detail::RuntimeMetricsStore> metrics_{};
-    std::atomic<std::uint64_t> next_client_id_{1U};
+    std::shared_ptr<detail::RuntimeSnapshotHub> snapshot_hub_{};
     bool running_{false};
 };
 

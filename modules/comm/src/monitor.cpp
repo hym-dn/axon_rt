@@ -1,10 +1,21 @@
 #include <axon/comm/monitor.h>
 
 #include <axon/io/event_loop.h>
+#include <axon/osal/sync.h>
 
+#include <atomic>
+#include <cstddef>
+#include <new>
 #include <utility>
 
 namespace axon::comm {
+
+struct CommMonitor::CallbackGate {
+    std::atomic<bool> active{true};
+    axon::osal::Mutex mutex{};
+    axon::osal::ConditionVariable cv{};
+    std::size_t inflight{0U};
+};
 
 CommMonitor::CommMonitor(std::weak_ptr<axon::io::EventLoop> loop,
                          SnapshotProvider provider) noexcept
@@ -13,6 +24,7 @@ CommMonitor::CommMonitor(std::weak_ptr<axon::io::EventLoop> loop,
 CommMonitor::CommMonitor(CommMonitor&& other) noexcept
     : loop_(std::move(other.loop_)),
       provider_(std::move(other.provider_)),
+      gate_(std::move(other.gate_)),
       timer_handle_(other.timer_handle_),
       running_(other.running_) {
     other.loop_.reset();
@@ -25,6 +37,7 @@ CommMonitor& CommMonitor::operator=(CommMonitor&& other) noexcept {
         Stop();
         loop_ = std::move(other.loop_);
         provider_ = std::move(other.provider_);
+        gate_ = std::move(other.gate_);
         timer_handle_ = other.timer_handle_;
         running_ = other.running_;
 
@@ -53,22 +66,60 @@ axon::core::Result<void> CommMonitor::Start(axon::osal::Milliseconds period,
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
 
+    std::shared_ptr<CallbackGate> gate{};
+    try {
+        gate = std::make_shared<CallbackGate>();
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    }
+
     auto provider_copy = provider_;
-    auto res = loop->SchedulePeriodic(
-        std::chrono::duration_cast<axon::osal::Nanoseconds>(period),
-        [provider_copy = std::move(provider_copy), cb = std::move(callback)]() noexcept {
-            const CommMetrics snapshot = provider_copy();
-            try {
-                cb(snapshot);
-            } catch (...) {
-                // 隔离监控回调异常
-            }
-        });
+    axon::core::Result<axon::io::TimerHandle> res =
+        axon::core::Result<axon::io::TimerHandle>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    try {
+        res = loop->SchedulePeriodic(
+            std::chrono::duration_cast<axon::osal::Nanoseconds>(period),
+            [provider_copy = std::move(provider_copy), cb = std::move(callback),
+             gate]() noexcept {
+                {
+                    axon::osal::LockGuard<axon::osal::Mutex> guard(gate->mutex);
+                    if (!gate->active.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    ++gate->inflight;
+                }
+
+                const CommMetrics snapshot = provider_copy();
+                try {
+                    cb(snapshot);
+                } catch (...) {
+                    // 隔离监控回调异常
+                }
+
+                bool notify = false;
+                {
+                    axon::osal::LockGuard<axon::osal::Mutex> guard(gate->mutex);
+                    if (gate->inflight > 0U) {
+                        --gate->inflight;
+                    }
+                    notify = (gate->inflight == 0U);
+                }
+                if (notify) {
+                    gate->cv.NotifyAll();
+                }
+            });
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    }
 
     if (!res.HasValue()) {
         return axon::core::Result<void>::Err(res.Error());
     }
 
+    gate_ = std::move(gate);
     timer_handle_ = res.Value();
     running_ = true;
     return axon::core::Result<void>::Ok();
@@ -78,11 +129,23 @@ void CommMonitor::Stop() noexcept {
     if (!running_) {
         return;
     }
-    if (auto loop = loop_.lock()) {
-        if (timer_handle_.Valid()) {
-            (void)loop->CancelTimer(timer_handle_);
-        }
+    std::shared_ptr<CallbackGate> gate = std::move(gate_);
+    if (gate != nullptr) {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(gate->mutex);
+        gate->active.store(false, std::memory_order_release);
     }
+
+    auto loop = loop_.lock();
+    if (loop != nullptr && timer_handle_.Valid()) {
+        (void)loop->CancelTimer(timer_handle_);
+    }
+
+    // 在非 EventLoop 线程上同步等待在途周期回调排空（闭嘴原则）；回调内自停则跳过等待防死锁
+    if (gate != nullptr && (loop == nullptr || !loop->IsInLoopThread())) {
+        axon::osal::UniqueLock lock(gate->mutex);
+        gate->cv.Wait(lock, [&gate]() noexcept { return gate->inflight == 0U; });
+    }
+
     timer_handle_ = {};
     running_ = false;
 }

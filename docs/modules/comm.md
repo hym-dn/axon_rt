@@ -148,51 +148,28 @@ enum class EndpointState : std::uint8_t {
 enum class DispatchMode : std::uint8_t {
     kEventLoop = 0U,    ///< 默认：投递至 CommRuntime 托管的 axon::io::EventLoop 保序回调
     kThreadPool = 1U,   ///< 投递至 axon::io::ThreadPool 并发执行（高吞吐场景）
-    kInline = 2U,       ///< 发送线程直接同步触发（仅限 InProc 极速路径或单元测试）
-};
-
-enum class BackpressurePolicy : std::uint8_t {
-    kReturnBusy = 0U,   ///< 队列满时立即返回 StatusCode::kBufferTooSmall / kUnavailable
-    kDropOldest = 1U,   ///< 覆盖最旧未读帧（适用于传感器高频最新状态流）
-    kDropNewest = 2U,   ///< 丢弃当前帧并递增 dropped_frames 计数
+    kInline = 2U,       ///< 发送/收包线程直接同步触发（严禁耗时阻塞，仅限极速非阻塞路径或单测）
 };
 
 struct ShmTransportConfig {
-    std::string channel_name{"axon_default_shm"};
-    std::uint32_t slot_count{64U};          ///< 必须为 2 的幂次，便于位掩码取模
-    std::uint32_t max_payload_bytes{4096U}; ///< 单帧最大载荷字节数
-    std::uint32_t spin_iterations{200U};    ///< 自适应轮询自旋次数
-    std::uint32_t poll_sleep_us{200U};      ///< 空闲退避休眠微秒数
-    bool unlink_on_stop{false};             ///< 停止时是否清理共享内存段（单测/宿主进程可开启）
-};
-
-enum class ReliabilityKind : std::uint8_t {
-    kReliable = 0U,
-    kBestEffort = 1U,
-};
-
-enum class DurabilityKind : std::uint8_t {
-    kVolatile = 0U,
-    kTransientLocal = 1U,
-};
-
-enum class HistoryKind : std::uint8_t {
-    kKeepLast = 0U,
-    kKeepAll = 1U,
+    std::string channel_name{"axon_default_shm"};  ///< 通道逻辑名（长度 <= 56 字符）
+    std::uint32_t slot_count{64U};                 ///< 环形索引队列容量（必须为 2 的幂次）
+    std::uint32_t max_payload_bytes{4096U};        ///< 单帧最大载荷字节数
+    std::uint32_t spin_iterations{200U};           ///< 读端进入内核阻塞前的纯用户态 CpuRelax 短自旋次数
+    std::uint32_t stalled_ring_timeout_ms{50U};    ///< 写端未提交槽位超时跳过阈值（毫秒）
+    std::uint32_t reader_stale_timeout_ms{5000U};  ///< 死读端槽位心跳超时回收阈值（毫秒，下限 200ms）
+    std::int32_t rx_thread_priority{0};            ///< 后台接收线程相对调度优先级
+    bool unlink_on_stop{false};                    ///< 停止时是否清理共享内存段与唤醒事件
+    std::vector<ShmSlabTierConfig> slab_tiers{};   ///< 可选自定义分级 Slab（为空时自动分级）
 };
 
 struct QosPolicy {
     DispatchMode dispatch_mode{DispatchMode::kEventLoop};
-    BackpressurePolicy backpressure{BackpressurePolicy::kReturnBusy};
-    ReliabilityKind reliability{ReliabilityKind::kReliable};
-    DurabilityKind durability{DurabilityKind::kVolatile};
-    HistoryKind history{HistoryKind::kKeepLast};
-    std::uint32_t history_depth{16U};
-    std::uint32_t deadline_ms{0U};
-    std::uint32_t lifespan_ms{0U};
+    std::uint32_t lifespan_ms{0U};  ///< 数据有效期上限（毫秒，0 表示不限；超期帧在订阅端丢弃）
     axon::serde::CodecConfig codec{axon::serde::CodecConfig::CompactBinary()};
-    std::size_t max_pending_rpc{256U};      ///< 单 RpcClient 最大并发在途请求数
-    std::string transport_profile{};        ///< 可选后端专属配置 Profile 名称（用于 DDS XML / SOME/IP / FDBus 深度调优）
+    std::size_t max_pending_rpc{256U};  ///< 单 RpcClient 预分配定长槽位上限
+    std::string transport_name{};       ///< 目标传输实例名（空串表示默认传输）
+    E2EConfig e2e{};                    ///< 可选 E2E 端到端保护配置（CRC32 + DataID + Counter）
 };
 
 struct CommMetrics {

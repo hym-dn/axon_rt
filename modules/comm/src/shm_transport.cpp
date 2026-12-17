@@ -265,12 +265,26 @@ struct ShmRingEntry {
 static_assert(sizeof(ShmRingEntry) == 16U, "ShmRingEntry must be 16 bytes");
 static_assert(std::is_standard_layout_v<ShmRingEntry>, "ShmRingEntry must remain standard-layout");
 
+/// @brief 第二独立 64 位主题哈希（DJB2 变体 + 混洗），与 FNV-1a endpoint_hash + 长度构成 160 位主题指纹。
+[[nodiscard]] constexpr std::uint64_t ComputeSecondaryTopicHash(std::string_view topic) noexcept {
+    std::uint64_t h = 5381ULL;
+    for (const char ch : topic) {
+        h = ((h << 5U) + h) ^ static_cast<std::uint8_t>(ch);
+    }
+    h ^= (h >> 33U);
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= (h >> 33U);
+    return h;
+}
+
 /// @brief 共享内存 MemPool 单个 Chunk 头部（64B 对齐，紧随其后为直接零拷贝载荷区）。
 struct alignas(kCacheLineBytes) ShmChunkHeader {
     std::atomic<std::uint32_t> ref_count;         ///< 跨进程原子引用计数（0=空闲在对应档位池中）
     std::uint32_t next_free;                      ///< 本档无锁空闲栈下一节点索引
     std::uint8_t header_bytes[kFrameHeaderSize];  ///< 规范小端 40B FrameHeader + CRC32
-    std::uint8_t pad[16];
+    std::uint64_t topic_hash2;                    ///< 第二独立 64 位主题哈希（防哈希碰撞误投）
+    std::uint32_t topic_len;                      ///< 主题名长度（与双 64 位哈希组成 160 位指纹）
+    std::uint32_t pad;
 };
 static_assert(sizeof(ShmChunkHeader) == 64U, "ShmChunkHeader must be 64 bytes");
 static_assert(std::is_standard_layout_v<ShmChunkHeader>,
@@ -689,6 +703,8 @@ thread_local SubscriptionToken g_shm_active_callback_token = kInvalidToken;
 struct ShmSubscriptionSlot {
     SubscriptionToken token{kInvalidToken};
     std::uint64_t endpoint_hash{0U};
+    std::uint64_t topic_hash2{0U};
+    std::uint32_t topic_len{0U};
     FrameHandler handler{};
     DispatchMode dispatch_mode{DispatchMode::kEventLoop};
     std::atomic<bool> active{true};
@@ -840,6 +856,20 @@ void ShmDispatchNode::Execute() noexcept {
     }
 }
 
+class ShmTransport;
+
+/// @brief 标记当前线程是否为指定 `ShmTransport` 的后台接收线程 `axon_shm_rx`（无锁防自汇合）。
+thread_local const ShmTransport* g_active_shm_rx_transport = nullptr;
+
+struct ShmRxThreadGuard {
+    const ShmTransport* prev{nullptr};
+    explicit ShmRxThreadGuard(const ShmTransport* self) noexcept
+        : prev(g_active_shm_rx_transport) {
+        g_active_shm_rx_transport = self;
+    }
+    ~ShmRxThreadGuard() noexcept { g_active_shm_rx_transport = prev; }
+};
+
 /**
  * @brief 量产级共享内存端到端零拷贝传输后端（多档分级 Slab MemPool + 内核唤醒）。
  */
@@ -893,8 +923,8 @@ public:
      * @note 受 `lifecycle_mutex_` 保护，与 `Stop()` 严格串行，防止并发启停竞态。
      */
     [[nodiscard]] axon::core::Result<void> Start() noexcept override {
-        axon::osal::LockGuard<axon::osal::Mutex> life_guard(lifecycle_mutex_);
-        if (running_.load(std::memory_order_acquire)) {
+        axon::osal::UniqueLock life_lock(lifecycle_mutex_);
+        if (running_.load(std::memory_order_acquire) || rx_thread_.Joinable()) {
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kAlreadyExists));
         }
@@ -988,15 +1018,69 @@ public:
             init_notifier = std::move(init_n_res.Value());
         }
 
-        // 多进程并发打开同一共享内存段时的初始化握手（init_state: 0=未初始化, 1=初始化中,
-        // 2=就绪）：
-        // - 只有成功将 init_state 从 0 CAS 为 1 的进程负责写入魔数、环槽和所有档位空闲链表；
-        // - 其余同时启动的进程走 else 分支等待 init_state 变为 2，并严格校验双端配置完全一致。
+        // 多进程并发打开同一共享内存段时的初始化握手（init_state 打包 [高32位 gen | 低32位 state]）：
+        // - state: 0=未初始化, 1=首创进程初始化中, 2=就绪；
+        // - 若首创进程在 state==1 时崩溃，等待方超过 1s 未见 writer_heartbeat_ns 更新即可按代数 CAS 接管自愈。
+        constexpr std::uint64_t kStaleInitTakeoverNs = 1'000'000'000ULL;
         bool we_initialized = false;
-        std::uint64_t expected_init = 0U;
-        if (region->ctrl->init_state.compare_exchange_strong(expected_init, 1U,
-                                                             std::memory_order_acq_rel)) {
-            we_initialized = true;
+        std::uint32_t init_gen = 0U;
+
+        auto try_claim_init = [&]() noexcept -> bool {
+            std::uint64_t cur = region->ctrl->init_state.load(std::memory_order_acquire);
+            const std::uint32_t st = UnpackReaderState(cur);
+            if (st == 0U) {
+                const std::uint32_t next_gen = UnpackReaderGen(cur) + 1U;
+                if (region->ctrl->init_state.compare_exchange_strong(
+                        cur, PackReaderStateGen(next_gen, 1U), std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    region->ctrl->writer_heartbeat_ns.store(axon::osal::MonotonicNowNs(),
+                                                            std::memory_order_release);
+                    init_gen = next_gen;
+                    return true;
+                }
+            } else if (st == 1U) {
+                const std::uint64_t hb =
+                    region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
+                const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
+                if (hb == 0U || (now_ns > hb && (now_ns - hb) >= kStaleInitTakeoverNs)) {
+                    const std::uint32_t next_gen = UnpackReaderGen(cur) + 1U;
+                    if (region->ctrl->init_state.compare_exchange_strong(
+                            cur, PackReaderStateGen(next_gen, 1U), std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        region->ctrl->writer_heartbeat_ns.store(now_ns, std::memory_order_release);
+                        init_gen = next_gen;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        const std::uint64_t init_deadline_ns = axon::osal::MonotonicNowNs() + 2'000'000'000ULL;
+        for (;;) {
+            if (UnpackReaderState(region->ctrl->init_state.load(std::memory_order_acquire)) == 2U) {
+                break;
+            }
+            if (try_claim_init()) {
+                we_initialized = true;
+                break;
+            }
+            const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
+            if (now_ns >= init_deadline_ns) {
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kTimeout));
+            }
+            const std::uint64_t remain_ms =
+                (init_deadline_ns - now_ns + 999'999ULL) / 1'000'000ULL;
+            const std::uint64_t wait_ms = remain_ms > 50ULL ? 50ULL : remain_ms;
+            (void)init_notifier.WaitFor(axon::osal::Milliseconds(wait_ms));
+            if (UnpackReaderState(region->ctrl->init_state.load(std::memory_order_acquire)) == 2U) {
+                init_notifier.Notify();
+                break;
+            }
+        }
+
+        if (we_initialized) {
             region->ctrl->magic = kShmMagic;
             region->ctrl->version = kShmVersion;
             region->ctrl->ring_count = ring_count;
@@ -1037,6 +1121,9 @@ public:
                     ShmChunkHeader* chunk = region->ChunkAt(static_cast<std::uint8_t>(t), i);
                     chunk->ref_count.store(0U, std::memory_order_relaxed);
                     chunk->next_free = (i + 1U < meta.chunk_count) ? (i + 1U) : kInvalidChunkIdx;
+                    chunk->topic_hash2 = 0U;
+                    chunk->topic_len = 0U;
+                    chunk->pad = 0U;
                 }
                 meta.free_head.store(PackTaggedHead(0U, 0U), std::memory_order_relaxed);
             }
@@ -1047,27 +1134,16 @@ public:
                 region->ctrl->tiers[t].payload_bytes = 0U;
             }
 
-            // release 内存序发布 init_state=2，并立刻事件唤醒正在等待的并发启动进程
-            region->ctrl->init_state.store(2U, std::memory_order_release);
+            // 按代数 CAS 发布 init_state=(init_gen, 2)，若期间被接管则安全返回超时
+            std::uint64_t expected_creating = PackReaderStateGen(init_gen, 1U);
+            if (!region->ctrl->init_state.compare_exchange_strong(
+                    expected_creating, PackReaderStateGen(init_gen, 2U), std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kTimeout));
+            }
             init_notifier.Notify();
         } else {
-            // 非首创进程：事件驱动等待初始化完成（零 SleepFor 轮询），最多等待 2s，并核对参数
-            const std::uint64_t deadline_ns = axon::osal::MonotonicNowNs() + 2'000'000'000ULL;
-            while (region->ctrl->init_state.load(std::memory_order_acquire) != 2U) {
-                const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
-                if (now_ns >= deadline_ns) {
-                    return axon::core::Result<void>::Err(
-                        MakeCommError(axon::core::StatusCode::kTimeout));
-                }
-                const std::uint64_t remain_ms = (deadline_ns - now_ns + 999'999ULL) / 1'000'000ULL;
-                const std::uint64_t wait_ms = remain_ms > 50ULL ? 50ULL : remain_ms;
-                (void)init_notifier.WaitFor(axon::osal::Milliseconds(wait_ms));
-                if (region->ctrl->init_state.load(std::memory_order_acquire) == 2U) {
-                    // 接力唤醒其他并发启动等待同一初始化事件的进程
-                    init_notifier.Notify();
-                    break;
-                }
-            }
             if (region->ctrl->magic != kShmMagic || region->ctrl->version != kShmVersion ||
                 region->ctrl->ring_count != ring_count || region->ctrl->tier_count != tier_count ||
                 region->ctrl->max_payload_bytes != max_payload ||
@@ -1130,6 +1206,9 @@ public:
             return axon::core::Result<void>::Err(th_res.Error());
         }
 
+        // 必须先释放 lifecycle_mutex_ 再触发外部状态回调，防止监听器内重入 Stop()/Start() 自死锁
+        state_.store(EndpointState::kReady, std::memory_order_release);
+        life_lock.Unlock();
         NotifyState(EndpointState::kReady);
         return axon::core::Result<void>::Ok();
     }
@@ -1148,8 +1227,20 @@ public:
      * `kStopped`。
      */
     void Stop() noexcept override {
-        axon::osal::LockGuard<axon::osal::Mutex> life_guard(lifecycle_mutex_);
-        if (!running_.exchange(false, std::memory_order_seq_cst)) {
+        // 若在 rx_thread_ 的 kInline 回调或 kDegraded 监听器内自调用 Stop()：
+        // 严禁自汇合或提前拆映射，仅置 running_=false 并唤醒循环自行退出，留待外部线程安全 Join 清理。
+        if (g_active_shm_rx_transport == this) {
+            running_.store(false, std::memory_order_seq_cst);
+            {
+                axon::osal::LockGuard<axon::osal::Mutex> stop_guard(stop_wait_mutex_);
+            }
+            stop_wait_cv_.NotifyAll();
+            return;
+        }
+
+        axon::osal::UniqueLock life_lock(lifecycle_mutex_);
+        const bool was_running = running_.exchange(false, std::memory_order_seq_cst);
+        if (!was_running && !rx_thread_.Joinable() && region_ == nullptr) {
             return;
         }
 
@@ -1207,6 +1298,9 @@ public:
             (void)axon::osal::SharedMemory::Unlink(shm_cfg_.channel_name);
             UnlinkAllReaderNotifiers(shm_cfg_.channel_name);
         }
+        // 先释放 lifecycle_mutex_ 再触发外部状态监听器，防止回调内重入 Start()/Stop() 死锁
+        state_.store(EndpointState::kStopped, std::memory_order_release);
+        life_lock.Unlock();
         NotifyState(EndpointState::kStopped);
     }
 
@@ -1322,9 +1416,10 @@ public:
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
 
-        // 1. 将规范小端 40B FrameHeader + CRC32 原地写入 Chunk 头部（载荷区已由调用方在阶段 1
-        // 写好）
+        // 1. 将规范小端 40B FrameHeader + CRC32 与 160 位主题指纹原地写入 Chunk 头部
         ShmChunkHeader* chunk = region_ref->ChunkAtHandle(handle);
+        chunk->topic_hash2 = ComputeSecondaryTopicHash(topic);
+        chunk->topic_len = static_cast<std::uint32_t>(topic.size());
         FrameHeader wire_header = header;
         if (wire_header.endpoint_hash == 0U) {
             wire_header.endpoint_hash = ComputeEndpointHash(topic);
@@ -1425,6 +1520,8 @@ public:
      * @param topic 目标主题名，不能为空。
      * @param handler 收包回调函数，不能为空。
      * @param dispatch_mode 期望的回调派发模式（`kEventLoop` / `kThreadPool` / `kInline`）。
+     * @warning `kInline` 回调直接在 `axon_shm_rx` 收包线程同步执行，严禁在其中执行耗时阻塞操作，
+     *          否则会拖慢整条通道并可能触发读端心跳超时回收；有阻塞需求请使用 `kEventLoop` 或 `kThreadPool`。
      * @return 成功返回唯一非零 `SubscriptionToken`；未运行返回 `kUnavailable`，入参非法返回
      *         `kInvalidArgument`，内存不足返回 `kBufferTooSmall`。
      * @note 在持有 `route_lock_` 写锁后二次检查 `running_`，彻底消除与并发 `Stop()` 之间的 TOCTOU
@@ -1444,10 +1541,14 @@ public:
 
         const SubscriptionToken token = next_token_.fetch_add(1U, std::memory_order_relaxed);
         const std::uint64_t hash = ComputeEndpointHash(topic);
+        const std::uint64_t hash2 = ComputeSecondaryTopicHash(topic);
+        const std::uint32_t tlen = static_cast<std::uint32_t>(topic.size());
         try {
             auto slot = std::make_shared<ShmSubscriptionSlot>();
             slot->token = token;
             slot->endpoint_hash = hash;
+            slot->topic_hash2 = hash2;
+            slot->topic_len = tlen;
             slot->handler = std::move(handler);
             slot->dispatch_mode = dispatch_mode;
             axon::osal::WriteLockGuard guard(route_lock_);
@@ -1568,6 +1669,7 @@ private:
      * 扇出 → 释放本循环持有的 1 份引用。
      */
     void PollLoop(const std::shared_ptr<ShmRegion>& region) noexcept {
+        ShmRxThreadGuard rx_guard(this);
         if (region == nullptr || region->ctrl == nullptr) {
             return;
         }
@@ -1835,6 +1937,10 @@ private:
             return loop_available;
         };
 
+        const ShmChunkHeader* fp_chunk = region->ChunkAtHandle(handle);
+        const std::uint64_t chunk_hash2 = fp_chunk->topic_hash2;
+        const std::uint32_t chunk_tlen = fp_chunk->topic_len;
+
         {
             axon::osal::ReadLockGuard guard(route_lock_);
             const auto it = hash_routes_.find(header.endpoint_hash);
@@ -1843,6 +1949,10 @@ private:
             }
             for (const auto& slot : it->second) {
                 if (slot == nullptr || !slot->active.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                if (chunk_tlen > 0U &&
+                    (slot->topic_len != chunk_tlen || slot->topic_hash2 != chunk_hash2)) {
                     continue;
                 }
                 if (is_async_slot(*slot)) {

@@ -15,7 +15,52 @@
 
 namespace axon::comm {
 
+namespace detail {
+
+/// @brief 独立于 CommRuntime 生命周期的指标采样聚合中心（供 CommMonitor weak_ptr 安全访问，杜绝裸 this 悬垂）。
+struct RuntimeSnapshotHub {
+    mutable axon::osal::Mutex mutex{};
+    std::vector<std::weak_ptr<ITransport>> transports{};
+    std::shared_ptr<RuntimeMetricsStore> metrics{};
+
+    [[nodiscard]] CommMetrics Snapshot() const noexcept {
+        CommMetrics out{};
+        axon::osal::LockGuard<axon::osal::Mutex> guard(mutex);
+        for (const auto& weak_tr : transports) {
+            if (auto tr = weak_tr.lock()) {
+                const CommMetrics m = tr->SnapshotMetrics();
+                out.tx_frames += m.tx_frames;
+                out.rx_frames += m.rx_frames;
+                out.tx_bytes += m.tx_bytes;
+                out.rx_bytes += m.rx_bytes;
+                out.dropped_frames += m.dropped_frames;
+            }
+        }
+        if (metrics != nullptr) {
+            out.serialize_errors = metrics->serialize_errors.load(std::memory_order_relaxed);
+            out.rpc_requests = metrics->rpc_requests.load(std::memory_order_relaxed);
+            out.rpc_timeouts = metrics->rpc_timeouts.load(std::memory_order_relaxed);
+            out.rpc_late_responses_dropped =
+                metrics->rpc_late_responses_dropped.load(std::memory_order_relaxed);
+            out.last_rpc_rtt_ns = metrics->last_rpc_rtt_ns.load(std::memory_order_relaxed);
+        }
+        return out;
+    }
+};
+
+}  // namespace detail
+
 namespace {
+
+/// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在共享 SHM 上 client_id 冲突）。
+std::atomic<std::uint32_t> g_process_rpc_client_seq{1U};
+
+[[nodiscard]] std::uint64_t AllocateProcessUniqueClientId() noexcept {
+    static const std::uint32_t kProcessSalt = static_cast<std::uint32_t>(
+        (axon::osal::CurrentPid() * 2654435761ULL) ^ (axon::osal::MonotonicNowNs() & 0xFFFFFFFFULL));
+    const std::uint32_t seq = g_process_rpc_client_seq.fetch_add(1U, std::memory_order_relaxed);
+    return (static_cast<std::uint64_t>(kProcessSalt) << 32U) | static_cast<std::uint64_t>(seq);
+}
 
 [[nodiscard]] std::string NormalizeTransportName(std::string_view name) {
     if (name.empty()) {
@@ -53,11 +98,14 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             event_loop_->Stop();
         }
         event_loop_.reset();
+        snapshot_hub_.reset();
         metrics_.reset();
     };
 
     try {
         metrics_ = std::make_shared<detail::RuntimeMetricsStore>();
+        snapshot_hub_ = std::make_shared<detail::RuntimeSnapshotHub>();
+        snapshot_hub_->metrics = metrics_;
         event_loop_ = std::make_shared<axon::io::EventLoop>();
         thread_pool_ = std::make_shared<axon::io::ThreadPool>();
         config_ = config;
@@ -133,6 +181,10 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         }
 
         try {
+            {
+                axon::osal::LockGuard<axon::osal::Mutex> hub_guard(snapshot_hub_->mutex);
+                snapshot_hub_->transports.push_back(shared_tr);
+            }
             transports_.emplace(std::move(key), std::move(shared_tr));
         } catch (const std::bad_alloc&) {
             shared_tr->Stop();
@@ -239,6 +291,10 @@ axon::core::Result<void> CommRuntime::AddTransport(
     }
 
     try {
+        if (snapshot_hub_ != nullptr) {
+            axon::osal::LockGuard<axon::osal::Mutex> hub_guard(snapshot_hub_->mutex);
+            snapshot_hub_->transports.push_back(shared_tr);
+        }
         transports_.emplace(std::move(key), std::move(shared_tr));
     } catch (const std::bad_alloc&) {
         shared_tr->Stop();
@@ -269,6 +325,7 @@ axon::core::Result<void> CommRuntime::SetTransportStateListener(
 
 void CommRuntime::Stop() noexcept {
     std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_to_stop{};
+    std::shared_ptr<detail::RuntimeSnapshotHub> hub_to_clear{};
     std::shared_ptr<axon::io::ThreadPool> pool_to_stop{};
     std::shared_ptr<axon::io::EventLoop> loop_to_stop{};
     bool should_stop_pool = false;
@@ -280,10 +337,16 @@ void CommRuntime::Stop() noexcept {
         running_ = false;
         transports_to_stop = std::move(transports_);
         transports_.clear();
+        hub_to_clear = std::move(snapshot_hub_);
         should_stop_pool = pool_started_;
         pool_started_ = false;
         pool_to_stop = std::move(thread_pool_);
         loop_to_stop = std::move(event_loop_);
+    }
+
+    if (hub_to_clear != nullptr) {
+        axon::osal::LockGuard<axon::osal::Mutex> hub_guard(hub_to_clear->mutex);
+        hub_to_clear->transports.clear();
     }
 
     // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁 Transport
@@ -486,27 +549,31 @@ axon::core::Result<RpcClient> CommRuntime::CreateRpcClient(const QosPolicy& qos)
             MakeCommError(axon::core::StatusCode::kNotFound));
     }
 
-    // 融合当前进程 PID 高 32 位与进程内单调递增序号，保证跨进程共享总线上响应通道不冲突
-    const std::uint64_t pid_part = (axon::osal::CurrentPid() & 0xFFFFFFFFULL) << 32U;
-    const std::uint64_t seq_part =
-        next_client_id_.fetch_add(1U, std::memory_order_relaxed) & 0xFFFFFFFFULL;
-    const std::uint64_t client_id = pid_part | seq_part;
+    // 使用进程级全局递增序号 + 进程启动随机盐值，确保同进程多 CommRuntime 与跨进程共享总线永不冲突
+    const std::uint64_t client_id = AllocateProcessUniqueClientId();
 
     return RpcClient::Create(transport, loop, std::move(metrics_ref), client_id, qos);
 }
 
 axon::core::Result<CommMonitor> CommRuntime::CreateMonitor() noexcept {
     std::shared_ptr<axon::io::EventLoop> loop{};
+    std::weak_ptr<detail::RuntimeSnapshotHub> weak_hub{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
-        if (!running_ || event_loop_ == nullptr) {
+        if (!running_ || event_loop_ == nullptr || snapshot_hub_ == nullptr) {
             return axon::core::Result<CommMonitor>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
         loop = event_loop_;
+        weak_hub = snapshot_hub_;
     }
 
-    CommMonitor monitor(loop, [this]() noexcept { return SnapshotMetrics(); });
+    CommMonitor monitor(loop, [weak_hub]() noexcept {
+        if (auto hub = weak_hub.lock()) {
+            return hub->Snapshot();
+        }
+        return CommMetrics{};
+    });
     return axon::core::Result<CommMonitor>::Ok(std::move(monitor));
 }
 
