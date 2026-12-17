@@ -116,4 +116,65 @@ axon::core::Result<void> DecodeFrameHeader(axon::core::ConstByteSpan src,
     return axon::core::Result<void>::Ok();
 }
 
+void EncodeE2EHeader(std::uint32_t data_id, std::uint32_t counter,
+                     axon::core::ConstByteSpan user_payload,
+                     axon::core::ByteSpan dst_12b) noexcept {
+    if (dst_12b.Size() < kE2EHeaderBytes || dst_12b.Data() == nullptr) {
+        return;
+    }
+    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(0U, 4U), data_id);
+    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(4U, 4U), counter);
+    std::uint32_t crc = axon::core::Crc32IeeeUpdate(
+        0U, axon::core::ConstByteSpan(dst_12b.Data(), 8U));
+    crc = axon::core::Crc32IeeeUpdate(crc, user_payload);
+    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(8U, 4U), crc);
+}
+
+E2ECheckStatus VerifyE2EPayload(const E2EConfig& cfg, std::uint16_t frame_flags,
+                                axon::core::ConstByteSpan wire_payload, E2ECheckState& state,
+                                axon::core::ConstByteSpan& out_user_payload) noexcept {
+    if (!cfg.enabled) {
+        out_user_payload = wire_payload;
+        return E2ECheckStatus::kOk;
+    }
+    if ((frame_flags & kFrameFlagE2EProtected) == 0U || wire_payload.Size() < kE2EHeaderBytes ||
+        wire_payload.Data() == nullptr) {
+        out_user_payload = {};
+        return E2ECheckStatus::kError;
+    }
+
+    const std::uint32_t rx_data_id =
+        axon::core::ReadLittleEndian32(wire_payload.Subspan(0U, 4U)).Value();
+    const std::uint32_t rx_counter =
+        axon::core::ReadLittleEndian32(wire_payload.Subspan(4U, 4U)).Value();
+    const std::uint32_t rx_crc =
+        axon::core::ReadLittleEndian32(wire_payload.Subspan(8U, 4U)).Value();
+    const axon::core::ConstByteSpan user_payload = wire_payload.Subspan(kE2EHeaderBytes);
+
+    std::uint32_t actual_crc = axon::core::Crc32IeeeUpdate(0U, wire_payload.First(8U));
+    actual_crc = axon::core::Crc32IeeeUpdate(actual_crc, user_payload);
+
+    if (rx_data_id != cfg.data_id || actual_crc != rx_crc) {
+        out_user_payload = {};
+        return E2ECheckStatus::kError;
+    }
+
+    out_user_payload = user_payload;
+    if (!state.initialized) {
+        state.initialized = true;
+        state.last_counter = rx_counter;
+        return E2ECheckStatus::kInitial;
+    }
+
+    const std::uint32_t delta = rx_counter - state.last_counter;
+    if (delta == 0U) {
+        return E2ECheckStatus::kRepeated;
+    }
+    state.last_counter = rx_counter;
+    if (delta > static_cast<std::uint32_t>(cfg.max_delta_counter)) {
+        return E2ECheckStatus::kWrongSequence;
+    }
+    return E2ECheckStatus::kOk;
+}
+
 }  // namespace axon::comm

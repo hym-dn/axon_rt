@@ -24,6 +24,9 @@ inline constexpr std::uint8_t kFrameVersion = 1U;
 /// @brief 固定通信帧头序列化后的字节长度。
 inline constexpr std::size_t kFrameHeaderSize = 40U;
 
+/// @brief E2E 端到端保护头字节长度：`[4B LE data_id | 4B LE counter | 4B LE crc32]`。
+inline constexpr std::size_t kE2EHeaderBytes = 12U;
+
 /// @brief 单帧默认最大载荷上限（16 MiB，防畸形长度字段引发内存风险）。
 inline constexpr std::uint32_t kMaxFramePayloadSize = 16U * 1024U * 1024U;
 
@@ -113,5 +116,25 @@ struct FrameView {
  */
 [[nodiscard]] axon::core::Result<void> DecodeFrameHeader(axon::core::ConstByteSpan src,
                                                          FrameHeader& out) noexcept;
+
+/// @brief 订阅端 E2E Alive Counter 状态（由 `CommRuntime::CreateSubscriber` 按订阅实例维护）。
+struct E2ECheckState {
+    std::uint32_t last_counter{0U};
+    bool initialized{false};
+};
+
+/**
+ * @brief 将 12 字节 E2E 保护头写入 `dst_12b`（CRC32 覆盖 `[data_id | counter | user_payload]`）。
+ */
+void EncodeE2EHeader(std::uint32_t data_id, std::uint32_t counter,
+                     axon::core::ConstByteSpan user_payload,
+                     axon::core::ByteSpan dst_12b) noexcept;
+
+/**
+ * @brief 校验带 E2E 保护头的线格式载荷，输出 `E2ECheckStatus` 并剥离 12 字节头得到纯业务载荷。
+ */
+[[nodiscard]] E2ECheckStatus VerifyE2EPayload(
+    const E2EConfig& cfg, std::uint16_t frame_flags, axon::core::ConstByteSpan wire_payload,
+    E2ECheckState& state, axon::core::ConstByteSpan& out_user_payload) noexcept;
 
 }  // namespace axon::comm

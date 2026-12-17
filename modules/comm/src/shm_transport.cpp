@@ -1178,6 +1178,13 @@ public:
     }
 
     /**
+     * @brief 查询后端实时链路状态（支持反映 `kReady` / `kDegraded` / `kStopped`）。
+     */
+    [[nodiscard]] EndpointState State() const noexcept override {
+        return state_.load(std::memory_order_acquire);
+    }
+
+    /**
      * @brief 注册或清除链路状态变更监听器（如 `kReady` / `kDegraded` / `kStopped`）。
      *
      * @param listener 状态变更回调；传入空函数表示取消监听。
@@ -1545,6 +1552,7 @@ private:
         std::uint32_t stall_spins = 0U;
         std::uint64_t stalled_seq = 0U;
         std::uint64_t stall_start_ns = 0U;
+        std::uint64_t last_degraded_writer_hb_ns = 0U;
         std::uint32_t hb_counter = 0U;
 
         while (running_.load(std::memory_order_acquire)) {
@@ -1553,6 +1561,13 @@ private:
             if (latest <= next_seq) {
                 stall_start_ns = 0U;
                 stall_spins = 0U;
+                if (state_.load(std::memory_order_acquire) == EndpointState::kDegraded) {
+                    const std::uint64_t wb_ns =
+                        region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
+                    if (wb_ns > last_degraded_writer_hb_ns) {
+                        NotifyState(EndpointState::kReady);
+                    }
+                }
                 // 先纯用户态短自旋（CpuRelax 不进内核，避免 RTOS sched_yield 抖动）
                 if (idle_spins < shm_cfg_.spin_iterations) {
                     ++idle_spins;
@@ -1630,6 +1645,8 @@ private:
                     ++next_seq;
                     stall_start_ns = 0U;
                     stall_spins = 0U;
+                    last_degraded_writer_hb_ns =
+                        region->ctrl->writer_heartbeat_ns.load(std::memory_order_acquire);
                     NotifyState(EndpointState::kDegraded);
                     continue;
                 }
@@ -1691,6 +1708,11 @@ private:
                 region->ReleaseChunk(handle);
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
+
+            // 收到有效帧：若此前处于降级态，自动自愈回升至 kReady
+            if (state_.load(std::memory_order_acquire) == EndpointState::kDegraded) {
+                NotifyState(EndpointState::kReady);
             }
 
             // 跳过内部心跳帧，按 endpoint_hash 零拷贝扇出给本地所有匹配订阅者
@@ -1833,6 +1855,7 @@ private:
      * 隔离用户异常。
      */
     void NotifyState(EndpointState state) noexcept {
+        state_.store(state, std::memory_order_release);
         TransportStateCallback cb{};
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(state_listener_mutex_);
@@ -1862,8 +1885,9 @@ private:
     std::uint64_t initial_read_seq_{0U};        ///< Start() 瞬间采样的起始读游标
     axon::osal::Thread rx_thread_{};            ///< 事件驱动后台收包线程（axon_shm_rx）
 
-    std::atomic<bool> running_{false};               ///< 运行状态标志
-    std::atomic<SubscriptionToken> next_token_{1U};  ///< 单调递增订阅句柄发号器
+    std::atomic<bool> running_{false};                           ///< 运行状态标志
+    std::atomic<EndpointState> state_{EndpointState::kStopped};  ///< 实时链路状态（支持 kDegraded 自愈）
+    std::atomic<SubscriptionToken> next_token_{1U};              ///< 单调递增订阅句柄发号器
     axon::osal::Mutex state_listener_mutex_{};       ///< 保护 state_listener_
     TransportStateCallback state_listener_{};        ///< 链路状态变更监听器
 

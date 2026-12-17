@@ -71,11 +71,13 @@ public:
     /// @brief 移动构造函数，转移借用槽位所有权。
     LoanedBuffer(LoanedBuffer&& other) noexcept
         : payload_(other.payload_),
+          prefix_bytes_(other.prefix_bytes_),
           slot_token_(other.slot_token_),
           owner_(std::move(other.owner_)),
           on_abort_(std::move(other.on_abort_)),
           valid_(other.valid_) {
         other.payload_ = {};
+        other.prefix_bytes_ = 0U;
         other.slot_token_ = 0U;
         other.on_abort_ = nullptr;
         other.valid_ = false;
@@ -86,11 +88,13 @@ public:
         if (this != &other) {
             Abort();
             payload_ = other.payload_;
+            prefix_bytes_ = other.prefix_bytes_;
             slot_token_ = other.slot_token_;
             owner_ = std::move(other.owner_);
             on_abort_ = std::move(other.on_abort_);
             valid_ = other.valid_;
             other.payload_ = {};
+            other.prefix_bytes_ = 0U;
             other.slot_token_ = 0U;
             other.on_abort_ = nullptr;
             other.valid_ = false;
@@ -125,9 +129,32 @@ public:
     void MarkCommitted() noexcept {
         on_abort_ = nullptr;
         payload_ = {};
+        prefix_bytes_ = 0U;
         slot_token_ = 0U;
         valid_ = false;
     }
+
+    /// @brief 在缓冲头部预留固定协议前缀（如 12B E2E 头），对外仅暴露后半段业务载荷视图。
+    void ReservePrefix(std::size_t bytes) noexcept {
+        if (bytes == 0U || bytes > payload_.Size()) {
+            return;
+        }
+        payload_ = payload_.Subspan(bytes);
+        prefix_bytes_ += bytes;
+    }
+
+    /// @brief 恢复此前预留的协议前缀区，使 `PayloadSpan()` 重新覆盖完整线格式缓冲区。
+    void RestorePrefix() noexcept {
+        if (prefix_bytes_ == 0U || payload_.Data() == nullptr) {
+            return;
+        }
+        payload_ = axon::core::ByteSpan(payload_.Data() - prefix_bytes_,
+                                        payload_.Size() + prefix_bytes_);
+        prefix_bytes_ = 0U;
+    }
+
+    /// @brief 查询当前已预留的协议前缀字节数。
+    [[nodiscard]] std::size_t PrefixBytes() const noexcept { return prefix_bytes_; }
 
     /// @brief 显式放弃本次借用并释放底层槽位（幂等）。
     void Abort() noexcept {
@@ -137,6 +164,7 @@ public:
             cb(slot_token_);
         }
         payload_ = {};
+        prefix_bytes_ = 0U;
         slot_token_ = 0U;
         owner_.reset();
         valid_ = false;
@@ -144,6 +172,7 @@ public:
 
 private:
     axon::core::ByteSpan payload_{};
+    std::size_t prefix_bytes_{0U};
     std::uint64_t slot_token_{0U};
     std::shared_ptr<void> owner_{};
     std::function<void(std::uint64_t)> on_abort_{};

@@ -167,6 +167,16 @@ public:
                                    err_cb = std::move(on_error),
                                    codec,
                                    metrics_ref](const FrameView& frame) noexcept {
+            if (frame.e2e_status != E2ECheckStatus::kOk &&
+                frame.e2e_status != E2ECheckStatus::kInitial) {
+                if (metrics_ref != nullptr) {
+                    metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
+                }
+                if (err_cb) {
+                    err_cb(MakeCommError(axon::core::StatusCode::kSerializationFailed));
+                }
+                return;
+            }
             T obj{};
             auto de = axon::serde::DeserializeFrom(frame.payload, obj, codec);
             if (!de.HasValue()) {

@@ -5,6 +5,7 @@
 
 #include <axon/comm/runtime.h>
 
+#include <axon/osal/clock.h>
 #include <axon/osal/process.h>
 
 #include <new>
@@ -386,7 +387,53 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
             MakeCommError(axon::core::StatusCode::kNotFound));
     }
 
-    auto sub_res = transport->Subscribe(topic, std::move(callback), qos.dispatch_mode);
+    MessageCallback effective_cb = std::move(callback);
+    if (qos.e2e.enabled || qos.lifespan_ms > 0U) {
+        struct SubQosState {
+            axon::osal::Mutex mutex{};
+            E2ECheckState e2e_state{};
+        };
+        std::shared_ptr<SubQosState> qos_state{};
+        try {
+            if (qos.e2e.enabled) {
+                qos_state = std::make_shared<SubQosState>();
+            }
+            const E2EConfig e2e_cfg = qos.e2e;
+            const std::uint64_t lifespan_ns =
+                static_cast<std::uint64_t>(qos.lifespan_ms) * 1000000ULL;
+            effective_cb = [user_cb = std::move(effective_cb), e2e_cfg, lifespan_ns,
+                            qos_state](const FrameView& frame) noexcept {
+                if (lifespan_ns > 0U && frame.header.timestamp_ns > 0U) {
+                    const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
+                    if (now_ns > frame.header.timestamp_ns &&
+                        (now_ns - frame.header.timestamp_ns) > lifespan_ns) {
+                        return;
+                    }
+                }
+                if (!e2e_cfg.enabled) {
+                    user_cb(frame);
+                    return;
+                }
+                axon::core::ConstByteSpan user_payload{};
+                E2ECheckStatus status = E2ECheckStatus::kError;
+                {
+                    axon::osal::LockGuard<axon::osal::Mutex> guard(qos_state->mutex);
+                    status = VerifyE2EPayload(e2e_cfg, frame.header.flags, frame.payload,
+                                              qos_state->e2e_state, user_payload);
+                }
+                FrameView checked_view{};
+                checked_view.header = frame.header;
+                checked_view.payload = user_payload;
+                checked_view.e2e_status = status;
+                user_cb(checked_view);
+            };
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<Subscriber>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
+    }
+
+    auto sub_res = transport->Subscribe(topic, std::move(effective_cb), qos.dispatch_mode);
     if (!sub_res.HasValue()) {
         return axon::core::Result<Subscriber>::Err(sub_res.Error());
     }

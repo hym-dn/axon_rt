@@ -1716,6 +1716,159 @@ void TestNoexceptStopAndUnregisterZeroAlloc() {
     AXON_EXPECT(cancelled_cnt.load(std::memory_order_acquire) == 2);
 }
 
+void TestE2EProtectionAndLifespanQos() {
+    // 1. 直接验证 E2E 全状态机：kInitial -> kOk -> kRepeated -> kWrongSequence -> kError
+    axon::comm::E2EConfig e2e_cfg{};
+    e2e_cfg.enabled = true;
+    e2e_cfg.data_id = 0x12345678U;
+    e2e_cfg.max_delta_counter = 2U;
+
+    axon::comm::E2ECheckState st{};
+    std::array<std::uint8_t, 20U> wire{};
+    for (std::size_t i = axon::comm::kE2EHeaderBytes; i < wire.size(); ++i) {
+        wire[i] = static_cast<std::uint8_t>(i);
+    }
+    const axon::core::ConstByteSpan raw_user(wire.data() + axon::comm::kE2EHeaderBytes,
+                                             wire.size() - axon::comm::kE2EHeaderBytes);
+    axon::core::ConstByteSpan out_user{};
+
+    // 首帧 -> kInitial
+    axon::comm::EncodeE2EHeader(e2e_cfg.data_id, 10U, raw_user,
+                                axon::core::ByteSpan(wire.data(), axon::comm::kE2EHeaderBytes));
+    AXON_EXPECT(axon::comm::VerifyE2EPayload(
+                    e2e_cfg, axon::comm::kFrameFlagE2EProtected,
+                    axon::core::ConstByteSpan(wire.data(), wire.size()), st, out_user) ==
+                axon::comm::E2ECheckStatus::kInitial);
+    AXON_EXPECT(out_user.Size() == raw_user.Size());
+
+    // 连续帧 (10 -> 11, delta=1 <= 2) -> kOk
+    axon::comm::EncodeE2EHeader(e2e_cfg.data_id, 11U, raw_user,
+                                axon::core::ByteSpan(wire.data(), axon::comm::kE2EHeaderBytes));
+    AXON_EXPECT(axon::comm::VerifyE2EPayload(
+                    e2e_cfg, axon::comm::kFrameFlagE2EProtected,
+                    axon::core::ConstByteSpan(wire.data(), wire.size()), st, out_user) ==
+                axon::comm::E2ECheckStatus::kOk);
+
+    // 重复帧 (11 -> 11, delta=0) -> kRepeated
+    AXON_EXPECT(axon::comm::VerifyE2EPayload(
+                    e2e_cfg, axon::comm::kFrameFlagE2EProtected,
+                    axon::core::ConstByteSpan(wire.data(), wire.size()), st, out_user) ==
+                axon::comm::E2ECheckStatus::kRepeated);
+
+    // 跳变超限 (11 -> 15, delta=4 > 2) -> kWrongSequence
+    axon::comm::EncodeE2EHeader(e2e_cfg.data_id, 15U, raw_user,
+                                axon::core::ByteSpan(wire.data(), axon::comm::kE2EHeaderBytes));
+    AXON_EXPECT(axon::comm::VerifyE2EPayload(
+                    e2e_cfg, axon::comm::kFrameFlagE2EProtected,
+                    axon::core::ConstByteSpan(wire.data(), wire.size()), st, out_user) ==
+                axon::comm::E2ECheckStatus::kWrongSequence);
+
+    // 比特翻转篡改 -> kError
+    wire[axon::comm::kE2EHeaderBytes] ^= 0x01U;
+    AXON_EXPECT(axon::comm::VerifyE2EPayload(
+                    e2e_cfg, axon::comm::kFrameFlagE2EProtected,
+                    axon::core::ConstByteSpan(wire.data(), wire.size()), st, out_user) ==
+                axon::comm::E2ECheckStatus::kError);
+
+    // 2. 端到端 Publisher / TypedPublisher / Subscriber E2E 透明加解包 + DataID 错配检测
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start().HasValue());
+
+    axon::comm::QosPolicy e2e_qos{};
+    e2e_qos.dispatch_mode = axon::comm::DispatchMode::kInline;
+    e2e_qos.e2e = e2e_cfg;
+
+    std::vector<axon::comm::E2ECheckStatus> rx_statuses{};
+    std::atomic<int> rx_valid_typed{0};
+    auto sub_ok = rt.CreateSubscriber(
+        "vehicle/e2e/brake",
+        [&rx_statuses](const axon::comm::FrameView& fv) {
+            rx_statuses.push_back(fv.e2e_status);
+            AXON_EXPECT(fv.payload.Size() > 0U);
+        },
+        e2e_qos);
+    AXON_EXPECT(sub_ok.HasValue());
+
+    // DataID 不匹配的订阅端应全部收到 kError
+    axon::comm::QosPolicy wrong_id_qos = e2e_qos;
+    wrong_id_qos.e2e.data_id = 0xDEADBEEFU;
+    int wrong_id_errors = 0;
+    auto sub_bad = rt.CreateSubscriber(
+        "vehicle/e2e/brake",
+        [&wrong_id_errors](const axon::comm::FrameView& fv) {
+            if (fv.e2e_status == axon::comm::E2ECheckStatus::kError) {
+                ++wrong_id_errors;
+            }
+        },
+        wrong_id_qos);
+    AXON_EXPECT(sub_bad.HasValue());
+
+    auto tsub = rt.CreateTypedSubscriber<FixedRpcPing>(
+        "vehicle/e2e/brake",
+        [&rx_valid_typed](const FixedRpcPing& p) {
+            if (p.payload == p.seq * 7U) {
+                rx_valid_typed.fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        e2e_qos);
+    AXON_EXPECT(tsub.HasValue());
+
+    auto tpub = rt.CreateTypedPublisher<FixedRpcPing>("vehicle/e2e/brake", e2e_qos);
+    AXON_EXPECT(tpub.HasValue());
+
+    AXON_EXPECT(tpub.Value().Publish(FixedRpcPing{1U, 7U}).HasValue());
+    AXON_EXPECT(tpub.Value().Publish(FixedRpcPing{2U, 14U}).HasValue());
+    AXON_EXPECT(tpub.Value().Publish(FixedRpcPing{3U, 21U}).HasValue());
+
+    AXON_EXPECT(rx_statuses.size() == 3U);
+    AXON_EXPECT(rx_statuses[0] == axon::comm::E2ECheckStatus::kInitial);
+    AXON_EXPECT(rx_statuses[1] == axon::comm::E2ECheckStatus::kOk);
+    AXON_EXPECT(rx_statuses[2] == axon::comm::E2ECheckStatus::kOk);
+    AXON_EXPECT(wrong_id_errors == 3);
+    AXON_EXPECT(rx_valid_typed.load(std::memory_order_acquire) == 3);
+
+    // 3. 验证 lifespan_ms 真实消费：EventLoop 被慢任务短暂堵住后，超期帧自动丢弃
+    axon::comm::QosPolicy slow_qos{};
+    slow_qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+    auto blocker_sub = rt.CreateSubscriber(
+        "vehicle/qos/blocker",
+        [](const axon::comm::FrameView&) { axon::osal::SleepFor(axon::osal::Milliseconds(45)); },
+        slow_qos);
+    AXON_EXPECT(blocker_sub.HasValue());
+
+    axon::comm::QosPolicy life_qos{};
+    life_qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+    life_qos.lifespan_ms = 15U;
+    std::atomic<int> life_rx{0};
+    auto life_sub = rt.CreateSubscriber(
+        "vehicle/qos/lifespan",
+        [&life_rx](const axon::comm::FrameView&) {
+            life_rx.fetch_add(1, std::memory_order_relaxed);
+        },
+        life_qos);
+    AXON_EXPECT(life_sub.HasValue());
+
+    auto blocker_pub = rt.CreatePublisher("vehicle/qos/blocker");
+    auto life_pub = rt.CreatePublisher("vehicle/qos/lifespan");
+    AXON_EXPECT(blocker_pub.HasValue() && life_pub.HasValue());
+
+    const std::uint8_t byte = 0x11U;
+    AXON_EXPECT(blocker_pub.Value().Publish(axon::core::ConstByteSpan(&byte, 1U)).HasValue());
+    // 紧随慢任务发出 1 帧，等到 EventLoop 轮到它时已经超过 15ms 有效期，应被自动丢弃
+    AXON_EXPECT(life_pub.Value().Publish(axon::core::ConstByteSpan(&byte, 1U)).HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(70));
+    AXON_EXPECT(life_rx.load(std::memory_order_acquire) == 0);
+
+    // 恢复畅通后再发 1 帧，未超期应正常送达
+    AXON_EXPECT(life_pub.Value().Publish(axon::core::ConstByteSpan(&byte, 1U)).HasValue());
+    for (int w = 0; w < 100 && life_rx.load(std::memory_order_acquire) < 1; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+    }
+    AXON_EXPECT(life_rx.load(std::memory_order_acquire) == 1);
+
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1735,6 +1888,7 @@ int main() {
     TestInProcStopDrainsQueuedTasksNoUaf();
     TestFullSizeZeroAllocHotPaths();
     TestNoexceptStopAndUnregisterZeroAlloc();
+    TestE2EProtectionAndLifespanQos();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");
