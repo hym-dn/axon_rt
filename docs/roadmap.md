@@ -7,14 +7,16 @@
 
 ## 1. 当前状态总览
 
-- **当前阶段**：**Phase 2 — 序列化与统一通信层（进行中：`axon::serde` 已完成 → 推进 `axon::comm`）**
+- **当前阶段**：**Phase 3 — SOA 服务框架层（`axon::comm` Phase 2.2a 已量产验收通过 → 推进 `axon::soa`）**
 - **最近完成**：
   - Phase 0 工程骨架、Conan 2 + CMake 构建体系、中文 Doxygen 编码规范（`docs/coding-standard.md`）及 Agent Skills 架构梳理完成。
   - **Phase 1 全部核心基础层落地**：`axon::base`、`axon::osal`、`axon::io` 均已完成洁净室设计文档、跨平台实现与单元测试。
-  - **Phase 2.1 `axon::serde` 落地**：完成 `docs/modules/serde.md`、零堆分配字节流、编译期结构体反射、SOME/IP 与 CompactBinary 双线格式及畸形报文安全测试（4/4 套件通过）。
+  - **Phase 2.1 `axon::serde` 落地**：完成 `docs/modules/serde.md`、零堆分配字节流、编译期结构体反射、SOME/IP 与 CompactBinary 双线格式及畸形报文安全测试。
+  - **Phase 2.2a `axon::comm` 落地并通过量产评审**：完成 `InProc`（3 档零堆 Slab）+ `SHM v5`（单字 64 位原子环槽 + 16 槽 Per-Reader 二值事件唤醒）+ 车规 E2E + `lifespan_ms` + 预分配定长 RPC 槽位池 + 回调线程安全停机，6/6 测试套件与多轮 Red-Team 审计全部通过。
+  - **Phase 3 `docs/modules/soa.md` 详细设计定稿**：完成洁净室架构与协议设计。
 - **当前聚焦**：
-  1. 撰写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 无锁环形队列后端）。
-  2. 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例。
+  1. 按 `docs/modules/soa.md` 实现 `modules/soa`（`ServiceDiscovery` / `ServiceSkeleton` / `ServiceProxy` / `ServiceFramework` / `Application`）与跨进程 SHM SOA 集成测试。
+  2. 落地 `tools/` 最小可用 IDL 代码生成器原型与 `examples/` 端到端示例。
 
 ---
 
@@ -29,8 +31,8 @@
 | **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md` | 已完成 | 已通过 | **已完成** |
-| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 进行中（`InProc` 已完成） | 已通过（`InProc`） | **进行中** |
-| **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（待写） | 未开始 | 未开始 | **规划中** |
+| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 已完成（`InProc` + `SHM v5`） | 已通过（单测 + 跨进程） | **已完成（2.2a）** |
+| **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md` | 进行中（设计定稿） | 待开始 | **进行中** |
 | **Phase 3** | `tools/`（IDL 与代码生成） | — | — | `docs/modules/idl-codegen.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/log` | `axon::log` | `axon::log` | `docs/modules/log.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/datacollect` | `axon::datacollect` | `axon::dc` | `docs/modules/datacollect.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -100,9 +102,9 @@
 #### 2.2 `axon::comm`（`modules/comm`）
 - [x] 输出设计文档 `docs/modules/comm.md`
 - [x] 定义统一 `SimpleAPI`（`Publisher` / `Subscriber` / `RpcClient` / `RpcServer` / `CommMonitor`）与可插拔 `ITransport` 接口（支持 `General` / `Direct` 双模式）
-- [ ] **Phase 2.2a（零三方依赖闭环）**：
-  1. [x] `InProc`（进程内直接路由，全平台回归测试）
-  2. [ ] `SHM`（基于 `axon::osal::SharedMemory` 的跨进程无锁环形队列零拷贝后端）
+- [x] **Phase 2.2a（零三方依赖闭环）**：
+  1. [x] `InProc`（进程内 3 档预分配 Slab 路由，全平台回归测试）
+  2. [x] `SHM`（基于 `axon::osal::SharedMemory` + `CrossProcessNotifier` 的 v5 跨进程无锁零拷贝后端）
 - [ ] **Phase 2.2b（跨主机网络与首个三方插件）**：
   1. 在 `axon::osal` 补齐跨平台 `Socket` 后落地原生 `TCP` 后端及连接式 `Client`/`Server`
   2. 通过 `conanfile.py` 的 `with_zmq` 开关落地可选 `ZeroMQ` 插件，验证三方后端按需加载机制
@@ -118,7 +120,7 @@
 
 **阶段目标**：提供面向服务开发的完整抽象与自动化代码生成能力。
 
-- [ ] 输出设计文档 `docs/modules/soa.md` 与 `docs/modules/idl-codegen.md`
+- [x] 输出设计文档 `docs/modules/soa.md`（`docs/modules/idl-codegen.md` 待 Step 2 补充）
 - [ ] 实现 `ServiceManager`（服务注册、发现、上下线通知与生命周期治理）
 - [ ] 实现 `Proxy` / `Skeleton` 基类，支持 Method（同步/异步）、Event、Field 语义
 - [ ] 实现应用框架（Execution Manifest 解析、状态机转换、优雅退出）
