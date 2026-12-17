@@ -206,6 +206,8 @@ public:
      * @param timeout 最大等待时长（单调时钟，须大于 0）。
      * @return 成功返回写入 `response_buffer` 的实际字节数；超时返回 `kTimeout`，
      *         响应缓冲不足返回 `kBufferTooSmall`，服务端返回错误时透传该 `ErrorCode`。
+     * @warning 禁止在 `CommRuntime` 的 `EventLoop` 回调线程内调用同步 RPC（会阻塞响应与超时定时器
+     *          导致永久死锁）；检测到自调用将立即返回 `kInvalidArgument`，请改用 `AsyncCall`。
      */
     [[nodiscard]] axon::core::Result<std::size_t> Call(std::string_view service,
                                                        std::string_view method,
@@ -239,11 +241,17 @@ public:
      * @param req 请求对象。
      * @param timeout 最大等待时长。
      * @return 成功返回反序列化后的 `Resp` 对象；失败返回对应 `ErrorCode`。
+     * @warning 禁止在 `CommRuntime` 的 `EventLoop` 回调线程内调用同步 RPC；检测到自调用将立即
+     *          返回 `kInvalidArgument`，请改用 `TypedAsyncCall`。
      */
     template <typename Req, typename Resp>
     [[nodiscard]] axon::core::Result<Resp> TypedCall(std::string_view service,
                                                      std::string_view method, const Req& req,
                                                      axon::osal::Milliseconds timeout) noexcept {
+        if (IsInEventLoopThread()) {
+            return axon::core::Result<Resp>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
         if (!IsReady()) {
             return axon::core::Result<Resp>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
@@ -452,6 +460,7 @@ private:
         std::shared_ptr<detail::RuntimeMetricsStore> metrics, std::uint64_t client_id,
         const QosPolicy& qos) noexcept;
 
+    [[nodiscard]] bool IsInEventLoopThread() const noexcept;
     static void RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcept;
 
     explicit RpcClient(std::shared_ptr<Impl> impl) noexcept;

@@ -61,6 +61,13 @@ public:
     [[nodiscard]] bool IsRunning() const noexcept;
 
     /**
+     * @brief 查询当前调用线程是否正是本事件循环的执行线程。
+     *
+     * @return 若在 `EventLoop` 回调线程内调用返回 `true`，否则返回 `false`（无锁、线程安全）。
+     */
+    [[nodiscard]] bool IsInLoopThread() const noexcept;
+
+    /**
      * @brief 跨线程投递一个即时执行的异步任务并立即唤醒循环线程。
      *
      * @param task 待执行回调，不能为空。

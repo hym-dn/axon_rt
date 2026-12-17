@@ -5,6 +5,22 @@
 
 namespace axon::io {
 
+namespace {
+
+thread_local const EventLoop* g_current_event_loop = nullptr;
+
+struct CurrentLoopGuard {
+    const EventLoop* prev{nullptr};
+
+    explicit CurrentLoopGuard(const EventLoop* self) noexcept : prev(g_current_event_loop) {
+        g_current_event_loop = self;
+    }
+
+    ~CurrentLoopGuard() noexcept { g_current_event_loop = prev; }
+};
+
+}  // namespace
+
 EventLoop::~EventLoop() noexcept {
     Stop();
 }
@@ -46,7 +62,7 @@ void EventLoop::Stop() noexcept {
     cv_.NotifyAll();
 
     // 防止在回调线程内部自调用 Stop() 触发自汇合死锁
-    if (worker_.IsCurrentThread()) {
+    if (IsInLoopThread() || worker_.IsCurrentThread()) {
         return;
     }
 
@@ -66,6 +82,8 @@ bool EventLoop::IsRunning() const noexcept {
     axon::osal::LockGuard<axon::osal::Mutex> guard(mutex_);
     return running_ && !stop_requested_;
 }
+
+bool EventLoop::IsInLoopThread() const noexcept { return g_current_event_loop == this; }
 
 axon::core::Result<void> EventLoop::Post(Task task) noexcept {
     using axon::core::ErrorDomain;
@@ -188,6 +206,8 @@ axon::core::Result<void> EventLoop::CancelTimer(TimerHandle handle) noexcept {
 }
 
 void EventLoop::RunLoop() noexcept {
+    CurrentLoopGuard loop_guard(this);
+
     std::vector<Task> ready_tasks;
     try {
         ready_tasks.reserve(32U);

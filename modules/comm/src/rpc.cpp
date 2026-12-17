@@ -782,6 +782,11 @@ axon::core::Result<std::size_t> RpcClient::Call(std::string_view service, std::s
                                                 axon::core::ConstByteSpan request,
                                                 axon::core::ByteSpan response_buffer,
                                                 axon::osal::Milliseconds timeout) noexcept {
+    if (IsInEventLoopThread()) {
+        return axon::core::Result<std::size_t>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
     struct SyncWaitState {
         axon::osal::Mutex mutex{};
         axon::osal::ConditionVariable cv{};
@@ -922,6 +927,14 @@ void RpcClient::RecordSerializeError() noexcept {
     if (impl_ != nullptr && impl_->metrics != nullptr) {
         impl_->metrics->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
     }
+}
+
+bool RpcClient::IsInEventLoopThread() const noexcept {
+    if (impl_ == nullptr) {
+        return false;
+    }
+    auto loop = impl_->loop.lock();
+    return loop != nullptr && loop->IsInLoopThread();
 }
 
 void RpcClient::RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcept {

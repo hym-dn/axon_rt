@@ -1375,6 +1375,89 @@ void TestShmMultiWriterContentionAndZeroChunkLeak() {
     writer->Stop();
 }
 
+void TestRpcSyncCallRejectedInEventLoopThread() {
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start().HasValue());
+
+    auto srv_res = rt.CreateRpcServer("loop_guard_svc");
+    AXON_EXPECT(srv_res.HasValue());
+    auto srv = std::move(srv_res.Value());
+    AXON_EXPECT(srv.RegisterMethod("echo",
+                                   [](axon::comm::RpcContext& ctx) {
+                                       (void)ctx.Reply(ctx.RequestPayload());
+                                   })
+                    .HasValue());
+
+    auto cli_res = rt.CreateRpcClient();
+    AXON_EXPECT(cli_res.HasValue());
+    auto cli = std::move(cli_res.Value());
+
+    std::atomic<bool> in_loop_checked{false};
+    std::atomic<bool> call_rejected{false};
+    std::atomic<bool> typed_call_rejected{false};
+    std::atomic<bool> async_ok{false};
+
+    axon::comm::QosPolicy sub_qos{};
+    sub_qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
+    auto sub_res = rt.CreateSubscriber(
+        "trigger/sync_rpc_in_loop",
+        [&cli, &in_loop_checked, &call_rejected, &typed_call_rejected,
+         &async_ok](const axon::comm::FrameView&) {
+            std::array<std::uint8_t, 4U> req{1U, 2U, 3U, 4U};
+            std::array<std::uint8_t, 16U> resp{};
+            auto r1 = cli.Call("loop_guard_svc", "echo",
+                               axon::core::ConstByteSpan(req.data(), req.size()),
+                               axon::core::ByteSpan(resp.data(), resp.size()),
+                               axon::osal::Milliseconds(1000));
+            if (!r1.HasValue() && r1.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                call_rejected.store(true, std::memory_order_release);
+            }
+
+            auto r2 = cli.TypedCall<FixedRpcPing, FixedRpcPing>(
+                "loop_guard_svc", "echo", FixedRpcPing{11U, 22U}, axon::osal::Milliseconds(1000));
+            if (!r2.HasValue() && r2.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                typed_call_rejected.store(true, std::memory_order_release);
+            }
+
+            // 异步 RPC 在 EventLoop 线程内必须依然正常可用
+            auto r3 = cli.AsyncCall(
+                "loop_guard_svc", "echo", axon::core::ConstByteSpan(req.data(), req.size()),
+                axon::osal::Milliseconds(500),
+                [&async_ok](axon::core::Result<axon::core::ConstByteSpan> ar) {
+                    if (ar.HasValue() && ar.Value().Size() == 4U) {
+                        async_ok.store(true, std::memory_order_release);
+                    }
+                });
+            AXON_EXPECT(r3.HasValue());
+            in_loop_checked.store(true, std::memory_order_release);
+        },
+        sub_qos);
+    AXON_EXPECT(sub_res.HasValue());
+
+    auto pub_res = rt.CreatePublisher("trigger/sync_rpc_in_loop");
+    AXON_EXPECT(pub_res.HasValue());
+    const std::uint8_t ping = 1U;
+    AXON_EXPECT(pub_res.Value().Publish(axon::core::ConstByteSpan(&ping, 1U)).HasValue());
+
+    for (int w = 0; w < 200 && !async_ok.load(std::memory_order_acquire); ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(in_loop_checked.load(std::memory_order_acquire));
+    AXON_EXPECT(call_rejected.load(std::memory_order_acquire));
+    AXON_EXPECT(typed_call_rejected.load(std::memory_order_acquire));
+    AXON_EXPECT(async_ok.load(std::memory_order_acquire));
+
+    // 主线程（非 EventLoop 线程）正常同步调用仍成功
+    auto ok_typed = cli.TypedCall<FixedRpcPing, FixedRpcPing>(
+        "loop_guard_svc", "echo", FixedRpcPing{33U, 44U}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(ok_typed.HasValue() && ok_typed.Value().seq == 33U &&
+                ok_typed.Value().payload == 44U);
+
+    cli.Stop();
+    srv.Stop();
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1390,6 +1473,7 @@ int main() {
     TestShmPerReaderBroadcastWakeupAndReclaim();
     TestRpcFixedSlotPoolZeroAllocAndAbaSafety();
     TestShmMultiWriterContentionAndZeroChunkLeak();
+    TestRpcSyncCallRejectedInEventLoopThread();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");
