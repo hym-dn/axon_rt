@@ -1216,6 +1216,165 @@ void TestRpcFixedSlotPoolZeroAllocAndAbaSafety() {
     rt.Stop();
 }
 
+void TestShmMultiWriterContentionAndZeroChunkLeak() {
+    const std::string chan =
+        "axon_ut_shm_mw_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
+
+    // 刻意使用极小环（8 槽）+ 有限 Chunk 池（24 块），最大化多写者同槽套圈碰撞概率
+    axon::comm::ShmTransportConfig cfg{};
+    cfg.channel_name = chan;
+    cfg.slot_count = 8U;
+    cfg.max_payload_bytes = 256U;
+    cfg.slab_tiers = {{256U, 24U}};
+    cfg.unlink_on_stop = true;
+
+    axon::comm::TransportCreateContext w_ctx{};
+    w_ctx.shm_config = &cfg;
+    auto writer_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, w_ctx);
+    AXON_EXPECT(writer_res.HasValue());
+    auto writer = std::move(writer_res.Value());
+    AXON_EXPECT(writer->Start().HasValue());
+
+    axon::comm::ShmTransportConfig r_cfg = cfg;
+    r_cfg.unlink_on_stop = false;
+
+    constexpr int kNumReaders = 2;
+    std::array<std::shared_ptr<axon::comm::ITransport>, kNumReaders> readers{};
+    std::array<std::atomic<std::uint64_t>, kNumReaders> rx_ok{};
+    std::atomic<std::uint64_t> rx_corrupt{0U};
+
+    for (int i = 0; i < kNumReaders; ++i) {
+        rx_ok[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
+        axon::comm::TransportCreateContext r_ctx{};
+        r_ctx.shm_config = &r_cfg;
+        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
+        AXON_EXPECT(r_res.HasValue());
+        readers[static_cast<std::size_t>(i)] = std::move(r_res.Value());
+        AXON_EXPECT(readers[static_cast<std::size_t>(i)]->Start().HasValue());
+
+        auto sub = readers[static_cast<std::size_t>(i)]->Subscribe(
+            "vehicle/shm/mw_stress",
+            [&rx_ok, &rx_corrupt, i](const axon::comm::FrameView& frame) noexcept {
+                if (frame.payload.Size() != 64U) {
+                    rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
+                    return;
+                }
+                std::uint32_t wid = 0U;
+                std::uint32_t seq = 0U;
+                std::uint32_t csum = 0U;
+                std::memcpy(&wid, frame.payload.Data(), 4U);
+                std::memcpy(&seq, frame.payload.Data() + 4U, 4U);
+                std::memcpy(&csum, frame.payload.Data() + 8U, 4U);
+                const std::uint32_t expected_csum = (wid ^ seq ^ 0xA5A55A5AU);
+                if (csum != expected_csum) {
+                    rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
+                    return;
+                }
+                // 校验填充字节一致性（抓跨帧撕裂或已释放复用脏数据）
+                const std::uint8_t fill = static_cast<std::uint8_t>((wid + seq) & 0xFFU);
+                for (std::size_t k = 12U; k < 64U; ++k) {
+                    if (frame.payload.Data()[k] != fill) {
+                        rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                rx_ok[static_cast<std::size_t>(i)].fetch_add(1U, std::memory_order_relaxed);
+            },
+            axon::comm::DispatchMode::kInline);
+        AXON_EXPECT(sub.HasValue());
+    }
+
+    // 6 个写线程并发狂轰 2000 帧/线程 = 12000 帧（1500 次整环套圈）
+    constexpr int kNumWriters = 6;
+    constexpr std::uint32_t kFramesPerWriter = 2000U;
+    std::array<axon::osal::Thread, kNumWriters> writer_threads{};
+    std::atomic<bool> go{false};
+    std::atomic<std::uint64_t> published_ok{0U};
+
+    for (int w = 0; w < kNumWriters; ++w) {
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "shm_mw_" + std::to_string(w);
+        AXON_EXPECT(
+            writer_threads[static_cast<std::size_t>(w)]
+                .Start(tcfg,
+                       [&writer, &go, &published_ok, w, kFramesPerWriter]() {
+                           while (!go.load(std::memory_order_acquire)) {
+                               axon::osal::CpuRelax();
+                           }
+                           std::array<std::uint8_t, 64U> buf{};
+                           const std::uint32_t wid = static_cast<std::uint32_t>(w + 1);
+                           for (std::uint32_t seq = 0U; seq < kFramesPerWriter; ++seq) {
+                               const std::uint32_t csum = (wid ^ seq ^ 0xA5A55A5AU);
+                               std::memcpy(buf.data(), &wid, 4U);
+                               std::memcpy(buf.data() + 4U, &seq, 4U);
+                               std::memcpy(buf.data() + 8U, &csum, 4U);
+                               buf.fill(static_cast<std::uint8_t>((wid + seq) & 0xFFU));
+                               std::memcpy(buf.data(), &wid, 4U);
+                               std::memcpy(buf.data() + 4U, &seq, 4U);
+                               std::memcpy(buf.data() + 8U, &csum, 4U);
+
+                               axon::comm::FrameHeader hdr{};
+                               hdr.magic = axon::comm::kFrameMagic;
+                               hdr.version = axon::comm::kFrameVersion;
+                               hdr.type = axon::comm::FrameType::kPublish;
+                               hdr.endpoint_hash =
+                                   axon::comm::ComputeEndpointHash("vehicle/shm/mw_stress");
+                               hdr.correlation_id =
+                                   (static_cast<std::uint64_t>(wid) << 32U) | seq;
+                               hdr.timestamp_ns = axon::osal::MonotonicNowNs();
+                               hdr.payload_size = static_cast<std::uint32_t>(buf.size());
+                               hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
+
+                               auto r = writer->Publish(
+                                   "vehicle/shm/mw_stress", hdr,
+                                   axon::core::ConstByteSpan(buf.data(), buf.size()));
+                               if (r.HasValue()) {
+                                   published_ok.fetch_add(1U, std::memory_order_relaxed);
+                               }
+                           }
+                       })
+                .HasValue());
+    }
+
+    go.store(true, std::memory_order_release);
+    for (int w = 0; w < kNumWriters; ++w) {
+        writer_threads[static_cast<std::size_t>(w)].Join();
+    }
+
+    // 等待读端消化完尾部帧
+    axon::osal::SleepFor(axon::osal::Milliseconds(30));
+
+    AXON_EXPECT(published_ok.load(std::memory_order_acquire) > 0U);
+    AXON_EXPECT(rx_corrupt.load(std::memory_order_acquire) == 0U);
+    for (int i = 0; i < kNumReaders; ++i) {
+        AXON_EXPECT(rx_ok[static_cast<std::size_t>(i)].load(std::memory_order_acquire) > 0U);
+    }
+
+    // 关键零泄漏校验：总池 24 块 - 环槽当前常驻 8 块 = 16 块空闲 Chunk 必须全部可借出！
+    // 若多写者套圈提交期间泄漏了哪怕 1 块 Chunk，这里第 16 次 Loan 就会报 kBufferTooSmall！
+    std::vector<axon::comm::LoanedBuffer> borrowed{};
+    borrowed.reserve(16U);
+    for (std::size_t i = 0U; i < 16U; ++i) {
+        auto loan = writer->LoanSendBuffer(64U);
+        AXON_EXPECT(loan.HasValue());
+        if (loan.HasValue()) {
+            borrowed.push_back(std::move(loan.Value()));
+        }
+    }
+    AXON_EXPECT(borrowed.size() == 16U);
+    // 第 17 次应恰好池满（8 块在环槽 + 16 块被借出 = 24 块）
+    auto extra_loan = writer->LoanSendBuffer(64U);
+    AXON_EXPECT(!extra_loan.HasValue());
+    for (auto& b : borrowed) {
+        b.Abort();
+    }
+
+    for (int i = 0; i < kNumReaders; ++i) {
+        readers[static_cast<std::size_t>(i)]->Stop();
+    }
+    writer->Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1230,6 +1389,7 @@ int main() {
     TestShmZeroAllocAndStalledSlotRecovery();
     TestShmPerReaderBroadcastWakeupAndReclaim();
     TestRpcFixedSlotPoolZeroAllocAndAbaSafety();
+    TestShmMultiWriterContentionAndZeroChunkLeak();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

@@ -45,10 +45,10 @@
  *  +=============================================================================================+
  *  | 2. ShmRingEntry[ring_count] (起点 0x0580，每项 16B，总大小 AlignUp64(ring_count * 16B))      |
  *  +---------------------------------------------------------------------------------------------+
- *  | [0] { seq(8B) | chunk_handle(4B) | rsv(4B) }  [1] { seq | chunk_handle | rsv }  ... [R-1]   |
+ *  | [0] { packed(8B) | rsv(8B) }  [1] { packed(8B) | rsv(8B) }  ... [R-1]                       |
  *  |                                                                                             |
- *  |     chunk_handle (uint32_t): [ bit 31..24: tier_id ] | [ bit 23..0: chunk_idx ]             |
- *  |     seq (atomic<uint64_t>) : 奇数 = 写端正在写入索引, 偶数 = 已发布可读                        |
+ *  |     packed (atomic<uint64_t>): [ 高 36b: lap(单调圈次, 0=空) | 低 28b: chunk_handle ]       |
+ *  |     chunk_handle (28b)       : [ bit 27..24: tier_id ] | [ bit 23..0: chunk_idx ]           |
  *  +=============================================================================================+
  *  | 3. Tier 0..N-1 分级 Slab 池 (起点 = tiers[t].chunks_offset，默认 256B / 4KB / max_payload)   |
  *  +---------------------------------------------------------------------------------------------+
@@ -103,7 +103,7 @@ namespace {
 // 协议常量与编译期硬件能力校验
 // -------------------------------------------------------------------------------------------------
 constexpr std::uint32_t kShmMagic = 0x4158534DU;  // "AXSM"，用于校验共享内存段是否已被本协议初始化
-constexpr std::uint32_t kShmVersion = 4U;  // v4: 多档分级 Slab + Per-Reader 二值唤醒 + seq_cst
+constexpr std::uint32_t kShmVersion = 5U;  // v5: 单字 64 位原子环槽发布 + Per-Reader 二值唤醒 + seq_cst
 constexpr std::size_t kCacheLineBytes =
     axon::core::kCacheLineSize;  // 通常为 64B，用于避免跨核伪共享
 constexpr std::size_t kMaxShmTotalBytes =
@@ -163,6 +163,25 @@ static_assert(std::atomic<std::uint32_t>::is_always_lock_free,
 
 [[nodiscard]] constexpr std::uint32_t UnpackChunkIdx(std::uint32_t handle) noexcept {
     return handle & 0x00FFFFFFU;
+}
+
+// 3) RingEntry (64 位单字原子环槽) = [高 36 位: 单调圈次 lap (0=空槽)] | [低 28 位: chunk_handle]
+//    作用：把发布序号与句柄合并为单条硬件无锁 64 位原子 CAS，彻底消除多写者并发改写
+//    chunk_handle 的数据竞争、旧句柄覆盖与 Chunk 泄漏。
+constexpr std::uint32_t kRingHandleBits = 28U;
+constexpr std::uint64_t kRingHandleMask = (1ULL << kRingHandleBits) - 1ULL;
+static_assert(kMaxSlabTiers <= 15U, "Compact ring handle reserves 4 bits for tier_id");
+[[nodiscard]] constexpr std::uint64_t PackRingEntry(std::uint64_t lap,
+                                                    std::uint32_t handle) noexcept {
+    return (lap << kRingHandleBits) | (static_cast<std::uint64_t>(handle) & kRingHandleMask);
+}
+
+[[nodiscard]] constexpr std::uint64_t UnpackRingLap(std::uint64_t packed) noexcept {
+    return packed >> kRingHandleBits;
+}
+
+[[nodiscard]] constexpr std::uint32_t UnpackRingHandle(std::uint64_t packed) noexcept {
+    return static_cast<std::uint32_t>(packed & kRingHandleMask);
 }
 
 /// @brief 单个分级 Slab 档位元数据（独立占 1 条 64B 缓存行，消除不同档位间的伪共享）。
@@ -238,11 +257,10 @@ static_assert(sizeof(ShmControlBlock) == 1408U, "ShmControlBlock must be 1408 by
 static_assert(std::is_standard_layout_v<ShmControlBlock>,
               "ShmControlBlock must remain standard-layout for cross-process mapping");
 
-/// @brief 共享内存环形索引槽位（16 字节，只传 32 位 `chunk_handle`，不存业务载荷）。
+/// @brief 共享内存环形索引槽位（16 字节，单字 64 位原子同时承载单调圈次与 28 位 Chunk 句柄）。
 struct ShmRingEntry {
-    std::atomic<std::uint64_t> seq;  ///< 奇数=正在写入索引, 偶数=已发布可读
-    std::uint32_t chunk_handle;      ///< 高 8 位=tier_id，低 24 位=chunk_idx
-    std::uint32_t reserved;
+    std::atomic<std::uint64_t> packed;  ///< 高 36 位=lap(0=空槽), 低 28 位=chunk_handle
+    std::uint64_t reserved;             ///< 预留对齐至 16B
 };
 static_assert(sizeof(ShmRingEntry) == 16U, "ShmRingEntry must be 16 bytes");
 static_assert(std::is_standard_layout_v<ShmRingEntry>, "ShmRingEntry must remain standard-layout");
@@ -815,24 +833,6 @@ void ShmDispatchNode::Execute() noexcept {
     }
 }
 
-/// @brief 单调推进环槽序号至奇数 `target_odd`（防多写者并发套圈导致序号倒退）。
-/// @note Seqlock 协议约定：
-///       - 第 `ticket` 帧对应的“正在写入”状态为奇数 `2 * ticket + 1`；
-///       - “已发布可读”状态为偶数 `2 * ticket + 2`；
-///       - 在多写者并发场景下，若本写者领号后被 OS 调度暂停了整整一圈，导致该槽位已被更新的写者
-///         推进到 `cur >= target_odd`，本函数返回 `false`，写端直接放弃发布并回滚
-///         Chunk，绝不覆盖新帧。
-[[nodiscard]] bool AdvanceRingSeqToOdd(ShmRingEntry* entry, std::uint64_t target_odd) noexcept {
-    std::uint64_t cur = entry->seq.load(std::memory_order_acquire);
-    while (cur < target_odd) {
-        if (entry->seq.compare_exchange_weak(cur, target_odd, std::memory_order_acq_rel,
-                                             std::memory_order_acquire)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /**
  * @brief 量产级共享内存端到端零拷贝传输后端（多档分级 Slab MemPool + 内核唤醒）。
  */
@@ -996,10 +996,9 @@ public:
                 rs.heartbeat_ns.store(0U, std::memory_order_relaxed);
             }
 
-            // 初始化环形索引槽：seq=0（偶数，尚无数据）、chunk_handle=无效
+            // 初始化环形索引槽：packed=0（lap=0 表示空槽，尚无数据）
             for (std::uint32_t i = 0U; i < ring_count; ++i) {
-                region->ring_base[i].seq.store(0U, std::memory_order_relaxed);
-                region->ring_base[i].chunk_handle = kInvalidChunkHandle;
+                region->ring_base[i].packed.store(0U, std::memory_order_relaxed);
                 region->ring_base[i].reserved = 0U;
             }
 
@@ -1296,33 +1295,40 @@ public:
             region_ref->ctrl->write_seq.fetch_add(1U, std::memory_order_seq_cst);
         ShmRingEntry* ring = region_ref->RingAt(ticket);
 
-        // 3. Seqlock 写前加锁：将 ring->seq 单调推进到奇数 2*ticket+1，通知所有读端“此槽正在更新”
-        std::uint64_t expected_odd = 2U * ticket + 1U;
-        if (!AdvanceRingSeqToOdd(ring, expected_odd)) {
+        // 3. 单字 64 位原子 CAS 发布 (target_lap, handle)：
+        //    - 成功时将圈次与 Chunk 句柄不可分割地发布（seq_cst 与读端分支 C 休眠前双检构成全序），
+        //      且仅本次 CAS 胜出者独占获得被顶替的 prev 句柄释放权，彻底消除多写者覆盖、泄漏与 UB；
+        //    - 若本写者被抢占超过整整一圈导致 cur_lap >= target_lap，绝不修改环槽，直接 Abort
+        //    回滚。
+        const std::uint64_t target_lap =
+            (ticket / static_cast<std::uint64_t>(region_ref->ring_count)) + 1U;
+        const std::uint64_t desired = PackRingEntry(target_lap, handle);
+
+        std::uint64_t prev = ring->packed.load(std::memory_order_acquire);
+        bool published = false;
+        while (UnpackRingLap(prev) < target_lap) {
+            if (ring->packed.compare_exchange_weak(prev, desired, std::memory_order_seq_cst,
+                                                   std::memory_order_acquire)) {
+                published = true;
+                break;
+            }
+        }
+        if (!published) {
             buffer.Abort();
             counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
             return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kTimeout));
         }
 
-        // 4. 记下将被顶替的旧句柄，写入新句柄，再 CAS 将 seq 推进到偶数 2*ticket+2 完成原子发布
-        //    （seq_cst 与读端分支 C 休眠前双检构成全序；若期间被更快写者抢占则回滚本次 Chunk）
-        const std::uint32_t old_handle = ring->chunk_handle;
-        ring->chunk_handle = handle;
-        if (!ring->seq.compare_exchange_strong(expected_odd, 2U * ticket + 2U,
-                                               std::memory_order_seq_cst,
-                                               std::memory_order_acquire)) {
-            buffer.Abort();
-            counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-            return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kTimeout));
-        }
-
-        // 5. 提交成功：Chunk 的初始 1 份引用正式移交给环形槽位，取消 LoanedBuffer 的自动回滚
+        // 4. 提交成功：Chunk 的初始 1 份引用正式移交给环形槽位，取消 LoanedBuffer 的自动回滚
         const std::size_t bytes = buffer.Size();
         buffer.MarkCommitted();
 
-        // 6. 释放被覆盖的旧槽位引用：若已无慢读者引用 old_handle，它会在这里立即归还 Slab 池
-        if (old_handle != kInvalidChunkHandle) {
-            region_ref->ReleaseChunk(old_handle);
+        // 5. 独占释放被覆盖的旧槽位引用：若已无慢读者引用 old_handle，它会在这里立即归还 Slab 池
+        if (UnpackRingLap(prev) > 0U) {
+            const std::uint32_t old_handle = UnpackRingHandle(prev);
+            if (region_ref->IsValidHandle(old_handle)) {
+                region_ref->ReleaseChunk(old_handle);
+            }
         }
 
         region_ref->ctrl->writer_heartbeat_ns.store(axon::osal::MonotonicNowNs(),
@@ -1502,11 +1508,12 @@ private:
      * 空载 CPU）；
      *       - 分支 B（慢读者套圈）：`latest > next_seq + ring_count` 时快进游标并累计
      * `dropped_frames`；
-     *       - 分支 C（槽位未就绪/写端卡死）：`seq1 < expected_done` 时 `CpuRelax()` 自旋 /
-     * `seq_cst` 登记等待， 超过 `stalled_ring_timeout_ms` 跳过并通知 `kDegraded`；
-     *       - 分支 D（读前已被覆盖）：`seq1 > expected_done` 时放弃旧帧并递增游标；
-     *       - 分支 E（就绪可读）：`TryAddRef(handle)` + 二次校验 `ring->seq == seq1` 双保险锁住
-     * Chunk → 解码校验 40B 帧头 → 调用 `DispatchChunkZeroCopy` 扇出 → 释放本循环持有的 1 份引用。
+     *       - 分支 C（槽位未就绪/写端卡死）：`lap1 < expected_lap` 时 `CpuRelax()` 自旋 /
+     * `seq_cst` 登记等待，超过 `stalled_ring_timeout_ms` 跳过并通知 `kDegraded`；
+     *       - 分支 D（读前已被覆盖）：`lap1 > expected_lap` 时放弃旧帧并递增游标；
+     *       - 分支 E（就绪可读）：从 `raw1` 原子解出 `handle` → `TryAddRef(handle)` + 二次校验
+     * `ring->packed == raw1` 双保险锁住 Chunk → 解码校验 40B 帧头 → 调用 `DispatchChunkZeroCopy`
+     * 扇出 → 释放本循环持有的 1 份引用。
      */
     void PollLoop(const std::shared_ptr<ShmRegion>& region) noexcept {
         if (region == nullptr || region->ctrl == nullptr ||
@@ -1593,13 +1600,14 @@ private:
             }
 
             ShmRingEntry* ring = region->RingAt(next_seq);
-            const std::uint64_t expected_done =
-                2U * next_seq + 2U;  // 第 next_seq 帧已发布可读的偶数标志
-            const std::uint64_t seq1 = ring->seq.load(std::memory_order_acquire);
+            const std::uint64_t expected_lap =
+                (next_seq / static_cast<std::uint64_t>(region->ring_count)) + 1U;
+            const std::uint64_t raw1 = ring->packed.load(std::memory_order_acquire);
+            const std::uint64_t lap1 = UnpackRingLap(raw1);
 
-            // 分支 C：写端已领号（write_seq > next_seq），但尚未将本槽位推进到 expected_done
-            // （可能写端正在写，或写进程在持奇数状态时意外崩溃）
-            if (seq1 < expected_done) {
+            // 分支 C：写端已领号（write_seq > next_seq），但尚未将本槽位推进到 expected_lap
+            // （可能写端正在提交，或写进程在领号后意外崩溃）
+            if (lap1 < expected_lap) {
                 // 短自旋阶段纯用户态 CpuRelax，不调用时钟系统调用
                 if (stall_spins < shm_cfg_.spin_iterations) {
                     ++stall_spins;
@@ -1620,13 +1628,13 @@ private:
                     NotifyState(EndpointState::kDegraded);
                     continue;
                 }
-                // 分支 C 同样走 seq_cst 休眠登记，写端一提交 ring->seq 即可毫秒内精确唤醒，不再盲睡
-                // 1ms
+                // 分支 C 同样走 seq_cst 休眠登记，写端一提交 ring->packed 即可毫秒内精确唤醒
                 if (owns_slot()) {
                     my_slot.waiting.store(1U, std::memory_order_seq_cst);
                     my_slot.heartbeat_ns.store(now_ns, std::memory_order_relaxed);
                     if (running_.load(std::memory_order_seq_cst) &&
-                        ring->seq.load(std::memory_order_seq_cst) < expected_done) {
+                        UnpackRingLap(ring->packed.load(std::memory_order_seq_cst)) <
+                            expected_lap) {
                         (void)my_notifier.WaitFor(axon::osal::Milliseconds(1));
                     }
                     if (owns_slot()) {
@@ -1641,25 +1649,25 @@ private:
             stall_start_ns = 0U;
             stall_spins = 0U;
 
-            // 分支 D：本槽位已被更新一圈的帧覆盖（seq1 > expected_done），放弃旧帧并推进游标
-            if (seq1 > expected_done) {
+            // 分支 D：本槽位已被更新一圈的帧覆盖（lap1 > expected_lap），放弃旧帧并推进游标
+            if (lap1 > expected_lap) {
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                 ++next_seq;
                 continue;
             }
 
-            // 分支 E：seq1 == expected_done，执行 Seqlock + 跨进程引用计数双保险锁定 Chunk：
-            // 1) 读出 handle 并尝试 TryAddRef（+1），防止该 Chunk 刚巧被回收；
-            // 2) 再次校验 ring->seq == seq1：如果读 handle 期间写端刚好套圈改写了该槽位，
-            //    说明我们可能抓到了“新帧或旧帧的混合态”，立刻释放引用并放弃本帧。
-            const std::uint32_t handle = ring->chunk_handle;
+            // 分支 E：lap1 == expected_lap，执行单字原子校验 + 跨进程引用计数双保险锁定 Chunk：
+            // 1) 从 raw1 原子解出 handle 并尝试 TryAddRef（+1），防止该 Chunk 刚巧被回收；
+            // 2) 再次校验 ring->packed == raw1：如果 TryAddRef 期间写端刚好套圈改写并复用了同一
+            //    Chunk，立刻释放引用并放弃本帧，保证绝不读到错误帧或已回收内存。
+            const std::uint32_t handle = UnpackRingHandle(raw1);
             if (!region->TryAddRef(handle)) {
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                 ++next_seq;
                 continue;
             }
-            
-            if (ring->seq.load(std::memory_order_acquire) != seq1) {
+
+            if (ring->packed.load(std::memory_order_acquire) != raw1) {
                 region->ReleaseChunk(handle);
                 counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
                 ++next_seq;
