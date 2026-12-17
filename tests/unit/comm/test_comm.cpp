@@ -1537,6 +1537,142 @@ void TestInProcStopDrainsQueuedTasksNoUaf() {
     loop.Stop();
 }
 
+void TestFullSizeZeroAllocHotPaths() {
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 1U;
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start(cfg).HasValue());
+
+    // 1. TypedPublisher on InProcTransport 热路径零堆分配（覆盖 LoanSendBuffer -> SerializeTo -> Commit）
+    std::atomic<std::uint32_t> typed_rx{0U};
+    axon::comm::QosPolicy tp_qos{};
+    tp_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto tsub_res = rt.CreateTypedSubscriber<FixedRpcPing>(
+        "vehicle/inproc/typed_zero_alloc",
+        [&typed_rx](const FixedRpcPing& v) noexcept {
+            if (v.payload == v.seq * 3U) {
+                typed_rx.fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        tp_qos);
+    AXON_EXPECT(tsub_res.HasValue());
+    auto tpub_res = rt.CreateTypedPublisher<FixedRpcPing>("vehicle/inproc/typed_zero_alloc");
+    AXON_EXPECT(tpub_res.HasValue());
+
+    // 预热
+    AXON_EXPECT(tpub_res.Value().Publish(FixedRpcPing{1U, 3U}).HasValue());
+    for (int w = 0; w < 200 && typed_rx.load(std::memory_order_acquire) < 1U; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+    }
+    AXON_EXPECT(typed_rx.load(std::memory_order_acquire) == 1U);
+
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+        AXON_EXPECT(tpub_res.Value().Publish(FixedRpcPing{i, i * 3U}).HasValue());
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    for (int w = 0; w < 200 && typed_rx.load(std::memory_order_acquire) < 33U; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+    }
+    AXON_EXPECT(typed_rx.load(std::memory_order_acquire) == 33U);
+
+    // 2. >4 KiB 大包（16 KiB + 128 KiB）在 InProcTransport 异步扇出下全尺寸零堆分配
+    std::atomic<std::uint32_t> large_rx{0U};
+    auto lsub_res = rt.CreateSubscriber(
+        "vehicle/inproc/large_zero_alloc",
+        [&large_rx](const axon::comm::FrameView& frame) noexcept {
+            if (frame.payload.Size() == 16384U || frame.payload.Size() == 131072U) {
+                large_rx.fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        tp_qos);
+    AXON_EXPECT(lsub_res.HasValue());
+    auto lpub_res = rt.CreatePublisher("vehicle/inproc/large_zero_alloc");
+    AXON_EXPECT(lpub_res.HasValue());
+
+    std::vector<std::uint8_t> buf_16k(16384U, 0x42U);
+    std::vector<std::uint8_t> buf_128k(131072U, 0x24U);
+
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (int i = 0; i < 8; ++i) {
+        AXON_EXPECT(
+            lpub_res.Value()
+                .Publish(axon::core::ConstByteSpan(buf_16k.data(), buf_16k.size()))
+                .HasValue());
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto loan = lpub_res.Value().Loan(buf_128k.size());
+        AXON_EXPECT(loan.HasValue());
+        if (loan.HasValue()) {
+            std::memcpy(loan.Value().PayloadSpan().Data(), buf_128k.data(), buf_128k.size());
+            AXON_EXPECT(lpub_res.Value().Commit(std::move(loan.Value())).HasValue());
+        }
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    for (int w = 0; w < 200 && large_rx.load(std::memory_order_acquire) < 10U; ++w) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(2));
+    }
+    AXON_EXPECT(large_rx.load(std::memory_order_acquire) == 10U);
+
+    // 3. >4 KiB（16 KiB）大载荷 RPC Call 在 kInline 下零堆分配（走 LoanSendBuffer + CommitSendBuffer）
+    axon::comm::QosPolicy inline_qos{};
+    inline_qos.dispatch_mode = axon::comm::DispatchMode::kInline;
+    auto srv_res = rt.CreateRpcServer("large_rpc_zero_alloc", inline_qos);
+    AXON_EXPECT(srv_res.HasValue());
+    auto srv = std::move(srv_res.Value());
+    AXON_EXPECT(srv.RegisterMethod("echo_len",
+                                   [](axon::comm::RpcContext& ctx) {
+                                       const std::uint32_t sz =
+                                           static_cast<std::uint32_t>(ctx.RequestPayload().Size());
+                                       (void)ctx.Reply(axon::core::ConstByteSpan(
+                                           reinterpret_cast<const std::uint8_t*>(&sz), sizeof(sz)));
+                                   })
+                    .HasValue());
+    auto cli_res = rt.CreateRpcClient(inline_qos);
+    AXON_EXPECT(cli_res.HasValue());
+    auto cli = std::move(cli_res.Value());
+
+    std::array<std::uint8_t, 8U> rpc_resp{};
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (int i = 0; i < 10; ++i) {
+        auto r = cli.Call("large_rpc_zero_alloc", "echo_len",
+                          axon::core::ConstByteSpan(buf_16k.data(), buf_16k.size()),
+                          axon::core::ByteSpan(rpc_resp.data(), rpc_resp.size()),
+                          axon::osal::Milliseconds(200));
+        AXON_EXPECT(r.HasValue() && r.Value() == 4U);
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    // 4. 验证单主题 64 订阅上限：第 65 个订阅返回 kBufferTooSmall（热路径无 overflow_slots 堆分配）
+    std::vector<axon::comm::Subscriber> cap_subs{};
+    cap_subs.reserve(64U);
+    for (int i = 0; i < 64; ++i) {
+        auto s = rt.CreateSubscriber(
+            "vehicle/inproc/cap_topic", [](const axon::comm::FrameView&) noexcept {}, inline_qos);
+        AXON_EXPECT(s.HasValue());
+        if (s.HasValue()) {
+            cap_subs.push_back(std::move(s.Value()));
+        }
+    }
+    auto s65 = rt.CreateSubscriber(
+        "vehicle/inproc/cap_topic", [](const axon::comm::FrameView&) noexcept {}, inline_qos);
+    AXON_EXPECT(!s65.HasValue());
+    AXON_EXPECT(s65.Error().code == axon::core::StatusCode::kBufferTooSmall);
+
+    cap_subs.clear();
+    cli.Stop();
+    srv.Stop();
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1554,6 +1690,7 @@ int main() {
     TestShmMultiWriterContentionAndZeroChunkLeak();
     TestRpcSyncCallRejectedInEventLoopThread();
     TestInProcStopDrainsQueuedTasksNoUaf();
+    TestFullSizeZeroAllocHotPaths();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

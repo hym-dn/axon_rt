@@ -1408,7 +1408,12 @@ public:
                 return axon::core::Result<SubscriptionToken>::Err(
                     MakeCommError(axon::core::StatusCode::kUnavailable));
             }
-            hash_routes_[hash].push_back(slot);
+            auto& route_vec = hash_routes_[hash];
+            if (route_vec.size() >= kMaxInlineMatchedSlots) {
+                return axon::core::Result<SubscriptionToken>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
+            route_vec.push_back(slot);
             token_index_[token] = std::move(slot);
         } catch (const std::bad_alloc&) {
             return axon::core::Result<SubscriptionToken>::Err(
@@ -1717,7 +1722,6 @@ private:
                                const FrameHeader& header) noexcept {
         axon::core::StaticVector<std::shared_ptr<ShmSubscriptionSlot>, kMaxInlineMatchedSlots>
             inline_slots{};
-        std::vector<std::shared_ptr<ShmSubscriptionSlot>> overflow_slots{};
         std::uint32_t async_count = 0U;
 
         const bool pool_available = (pool_ != nullptr && pool_->IsRunning());
@@ -1747,20 +1751,11 @@ private:
                 if (is_async_slot(*slot)) {
                     ++async_count;
                 }
-                if (!inline_slots.Full()) {
-                    (void)inline_slots.PushBack(slot);
-                } else {
-                    try {
-                        overflow_slots.push_back(slot);
-                    } catch (...) {
-                        counters_->dropped_frames.fetch_add(1U, std::memory_order_relaxed);
-                        return;
-                    }
-                }
+                (void)inline_slots.PushBack(slot);
             }
         }
 
-        if (inline_slots.Empty() && overflow_slots.empty()) {
+        if (inline_slots.Empty()) {
             return;
         }
 
@@ -1812,9 +1807,6 @@ private:
 
         for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
             dispatch_one(inline_slots[i]);
-        }
-        for (const auto& slot : overflow_slots) {
-            dispatch_one(slot);
         }
     }
 

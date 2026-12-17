@@ -605,20 +605,47 @@ RpcClient::~RpcClient() noexcept {
     Stop();
 }
 
-axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::string_view method,
-                                              axon::core::ConstByteSpan request,
-                                              axon::osal::Milliseconds timeout,
-                                              RpcResponseCallback callback) noexcept {
+axon::core::Result<LoanedBuffer> RpcClient::LoanRequestBuffer(
+    std::size_t user_payload_size, std::size_t& out_payload_offset) noexcept {
+    out_payload_offset = 0U;
     if (impl_ == nullptr) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    auto transport = impl_->transport.lock();
+    if (transport == nullptr) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    const bool is_direct = (transport->AsDirectRpc() != nullptr);
+    const std::size_t prefix = is_direct ? 0U : kReplyClientIdBytes;
+    if (user_payload_size > (kMaxFramePayloadSize - prefix)) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+    out_payload_offset = prefix;
+    return transport->LoanSendBuffer(prefix + user_payload_size);
+}
+
+axon::core::Result<void> RpcClient::AsyncCallLoaned(std::string_view service,
+                                                    std::string_view method, LoanedBuffer&& loaned,
+                                                    std::size_t payload_offset,
+                                                    axon::osal::Milliseconds timeout,
+                                                    RpcResponseCallback callback) noexcept {
+    if (impl_ == nullptr) {
+        loaned.Abort();
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     auto transport = impl_->transport.lock();
     auto loop = impl_->loop.lock();
     if (transport == nullptr || loop == nullptr) {
+        loaned.Abort();
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (service.empty() || method.empty() || timeout.count() <= 0 || !callback ||
-        request.Size() > (kMaxFramePayloadSize - kReplyClientIdBytes)) {
+        !loaned.Valid() || loaned.Size() < payload_offset ||
+        loaned.Size() > kMaxFramePayloadSize) {
+        loaned.Abort();
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
@@ -627,6 +654,7 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
             if (impl_->state != EndpointState::kReady) {
+                loaned.Abort();
                 return axon::core::Result<void>::Err(
                     MakeCommError(axon::core::StatusCode::kUnavailable));
             }
@@ -634,7 +662,17 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
         if (impl_->metrics != nullptr) {
             impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
         }
-        return direct->AsyncCall(service, method, request, timeout, std::move(callback));
+        auto res = direct->AsyncCall(service, method,
+                                     loaned.ConstPayloadSpan().Subspan(payload_offset), timeout,
+                                     std::move(callback));
+        loaned.Abort();
+        return res;
+    }
+
+    if (payload_offset < kReplyClientIdBytes) {
+        loaned.Abort();
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
 
     std::array<char, kStackReqTopicBytes> req_topic_stack{};
@@ -642,47 +680,30 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
     const std::string_view req_topic =
         FormatRpcRequestTopicToStack(service, method, req_topic_stack, req_topic_overflow);
     if (req_topic.empty()) {
+        loaned.Abort();
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
 
-    // 先在锁外拼装线格式请求载荷：[8B LE client_id][user request]，避免失败时回滚槽位
-    const std::size_t wire_size = kReplyClientIdBytes + request.Size();
-    constexpr std::size_t kStackWireBytes = 4096U + kReplyClientIdBytes;
-    std::array<std::uint8_t, kStackWireBytes> stack_buf{};
-    std::vector<std::uint8_t> heap_buf{};
-    std::uint8_t* wire_ptr = nullptr;
-
-    if (wire_size <= kStackWireBytes) {
-        wire_ptr = stack_buf.data();
-    } else {
-        try {
-            heap_buf.resize(wire_size);
-            wire_ptr = heap_buf.data();
-        } catch (const std::bad_alloc&) {
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-        }
-    }
-
-    (void)axon::core::WriteLittleEndian64(axon::core::ByteSpan(wire_ptr, kReplyClientIdBytes),
+    // 原地写入 8B LE client_id 前缀（载荷区已直接序列化或写入到 loaned 后半段，零额外拷贝）
+    (void)axon::core::WriteLittleEndian64(loaned.PayloadSpan().First(kReplyClientIdBytes),
                                           impl_->client_id);
-    if (!request.Empty()) {
-        std::memcpy(wire_ptr + kReplyClientIdBytes, request.Data(), request.Size());
-    }
 
+    const std::size_t wire_size = loaned.Size();
     const std::uint64_t start_ns = axon::osal::MonotonicNowNs();
     std::uint64_t correlation_id = 0U;
 
-    // Step 1: 先占预分配槽位再 Publish（防同步/极快回包在 Publish 返回前到达），
-    //         此时尚未挂超时定时器，彻底杜绝“定时器抢先触发回调后 Publish 又同步报错”的竞态。
+    // Step 1: 先占预分配槽位再 Commit（防同步/极快回包在 Commit 返回前到达），
+    //         此时尚未挂超时定时器，彻底杜绝“定时器抢先触发回调后 Commit 又同步报错”的竞态。
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
         if (impl_->state != EndpointState::kReady) {
+            loaned.Abort();
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
         if (!impl_->AllocateSlotLocked(std::move(callback), start_ns, correlation_id)) {
+            loaned.Abort();
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
         }
@@ -703,12 +724,9 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
         impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
     }
 
-    // Step 2: 发布请求帧
-    auto pub_res =
-        transport->Publish(req_topic, header, axon::core::ConstByteSpan(wire_ptr, wire_size));
+    // Step 2: 零拷贝提交请求帧
+    auto pub_res = transport->CommitSendBuffer(req_topic, header, std::move(loaned));
     if (!pub_res.HasValue()) {
-        // 同步发送失败：尝试回收自己占用的槽位；若已被 Stop()/回包摘走则回调已在途，返回 Ok
-        // 维持“要么同步报错且永不回调，要么同步 Ok 且有且仅有一次回调”的不变量。
         Impl::PendingCall abandoned{};
         bool reclaimed = false;
         {
@@ -721,7 +739,7 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
         return axon::core::Result<void>::Ok();
     }
 
-    // Step 3: 若在 Publish 期间同步/快速回包已完成结算，直接免挂定时器返回
+    // Step 3: 若在 Commit 期间同步/快速回包已完成结算，直接免挂定时器返回
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
         if (impl_->FindActiveSlotLocked(correlation_id) == nullptr) {
@@ -776,6 +794,52 @@ axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::str
     }
 
     return axon::core::Result<void>::Ok();
+}
+
+axon::core::Result<void> RpcClient::AsyncCall(std::string_view service, std::string_view method,
+                                              axon::core::ConstByteSpan request,
+                                              axon::osal::Milliseconds timeout,
+                                              RpcResponseCallback callback) noexcept {
+    if (impl_ == nullptr) {
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    auto transport = impl_->transport.lock();
+    auto loop = impl_->loop.lock();
+    if (transport == nullptr || loop == nullptr) {
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    if (service.empty() || method.empty() || timeout.count() <= 0 || !callback ||
+        request.Size() > (kMaxFramePayloadSize - kReplyClientIdBytes)) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    if (IDirectRpcTransport* direct = transport->AsDirectRpc(); direct != nullptr) {
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
+            if (impl_->state != EndpointState::kReady) {
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kUnavailable));
+            }
+        }
+        if (impl_->metrics != nullptr) {
+            impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
+        }
+        return direct->AsyncCall(service, method, request, timeout, std::move(callback));
+    }
+
+    // 借用传输层预分配缓冲并直接写入载荷，消除 >4KB heap_buf 分配与中间拷贝
+    std::size_t payload_offset = 0U;
+    auto loan_res = LoanRequestBuffer(request.Size(), payload_offset);
+    if (!loan_res.HasValue()) {
+        return axon::core::Result<void>::Err(loan_res.Error());
+    }
+    LoanedBuffer loaned = std::move(loan_res.Value());
+    if (!request.Empty()) {
+        std::memcpy(loaned.PayloadSpan().Data() + payload_offset, request.Data(), request.Size());
+    }
+    return AsyncCallLoaned(service, method, std::move(loaned), payload_offset, timeout,
+                           std::move(callback));
 }
 
 axon::core::Result<std::size_t> RpcClient::Call(std::string_view service, std::string_view method,

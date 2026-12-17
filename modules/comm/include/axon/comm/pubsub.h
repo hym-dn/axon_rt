@@ -163,8 +163,8 @@ private:
  * @brief 基于 `axon::serde` 的强类型发布者模板封装。
  *
  * @tparam T 支持 `axon::serde` 序列化的 C++ 类型（标量、标准容器或带反射结构体）。
- * @note 载荷不超过 4096 字节时直接在栈缓冲完成零堆序列化；超过时自动受控扩容并捕获
- * `std::bad_alloc`。
+ * @note 通过底层传输后端两阶段零拷贝（`Loan` → 原地 `SerializeTo` → `Commit`）发送；
+ *       在 `InProc` / `SHM` 后端下全尺寸走预分配 Slab 池，实现热路径零堆分配与零额外拷贝。
  */
 template <typename T>
 class TypedPublisher : private axon::core::NonCopyable {

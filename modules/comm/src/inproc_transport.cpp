@@ -39,16 +39,21 @@ namespace axon::comm {
 
 namespace {
 
-/// 预分配异步帧池容量（启动时一次性分配，热路径零堆分配）。
-constexpr std::size_t kFramePoolCapacity = 256U;
-
-/// 预分配帧池单槽内联载荷上限（4 KiB，覆盖绝大多数控制/状态/RPC 帧）。
-constexpr std::size_t kSlabPayloadBytes = 4096U;
+/// 进程内分级预分配 Slab 池配置（启动时一次性连续分配，彻底消除热路径堆分配与 vector 回退）。
+constexpr std::size_t kInProcTierCount = 3U;
+constexpr std::size_t kTier0Capacity = 256U;
+constexpr std::size_t kTier0MaxBytes = 4096U;
+constexpr std::size_t kTier1Capacity = 32U;
+constexpr std::size_t kTier1MaxBytes = 65536U;
+constexpr std::size_t kTier2Capacity = 4U;
+constexpr std::size_t kTier2MaxBytes = 1024U * 1024U;
+constexpr std::size_t kTotalFrameSlots = kTier0Capacity + kTier1Capacity + kTier2Capacity;
+constexpr std::size_t kInProcMaxPayloadBytes = kTier2MaxBytes;
 
 /// 预分配异步派发节点池容量（支持多订阅者并发扇出）。
 constexpr std::size_t kDispatchPoolCapacity = 512U;
 
-/// 单次 `Publish()` 栈上零分配槽位快照容量上限。
+/// 单主题进程内最大订阅者上限（热路径栈上 StaticVector 快照，零堆分配）。
 constexpr std::size_t kMaxInlineMatchedSlots = 64U;
 
 /// 侵入式空闲链表哨兵索引。
@@ -129,21 +134,26 @@ struct AsyncPools;
  */
 struct FrameSlot {
     FrameHeader header{};
+    std::uint8_t* data{nullptr};
+    std::size_t capacity{0U};
     std::size_t payload_size{0U};
-    std::array<std::uint8_t, kSlabPayloadBytes> inline_data{};
-    std::vector<std::uint8_t> overflow_data{};
     std::atomic<std::uint32_t> ref_count{0U};
+    std::uint32_t tier_id{0U};
     std::uint32_t pool_index{0U};
     std::uint32_t next_free{kInvalidPoolIndex};
 
+    [[nodiscard]] axon::core::ByteSpan WritableSpan(std::size_t req_size) noexcept {
+        if (req_size == 0U || data == nullptr) {
+            return axon::core::ByteSpan{};
+        }
+        return axon::core::ByteSpan(data, req_size);
+    }
+
     [[nodiscard]] axon::core::ConstByteSpan PayloadSpan() const noexcept {
-        if (payload_size == 0U) {
+        if (payload_size == 0U || data == nullptr) {
             return axon::core::ConstByteSpan{};
         }
-        if (payload_size <= kSlabPayloadBytes) {
-            return axon::core::ConstByteSpan(inline_data.data(), payload_size);
-        }
-        return axon::core::ConstByteSpan(overflow_data.data(), payload_size);
+        return axon::core::ConstByteSpan(data, payload_size);
     }
 };
 
@@ -173,14 +183,49 @@ thread_local const AsyncPools* g_active_inproc_pool = nullptr;
  * 保证 `Stop()` 后绝不会对已入队任务产生 UAF。
  */
 struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
-    AsyncPools() noexcept {
-        for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kFramePoolCapacity); ++i) {
-            frame_slots[i].pool_index = i;
-            frame_slots[i].next_free =
-                (i + 1U < static_cast<std::uint32_t>(kFramePoolCapacity)) ? (i + 1U)
-                                                                           : kInvalidPoolIndex;
+    struct SlabTier {
+        axon::osal::Mutex mutex{};
+        std::uint32_t free_head{kInvalidPoolIndex};
+        std::size_t max_bytes{0U};
+    };
+
+    AsyncPools() = default;
+
+    /// @brief 启动期一次性预分配全部 3 档 Slab 载荷缓冲与空闲链表（运行期零堆分配）。
+    [[nodiscard]] bool Init() noexcept {
+        constexpr std::size_t kTotalArenaBytes = kTier0Capacity * kTier0MaxBytes +
+                                                 kTier1Capacity * kTier1MaxBytes +
+                                                 kTier2Capacity * kTier2MaxBytes;
+        try {
+            arena.resize(kTotalArenaBytes);
+        } catch (...) {
+            return false;
         }
-        frame_free_head = 0U;
+
+        const std::array<std::size_t, kInProcTierCount> counts{kTier0Capacity, kTier1Capacity,
+                                                               kTier2Capacity};
+        const std::array<std::size_t, kInProcTierCount> sizes{kTier0MaxBytes, kTier1MaxBytes,
+                                                              kTier2MaxBytes};
+
+        std::uint8_t* cursor = arena.data();
+        std::uint32_t global_idx = 0U;
+        for (std::uint32_t t = 0U; t < static_cast<std::uint32_t>(kInProcTierCount); ++t) {
+            tiers[t].max_bytes = sizes[t];
+            tiers[t].free_head = global_idx;
+            for (std::size_t i = 0U; i < counts[t]; ++i) {
+                FrameSlot& slot = frame_slots[global_idx];
+                slot.data = cursor;
+                slot.capacity = sizes[t];
+                slot.payload_size = 0U;
+                slot.tier_id = t;
+                slot.pool_index = global_idx;
+                slot.ref_count.store(0U, std::memory_order_relaxed);
+                slot.next_free =
+                    (i + 1U < counts[t]) ? (global_idx + 1U) : kInvalidPoolIndex;
+                cursor += sizes[t];
+                ++global_idx;
+            }
+        }
 
         for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kDispatchPoolCapacity); ++i) {
             dispatch_nodes[i].pool_index = i;
@@ -189,43 +234,65 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
                                                                               : kInvalidPoolIndex;
         }
         dispatch_free_head = 0U;
+        return true;
+    }
+
+    [[nodiscard]] static std::uint32_t SelectTier(std::size_t payload_size) noexcept {
+        if (payload_size <= kTier0MaxBytes) {
+            return 0U;
+        }
+        if (payload_size <= kTier1MaxBytes) {
+            return 1U;
+        }
+        if (payload_size <= kTier2MaxBytes) {
+            return 2U;
+        }
+        return kInvalidPoolIndex;
+    }
+
+    /// @brief 从匹配档位借用一个空白 `FrameSlot`（用于两阶段零拷贝 `LoanSendBuffer`）。
+    [[nodiscard]] FrameSlot* AcquireEmptyFrame(std::size_t payload_size,
+                                               std::uint32_t initial_refs) noexcept {
+        const std::uint32_t start_tier = SelectTier(payload_size);
+        if (start_tier == kInvalidPoolIndex) {
+            return nullptr;
+        }
+        // 优先命中最小匹配档位；若本档暂满则允许向上借用更大预分配档位（零堆分配）
+        for (std::uint32_t t = start_tier; t < static_cast<std::uint32_t>(kInProcTierCount); ++t) {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(tiers[t].mutex);
+            if (tiers[t].free_head == kInvalidPoolIndex) {
+                continue;
+            }
+            const std::uint32_t idx = tiers[t].free_head;
+            FrameSlot* slot = &frame_slots[idx];
+            tiers[t].free_head = slot->next_free;
+            slot->next_free = kInvalidPoolIndex;
+            slot->payload_size = payload_size;
+            slot->ref_count.store(initial_refs, std::memory_order_release);
+            return slot;
+        }
+        return nullptr;
     }
 
     [[nodiscard]] FrameSlot* AcquireFrame(const FrameHeader& header,
                                           axon::core::ConstByteSpan payload,
                                           std::uint32_t initial_refs) noexcept {
-        FrameSlot* slot = nullptr;
-        {
-            axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
-            if (frame_free_head == kInvalidPoolIndex) {
-                return nullptr;
-            }
-            const std::uint32_t idx = frame_free_head;
-            slot = &frame_slots[idx];
-            frame_free_head = slot->next_free;
-            slot->next_free = kInvalidPoolIndex;
+        FrameSlot* slot = AcquireEmptyFrame(payload.Size(), initial_refs);
+        if (slot == nullptr) {
+            return nullptr;
         }
-
         slot->header = header;
-        slot->payload_size = payload.Size();
-        if (payload.Size() <= kSlabPayloadBytes) {
-            if (!payload.Empty()) {
-                std::memcpy(slot->inline_data.data(), payload.Data(), payload.Size());
-            }
-        } else {
-            // 超过 4 KiB 常规槽位上限的超大帧走受控回退缓冲
-            try {
-                slot->overflow_data.assign(payload.Data(), payload.Data() + payload.Size());
-            } catch (...) {
-                slot->overflow_data.clear();
-                slot->payload_size = 0U;
-                ReturnFrameToFreeList(slot);
-                return nullptr;
-            }
+        if (!payload.Empty()) {
+            std::memcpy(slot->data, payload.Data(), payload.Size());
         }
-
-        slot->ref_count.store(initial_refs, std::memory_order_release);
         return slot;
+    }
+
+    [[nodiscard]] FrameSlot* FrameFromToken(std::uint64_t token) noexcept {
+        if (token >= kTotalFrameSlots) {
+            return nullptr;
+        }
+        return &frame_slots[static_cast<std::size_t>(token)];
     }
 
     void ReleaseFrame(FrameSlot* slot) noexcept {
@@ -233,13 +300,13 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
             return;
         }
         if (slot->ref_count.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-            if (!slot->overflow_data.empty()) {
-                slot->overflow_data.clear();
-                slot->overflow_data.shrink_to_fit();
-            }
             slot->payload_size = 0U;
             ReturnFrameToFreeList(slot);
         }
+    }
+
+    void ReleaseFrameByToken(std::uint64_t token) noexcept {
+        ReleaseFrame(FrameFromToken(token));
     }
 
     [[nodiscard]] DispatchNode* AcquireNode(const std::shared_ptr<SubscriptionSlot>& sub_slot,
@@ -337,17 +404,18 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     }
 
     void ReturnFrameToFreeList(FrameSlot* slot) noexcept {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
-        slot->next_free = frame_free_head;
-        frame_free_head = slot->pool_index;
+        SlabTier& tier = tiers[slot->tier_id];
+        axon::osal::LockGuard<axon::osal::Mutex> guard(tier.mutex);
+        slot->next_free = tier.free_head;
+        tier.free_head = slot->pool_index;
     }
 
     std::atomic<std::uint64_t> rx_frames{0U};
     std::atomic<std::uint64_t> rx_bytes{0U};
 
-    axon::osal::Mutex frame_mutex{};
-    std::uint32_t frame_free_head{kInvalidPoolIndex};
-    std::array<FrameSlot, kFramePoolCapacity> frame_slots{};
+    std::vector<std::uint8_t> arena{};
+    std::array<SlabTier, kInProcTierCount> tiers{};
+    std::array<FrameSlot, kTotalFrameSlots> frame_slots{};
 
     axon::osal::Mutex dispatch_mutex{};
     axon::osal::ConditionVariable drain_cv{};
@@ -424,7 +492,13 @@ public:
             axon::osal::WriteLockGuard guard(route_lock_);
             if (async_pools_ == nullptr) {
                 try {
-                    async_pools_ = std::make_shared<AsyncPools>();
+                    auto pools = std::make_shared<AsyncPools>();
+                    if (!pools->Init()) {
+                        running_.store(false, std::memory_order_release);
+                        return axon::core::Result<void>::Err(
+                            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                    }
+                    async_pools_ = std::move(pools);
                 } catch (const std::bad_alloc&) {
                     running_.store(false, std::memory_order_release);
                     return axon::core::Result<void>::Err(
@@ -492,11 +566,176 @@ public:
     }
 
     /**
-     * @brief 向指定主题广播一帧数据（稳态热路径零堆分配）。
+     * @brief 两阶段零拷贝第一阶段：从预分配 3 档 Slab 池借用槽位（热路径零堆分配）。
+     */
+    [[nodiscard]] axon::core::Result<LoanedBuffer> LoanSendBuffer(
+        std::size_t payload_size) noexcept override {
+        if (!running_.load(std::memory_order_acquire)) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        if (payload_size > kInProcMaxPayloadBytes) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+
+        std::shared_ptr<AsyncPools> pools_ref{};
+        {
+            axon::osal::ReadLockGuard guard(route_lock_);
+            pools_ref = async_pools_;
+        }
+        if (pools_ref == nullptr) {
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+
+        FrameSlot* slot = pools_ref->AcquireEmptyFrame(payload_size, 1U);
+        if (slot == nullptr) {
+            dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+            return axon::core::Result<LoanedBuffer>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
+
+        AsyncPools* raw_pools = pools_ref.get();
+        auto on_abort = [raw_pools](std::uint64_t token) noexcept {
+            raw_pools->ReleaseFrameByToken(token);
+        };
+        static_assert(sizeof(on_abort) <= sizeof(void*) * 2U,
+                      "InProc LoanSendBuffer abort callback must fit inside std::function SBO");
+
+        LoanedBuffer loaned(slot->WritableSpan(payload_size),
+                            static_cast<std::uint64_t>(slot->pool_index), std::move(pools_ref),
+                            std::move(on_abort));
+        return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
+    }
+
+    /**
+     * @brief 两阶段零拷贝第二阶段：直接将已填充的预分配 Slab 槽位零拷贝扇出给所有订阅者。
+     */
+    [[nodiscard]] axon::core::Result<void> CommitSendBuffer(
+        std::string_view topic, const FrameHeader& header, LoanedBuffer&& buffer) noexcept override {
+        if (!running_.load(std::memory_order_acquire)) {
+            buffer.Abort();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kUnavailable));
+        }
+        if (topic.empty() || !buffer.Valid() || buffer.Size() > kInProcMaxPayloadBytes) {
+            buffer.Abort();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+
+        std::shared_ptr<AsyncPools> pools_ref{};
+        axon::core::StaticVector<std::shared_ptr<SubscriptionSlot>, kMaxInlineMatchedSlots>
+            inline_slots{};
+        std::uint32_t async_count = 0U;
+
+        const bool pool_available = (pool_ != nullptr && pool_->IsRunning());
+        const bool loop_available = (loop_ != nullptr && loop_->IsRunning());
+        auto is_async_slot = [pool_available, loop_available](const SubscriptionSlot& s) noexcept {
+            if (s.dispatch_mode == DispatchMode::kInline) {
+                return false;
+            }
+            if (s.dispatch_mode == DispatchMode::kThreadPool && pool_available) {
+                return true;
+            }
+            return loop_available;
+        };
+
+        const std::uint64_t topic_hash = ComputeEndpointHash(topic);
+        {
+            axon::osal::ReadLockGuard guard(route_lock_);
+            pools_ref = async_pools_;
+            if (pools_ref == nullptr || buffer.OwnerPtr() != pools_ref.get()) {
+                buffer.Abort();
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kInvalidArgument));
+            }
+            const auto it = topic_routes_.find(topic_hash);
+            if (it != topic_routes_.end()) {
+                for (const auto& slot : it->second) {
+                    if (slot == nullptr || slot->topic != topic ||
+                        !slot->active.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    if (is_async_slot(*slot)) {
+                        ++async_count;
+                    }
+                    (void)inline_slots.PushBack(slot);
+                }
+            }
+        }
+
+        FrameSlot* owned_frame = pools_ref->FrameFromToken(buffer.SlotToken());
+        if (owned_frame == nullptr) {
+            buffer.Abort();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+
+        const std::size_t payload_size = buffer.Size();
+        tx_frames_.fetch_add(1U, std::memory_order_relaxed);
+        tx_bytes_.fetch_add(payload_size, std::memory_order_relaxed);
+
+        if (inline_slots.Empty()) {
+            buffer.Abort();
+            return axon::core::Result<void>::Ok();
+        }
+
+        owned_frame->header = header;
+        owned_frame->payload_size = payload_size;
+        const axon::core::ConstByteSpan payload = owned_frame->PayloadSpan();
+
+        // 若有异步订阅者，把 owned_frame 的所有权直接移交给异步订阅者（零拷贝）；
+        // 额外保留 1 份本地引用以确保本函数内同步订阅者访问安全，收尾统一释放。
+        if (async_count > 0U) {
+            owned_frame->ref_count.fetch_add(async_count, std::memory_order_acq_rel);
+        }
+        buffer.MarkCommitted();
+
+        for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
+            const auto& slot = inline_slots[i];
+            const bool use_pool =
+                (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
+            const bool use_loop =
+                (slot->dispatch_mode != DispatchMode::kInline && !use_pool && loop_available);
+
+            if (!use_pool && !use_loop) {
+                InvokeSlot(slot, header, payload, pools_ref->rx_frames, pools_ref->rx_bytes);
+                continue;
+            }
+
+            DispatchNode* node = pools_ref->AcquireNode(slot, owned_frame);
+            if (node == nullptr) {
+                dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                pools_ref->ReleaseFrame(owned_frame);
+                continue;
+            }
+
+            auto task = [node]() noexcept { node->Execute(); };
+            static_assert(sizeof(task) <= sizeof(void*) * 2U,
+                          "Async dispatch lambda must fit inside std::function SBO");
+
+            const auto res =
+                use_pool ? pool_->Submit(std::move(task)) : loop_->Post(std::move(task));
+            if (!res.HasValue()) {
+                dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
+                pools_ref->CancelAcquiredNode(node);
+                pools_ref->ReleaseFrame(owned_frame);
+            }
+        }
+
+        // 释放 Loan 带来的初始 1 份引用（若有异步订阅者，帧槽由最后一个异步回调释放）
+        pools_ref->ReleaseFrame(owned_frame);
+        return axon::core::Result<void>::Ok();
+    }
+
+    /**
+     * @brief 向指定主题广播一帧数据（稳态热路径全尺寸零堆分配）。
      *
      * @param topic 目标主题名，不能为空。
      * @param header 通信帧头元数据。
-     * @param payload 只读载荷视图，长度不得超过 `kMaxFramePayloadSize`。
+     * @param payload 只读载荷视图，长度不得超过 `kInProcMaxPayloadBytes`。
      * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，入参非法返回
      *         `kInvalidArgument`，预分配缓冲池耗尽返回 `kBufferTooSmall`。
      * @note 线程安全，严禁持锁调用用户回调；无匹配订阅者时静默成功返回。
@@ -508,7 +747,7 @@ public:
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
-        if (topic.empty() || payload.Size() > kMaxFramePayloadSize) {
+        if (topic.empty() || payload.Size() > kInProcMaxPayloadBytes) {
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
@@ -516,11 +755,10 @@ public:
         tx_frames_.fetch_add(1U, std::memory_order_relaxed);
         tx_bytes_.fetch_add(payload.Size(), std::memory_order_relaxed);
 
-        // 第一阶段：按 64 位哈希无分配查表，并使用栈上 StaticVector 快照目标槽位
+        // 第一阶段：按 64 位哈希无分配查表，并使用栈上 StaticVector 快照目标槽位（零堆分配）
         const std::uint64_t topic_hash = ComputeEndpointHash(topic);
         axon::core::StaticVector<std::shared_ptr<SubscriptionSlot>, kMaxInlineMatchedSlots>
             inline_slots{};
-        std::vector<std::shared_ptr<SubscriptionSlot>> overflow_slots{};
         std::uint32_t async_count = 0U;
 
         const bool pool_available = (pool_ != nullptr && pool_->IsRunning());
@@ -557,25 +795,15 @@ public:
                 if (is_async_slot(*slot)) {
                     ++async_count;
                 }
-                if (!inline_slots.Full()) {
-                    (void)inline_slots.PushBack(slot);
-                } else {
-                    try {
-                        overflow_slots.push_back(slot);
-                    } catch (...) {
-                        dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
-                        return axon::core::Result<void>::Err(
-                            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-                    }
-                }
+                (void)inline_slots.PushBack(slot);
             }
         }
 
-        if (inline_slots.Empty() && overflow_slots.empty()) {
+        if (inline_slots.Empty()) {
             return axon::core::Result<void>::Ok();
         }
 
-        // 第二阶段：若存在异步订阅者，从预分配 FrameSlabPool 申请唯一帧槽位供所有异步订阅者共享
+        // 第二阶段：若存在异步订阅者，从预分配分级 Slab 池申请唯一帧槽位供所有异步订阅者共享
         FrameSlot* shared_frame = nullptr;
         if (async_count > 0U) {
             shared_frame = pools_ref->AcquireFrame(header, payload, async_count);
@@ -587,8 +815,8 @@ public:
         }
 
         // 第三阶段：无锁按各订阅者的 DispatchMode 派发
-        auto dispatch_one = [this, &pools_ref, &header, payload, shared_frame, pool_available,
-                             loop_available](const std::shared_ptr<SubscriptionSlot>& slot) noexcept {
+        for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
+            const auto& slot = inline_slots[i];
             const bool use_pool =
                 (slot->dispatch_mode == DispatchMode::kThreadPool && pool_available);
             const bool use_loop =
@@ -596,14 +824,14 @@ public:
 
             if (!use_pool && !use_loop) {
                 InvokeSlot(slot, header, payload, pools_ref->rx_frames, pools_ref->rx_bytes);
-                return;
+                continue;
             }
 
             DispatchNode* node = pools_ref->AcquireNode(slot, shared_frame);
             if (node == nullptr) {
                 dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
                 pools_ref->ReleaseFrame(shared_frame);
-                return;
+                continue;
             }
 
             // 单指针捕获（8B），编译期保证落入 std::function SBO，绝不触发堆分配
@@ -611,20 +839,13 @@ public:
             static_assert(sizeof(task) <= sizeof(void*) * 2U,
                           "Async dispatch lambda must fit inside std::function SBO");
 
-            const auto res = use_pool ? pool_->Submit(std::move(task))
-                                      : loop_->Post(std::move(task));
+            const auto res =
+                use_pool ? pool_->Submit(std::move(task)) : loop_->Post(std::move(task));
             if (!res.HasValue()) {
                 dropped_frames_.fetch_add(1U, std::memory_order_relaxed);
                 pools_ref->CancelAcquiredNode(node);
                 pools_ref->ReleaseFrame(shared_frame);
             }
-        };
-
-        for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {
-            dispatch_one(inline_slots[i]);
-        }
-        for (const auto& slot : overflow_slots) {
-            dispatch_one(slot);
         }
 
         return axon::core::Result<void>::Ok();
@@ -666,7 +887,12 @@ public:
                 return axon::core::Result<SubscriptionToken>::Err(
                     MakeCommError(axon::core::StatusCode::kUnavailable));
             }
-            topic_routes_[topic_hash].push_back(slot);
+            auto& route_vec = topic_routes_[topic_hash];
+            if (route_vec.size() >= kMaxInlineMatchedSlots) {
+                return axon::core::Result<SubscriptionToken>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
+            route_vec.push_back(slot);
             token_index_[token] = std::move(slot);
         } catch (const std::bad_alloc&) {
             return axon::core::Result<SubscriptionToken>::Err(

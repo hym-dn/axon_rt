@@ -264,37 +264,22 @@ public:
             return axon::core::Result<Resp>::Err(req_size_res.Error());
         }
 
-        constexpr std::size_t kStackBytes = 4096U;
-        std::array<std::uint8_t, kStackBytes> req_stack{};
-        std::vector<std::uint8_t> req_heap{};
-        axon::core::ConstByteSpan req_span{};
-
-        if (req_size_res.Value() <= kStackBytes) {
-            auto ser = axon::serde::SerializeTo(
-                req, axon::core::ByteSpan(req_stack.data(), req_size_res.Value()), codec);
-            if (!ser.HasValue()) {
-                RecordSerializeError();
-                return axon::core::Result<Resp>::Err(ser.Error());
-            }
-            req_span = axon::core::ConstByteSpan(req_stack.data(), ser.Value());
-        } else {
-            try {
-                req_heap.resize(req_size_res.Value());
-            } catch (const std::bad_alloc&) {
-                RecordSerializeError();
-                return axon::core::Result<Resp>::Err(
-                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-            }
-            auto ser = axon::serde::SerializeTo(
-                req, axon::core::ByteSpan(req_heap.data(), req_heap.size()), codec);
-            if (!ser.HasValue()) {
-                RecordSerializeError();
-                return axon::core::Result<Resp>::Err(ser.Error());
-            }
-            req_span = axon::core::ConstByteSpan(req_heap.data(), ser.Value());
+        // 两阶段零拷贝：直接向底层传输借用缓冲并原地序列化，全尺寸零中间缓冲、零堆分配
+        std::size_t payload_offset = 0U;
+        auto loan_res = LoanRequestBuffer(req_size_res.Value(), payload_offset);
+        if (!loan_res.HasValue()) {
+            return axon::core::Result<Resp>::Err(loan_res.Error());
+        }
+        LoanedBuffer loaned = std::move(loan_res.Value());
+        auto ser = axon::serde::SerializeTo(
+            req, loaned.PayloadSpan().Subspan(payload_offset, req_size_res.Value()), codec);
+        if (!ser.HasValue()) {
+            RecordSerializeError();
+            loaned.Abort();
+            return axon::core::Result<Resp>::Err(ser.Error());
         }
 
-        // 直接复用 AsyncCall 在回调期反序列化，栈上管理 SyncTypedState + 单指针 SBO，零堆分配
+        // 直接复用 AsyncCallLoaned 在回调期反序列化，栈上管理 SyncTypedState + 单指针 SBO，零堆分配
         using RespResult = axon::core::Result<Resp>;
         struct SyncTypedState {
             axon::osal::Mutex mutex{};
@@ -333,7 +318,8 @@ public:
         static_assert(sizeof(sync_cb) <= sizeof(void*) * 2U,
                       "TypedCall callback must fit inside std::function SBO");
 
-        auto async_res = AsyncCall(service, method, req_span, timeout, std::move(sync_cb));
+        auto async_res = AsyncCallLoaned(service, method, std::move(loaned), payload_offset,
+                                         timeout, std::move(sync_cb));
         if (!async_res.HasValue()) {
             return RespResult::Err(async_res.Error());
         }
@@ -376,34 +362,18 @@ public:
             return axon::core::Result<void>::Err(req_size_res.Error());
         }
 
-        constexpr std::size_t kStackBytes = 4096U;
-        std::array<std::uint8_t, kStackBytes> req_stack{};
-        std::vector<std::uint8_t> req_heap{};
-        axon::core::ConstByteSpan req_span{};
-
-        if (req_size_res.Value() <= kStackBytes) {
-            auto ser = axon::serde::SerializeTo(
-                req, axon::core::ByteSpan(req_stack.data(), req_size_res.Value()), codec);
-            if (!ser.HasValue()) {
-                RecordSerializeError();
-                return axon::core::Result<void>::Err(ser.Error());
-            }
-            req_span = axon::core::ConstByteSpan(req_stack.data(), ser.Value());
-        } else {
-            try {
-                req_heap.resize(req_size_res.Value());
-            } catch (const std::bad_alloc&) {
-                RecordSerializeError();
-                return axon::core::Result<void>::Err(
-                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
-            }
-            auto ser = axon::serde::SerializeTo(
-                req, axon::core::ByteSpan(req_heap.data(), req_heap.size()), codec);
-            if (!ser.HasValue()) {
-                RecordSerializeError();
-                return axon::core::Result<void>::Err(ser.Error());
-            }
-            req_span = axon::core::ConstByteSpan(req_heap.data(), ser.Value());
+        std::size_t payload_offset = 0U;
+        auto loan_res = LoanRequestBuffer(req_size_res.Value(), payload_offset);
+        if (!loan_res.HasValue()) {
+            return axon::core::Result<void>::Err(loan_res.Error());
+        }
+        LoanedBuffer loaned = std::move(loan_res.Value());
+        auto ser = axon::serde::SerializeTo(
+            req, loaned.PayloadSpan().Subspan(payload_offset, req_size_res.Value()), codec);
+        if (!ser.HasValue()) {
+            RecordSerializeError();
+            loaned.Abort();
+            return axon::core::Result<void>::Err(ser.Error());
         }
 
         std::weak_ptr<Impl> weak_impl = impl_;
@@ -429,11 +399,13 @@ public:
                 }
             };
         } catch (const std::bad_alloc&) {
+            loaned.Abort();
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
         }
 
-        return AsyncCall(service, method, req_span, timeout, std::move(wrapped_cb));
+        return AsyncCallLoaned(service, method, std::move(loaned), payload_offset, timeout,
+                               std::move(wrapped_cb));
     }
 
     /// @brief 显式停止客户端，取消全部挂起请求并退订响应通道（幂等）。
@@ -461,6 +433,12 @@ private:
         const QosPolicy& qos) noexcept;
 
     [[nodiscard]] bool IsInEventLoopThread() const noexcept;
+    [[nodiscard]] axon::core::Result<LoanedBuffer> LoanRequestBuffer(
+        std::size_t user_payload_size, std::size_t& out_payload_offset) noexcept;
+    [[nodiscard]] axon::core::Result<void> AsyncCallLoaned(
+        std::string_view service, std::string_view method, LoanedBuffer&& loaned,
+        std::size_t payload_offset, axon::osal::Milliseconds timeout,
+        RpcResponseCallback callback) noexcept;
     static void RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcept;
 
     explicit RpcClient(std::shared_ptr<Impl> impl) noexcept;
