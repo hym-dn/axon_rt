@@ -1673,6 +1673,49 @@ void TestFullSizeZeroAllocHotPaths() {
     rt.Stop();
 }
 
+void TestNoexceptStopAndUnregisterZeroAlloc() {
+    axon::comm::CommRuntime rt{};
+    AXON_EXPECT(rt.Start().HasValue());
+
+    auto srv_res = rt.CreateRpcServer("noexcept_stop_svc");
+    AXON_EXPECT(srv_res.HasValue());
+    auto srv = std::move(srv_res.Value());
+    AXON_EXPECT(srv.RegisterMethod("m1", [](axon::comm::RpcContext&) {}).HasValue());
+    AXON_EXPECT(srv.RegisterMethod("m2", [](axon::comm::RpcContext&) {}).HasValue());
+
+    auto cli_res = rt.CreateRpcClient();
+    AXON_EXPECT(cli_res.HasValue());
+    auto cli = std::move(cli_res.Value());
+
+    // 挂起 2 条未响应的异步请求，验证 RpcClient::Stop() 逐槽排空零堆分配
+    std::atomic<int> cancelled_cnt{0};
+    const std::uint8_t dummy = 1U;
+    for (int i = 0; i < 2; ++i) {
+        AXON_EXPECT(cli.AsyncCall(
+                           "noexcept_stop_svc", "m1", axon::core::ConstByteSpan(&dummy, 1U),
+                           axon::osal::Milliseconds(5000),
+                           [&cancelled_cnt](axon::core::Result<axon::core::ConstByteSpan> r) {
+                               if (!r.HasValue() &&
+                                   r.Error().code == axon::core::StatusCode::kUnavailable) {
+                                   cancelled_cnt.fetch_add(1, std::memory_order_relaxed);
+                               }
+                           })
+                        .HasValue());
+    }
+
+    // 实测 UnregisterMethod + RpcClient::Stop + RpcServer::Stop + CommRuntime::Stop 全程 0 堆分配
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    AXON_EXPECT(srv.UnregisterMethod("m1").HasValue());
+    cli.Stop();
+    srv.Stop();
+    rt.Stop();
+    g_track_thread_allocs = false;
+
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+    AXON_EXPECT(cancelled_cnt.load(std::memory_order_acquire) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -1691,6 +1734,7 @@ int main() {
     TestRpcSyncCallRejectedInEventLoopThread();
     TestInProcStopDrainsQueuedTasksNoUaf();
     TestFullSizeZeroAllocHotPaths();
+    TestNoexceptStopAndUnregisterZeroAlloc();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

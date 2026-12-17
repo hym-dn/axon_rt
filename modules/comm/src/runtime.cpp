@@ -59,13 +59,12 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         metrics_ = std::make_shared<detail::RuntimeMetricsStore>();
         event_loop_ = std::make_shared<axon::io::EventLoop>();
         thread_pool_ = std::make_shared<axon::io::ThreadPool>();
+        config_ = config;
     } catch (const std::bad_alloc&) {
         rollback();
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
-
-    config_ = config;
 
     auto loop_res = event_loop_->Start(config_.io.event_loop_thread);
     if (!loop_res.HasValue()) {
@@ -120,7 +119,13 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             return axon::core::Result<void>::Err(tr_res.Error());
         }
 
-        std::shared_ptr<ITransport> shared_tr(std::move(tr_res.Value()));
+        std::shared_ptr<ITransport> shared_tr{};
+        try {
+            shared_tr = std::shared_ptr<ITransport>(std::move(tr_res.Value()));
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+        }
         auto start_res = shared_tr->Start();
         if (!start_res.HasValue()) {
             return start_res;
@@ -138,7 +143,13 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
 
     if (config_.transports.empty()) {
         if (config_.default_transport_name.empty()) {
-            config_.default_transport_name = std::string(kDefaultTransportName);
+            try {
+                config_.default_transport_name = std::string(kDefaultTransportName);
+            } catch (const std::bad_alloc&) {
+                rollback();
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
         }
         auto def_res = mount_one(
             config_.default_transport_name, TransportKind::kInProc, nullptr,
@@ -156,7 +167,13 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             }
         }
         if (config_.default_transport_name.empty()) {
-            config_.default_transport_name = config_.transports.front().name;
+            try {
+                config_.default_transport_name = config_.transports.front().name;
+            } catch (const std::bad_alloc&) {
+                rollback();
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            }
         }
         if (transports_.find(config_.default_transport_name) == transports_.end()) {
             rollback();
@@ -208,7 +225,13 @@ axon::core::Result<void> CommRuntime::AddTransport(
         return axon::core::Result<void>::Err(tr_res.Error());
     }
 
-    std::shared_ptr<ITransport> shared_tr(std::move(tr_res.Value()));
+    std::shared_ptr<ITransport> shared_tr{};
+    try {
+        shared_tr = std::shared_ptr<ITransport>(std::move(tr_res.Value()));
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+    }
     auto start_res = shared_tr->Start();
     if (!start_res.HasValue()) {
         return start_res;
@@ -244,7 +267,7 @@ axon::core::Result<void> CommRuntime::SetTransportStateListener(
 }
 
 void CommRuntime::Stop() noexcept {
-    std::vector<std::shared_ptr<ITransport>> transports_to_stop{};
+    std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_to_stop{};
     std::shared_ptr<axon::io::ThreadPool> pool_to_stop{};
     std::shared_ptr<axon::io::EventLoop> loop_to_stop{};
     bool should_stop_pool = false;
@@ -254,10 +277,7 @@ void CommRuntime::Stop() noexcept {
             return;
         }
         running_ = false;
-        transports_to_stop.reserve(transports_.size());
-        for (auto& kv : transports_) {
-            transports_to_stop.push_back(std::move(kv.second));
-        }
+        transports_to_stop = std::move(transports_);
         transports_.clear();
         should_stop_pool = pool_started_;
         pool_started_ = false;
@@ -266,9 +286,9 @@ void CommRuntime::Stop() noexcept {
     }
 
     // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁 Transport
-    for (auto& tr : transports_to_stop) {
-        if (tr != nullptr) {
-            tr->Stop();
+    for (auto& kv : transports_to_stop) {
+        if (kv.second != nullptr) {
+            kv.second->Stop();
         }
     }
 

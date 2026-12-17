@@ -527,14 +527,14 @@ public:
             return;
         }
 
-        std::vector<std::shared_ptr<SubscriptionSlot>> all_slots{};
+        std::unordered_map<SubscriptionToken, std::shared_ptr<SubscriptionSlot>> all_slots{};
         std::shared_ptr<AsyncPools> pools_ref{};
         {
             axon::osal::WriteLockGuard guard(route_lock_);
             for (auto& kv : token_index_) {
                 kv.second->active.store(false, std::memory_order_release);
-                all_slots.push_back(std::move(kv.second));
             }
+            all_slots = std::move(token_index_);
             token_index_.clear();
             topic_routes_.clear();
             pools_ref = async_pools_;
@@ -545,8 +545,8 @@ public:
         }
 
         // 释放路由锁后逐一等待所有在途回调与已入队异步派发任务彻底排空，满足闭嘴原则与零 UAF
-        for (const auto& slot : all_slots) {
-            WaitSlotDrain(*slot);
+        for (const auto& kv : all_slots) {
+            WaitSlotDrain(*kv.second);
         }
         if (pools_ref != nullptr) {
             pools_ref->WaitDrain(loop_);

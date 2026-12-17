@@ -846,7 +846,7 @@ public:
      * @note 实际的共享内存映射、跨进程初始化握手和接收线程均延迟至 `Start()` 执行；
      *       `counters_` 使用 `shared_ptr` 独立托管，供异步派发节点在停机期间安全更新计数。
      */
-    explicit ShmTransport(const TransportCreateContext& ctx) noexcept
+    explicit ShmTransport(const TransportCreateContext& ctx)
         : loop_(ctx.loop),
           pool_(ctx.pool),
           mode_(ctx.mode),
@@ -1147,19 +1147,19 @@ public:
             region_ref->UnregisterReaderSlot();
         }
 
-        std::vector<std::shared_ptr<ShmSubscriptionSlot>> all_slots{};
+        std::unordered_map<SubscriptionToken, std::shared_ptr<ShmSubscriptionSlot>> all_slots{};
         {
             axon::osal::WriteLockGuard guard(route_lock_);
             for (auto& kv : token_index_) {
                 kv.second->active.store(false, std::memory_order_release);
-                all_slots.push_back(std::move(kv.second));
             }
+            all_slots = std::move(token_index_);
             token_index_.clear();
             hash_routes_.clear();
         }
 
-        for (const auto& slot : all_slots) {
-            WaitSlotDrain(*slot);
+        for (const auto& kv : all_slots) {
+            WaitSlotDrain(*kv.second);
         }
 
         region_ref.reset();

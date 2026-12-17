@@ -336,7 +336,12 @@ axon::core::Result<void> RpcServer::UnregisterMethod(std::string_view method) no
     SubscriptionToken token = kInvalidToken;
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
-        const auto it = impl_->methods.find(std::string(method));
+        auto it = impl_->methods.begin();
+        for (; it != impl_->methods.end(); ++it) {
+            if (it->first == method) {
+                break;
+            }
+        }
         if (it == impl_->methods.end()) {
             return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
         }
@@ -355,7 +360,7 @@ void RpcServer::Stop() noexcept {
         return;
     }
 
-    std::vector<SubscriptionToken> tokens{};
+    std::unordered_map<std::string, SubscriptionToken> methods_to_unreg{};
     std::shared_ptr<ITransport> transport{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
@@ -364,20 +369,17 @@ void RpcServer::Stop() noexcept {
         }
         impl_->state = EndpointState::kStopping;
         transport = impl_->transport.lock();
-        tokens.reserve(impl_->methods.size());
-        for (const auto& kv : impl_->methods) {
-            tokens.push_back(kv.second);
-        }
+        methods_to_unreg = std::move(impl_->methods);
         impl_->methods.clear();
     }
 
     if (transport != nullptr) {
         IDirectRpcTransport* direct = transport->AsDirectRpc();
-        for (const SubscriptionToken token : tokens) {
+        for (const auto& kv : methods_to_unreg) {
             if (direct != nullptr) {
-                (void)direct->UnregisterMethod(token);
+                (void)direct->UnregisterMethod(kv.second);
             } else {
-                (void)transport->Unsubscribe(token);
+                (void)transport->Unsubscribe(kv.second);
             }
         }
     }
@@ -905,7 +907,6 @@ void RpcClient::Stop() noexcept {
     std::shared_ptr<ITransport> transport{};
     std::shared_ptr<axon::io::EventLoop> loop{};
     SubscriptionToken reply_token = kInvalidToken;
-    std::vector<Impl::PendingCall> cancelled{};
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
@@ -917,29 +918,36 @@ void RpcClient::Stop() noexcept {
         loop = impl_->loop.lock();
         reply_token = impl_->reply_token;
         impl_->reply_token = kInvalidToken;
-
-        cancelled.reserve(impl_->active_count);
-        for (std::size_t i = 0U; i < impl_->slots.size(); ++i) {
-            Impl::PendingSlot& slot = impl_->slots[i];
-            if (!slot.active) {
-                continue;
-            }
-            cancelled.push_back(std::move(slot.call));
-            slot.call = Impl::PendingCall{};
-            slot.correlation_id = 0U;
-            slot.active = false;
-            slot.next_free = impl_->free_head;
-            impl_->free_head = static_cast<std::uint32_t>(i);
-        }
-        impl_->active_count = 0U;
     }
 
-    // 释放锁后退订响应通道并取消所有超时定时器
+    // 先在锁外退订响应通道，阻断新的 OnReplyFrame 进入
     if (transport != nullptr && reply_token != kInvalidToken) {
         (void)transport->Unsubscribe(reply_token);
     }
 
-    for (auto& call : cancelled) {
+    // 零堆分配逐槽排空全部挂起请求（无需临时 std::vector 分配，杜绝 noexcept 路径 OOM）
+    for (std::size_t i = 0U; i < impl_->slots.size(); ++i) {
+        Impl::PendingCall call{};
+        bool has_call = false;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->pending_mutex);
+            Impl::PendingSlot& slot = impl_->slots[i];
+            if (slot.active) {
+                call = std::move(slot.call);
+                slot.call = Impl::PendingCall{};
+                slot.correlation_id = 0U;
+                slot.active = false;
+                slot.next_free = impl_->free_head;
+                impl_->free_head = static_cast<std::uint32_t>(i);
+                if (impl_->active_count > 0U) {
+                    --impl_->active_count;
+                }
+                has_call = true;
+            }
+        }
+        if (!has_call) {
+            continue;
+        }
         if (loop != nullptr && call.timer_handle.Valid()) {
             (void)loop->CancelTimer(call.timer_handle);
         }
