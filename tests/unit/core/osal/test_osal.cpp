@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -348,6 +349,67 @@ void TestCrossProcessNotifier() {
     AXON_ASSERT(CrossProcessNotifier::Unlink(name).HasValue());
 }
 
+void TestShutdownEventWait() {
+    using namespace axon::osal;
+
+    InstallShutdownSignalHandler();
+    ResetShutdownRequest();
+
+    // 1. 未触发停机时，有限超时与 0ms 轮询均返回 Ok(false)
+    auto r_zero = WaitForShutdown(Milliseconds(0));
+    AXON_ASSERT(r_zero.HasValue() && !r_zero.Value());
+    auto r_to = WaitForShutdown(Milliseconds(15));
+    AXON_ASSERT(r_to.HasValue() && !r_to.Value());
+
+    // 2. 多线程并发阻塞等待，RequestShutdown() 广播唤醒全部等待者
+    std::atomic<int> woken_count{0};
+    Thread w1;
+    Thread w2;
+    auto waiter_fn = [&woken_count]() {
+        auto res = WaitForShutdown(Milliseconds(2000));
+        if (res.HasValue() && res.Value()) {
+            woken_count.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+    AXON_ASSERT(w1.Start(ThreadConfig{"sd_wait_1", 0}, waiter_fn).HasValue());
+    AXON_ASSERT(w2.Start(ThreadConfig{"sd_wait_2", 0}, waiter_fn).HasValue());
+
+    SleepFor(Milliseconds(20));
+    AXON_ASSERT(woken_count.load(std::memory_order_acquire) == 0);
+    RequestShutdown();
+    w1.Join();
+    w2.Join();
+    AXON_ASSERT(woken_count.load(std::memory_order_acquire) == 2);
+
+    // 3. 已触发态快路径立即返回 Ok(true)
+    auto r_fast = WaitForShutdown(Milliseconds(0));
+    AXON_ASSERT(r_fast.HasValue() && r_fast.Value());
+
+    // 4. 重置后验证真实信号 (SIGTERM) 事件驱动唤醒
+    ResetShutdownRequest();
+    AXON_ASSERT(!IsShutdownRequested());
+    auto r_after_reset = WaitForShutdown(Milliseconds(10));
+    AXON_ASSERT(r_after_reset.HasValue() && !r_after_reset.Value());
+
+    std::atomic<bool> sig_woken{false};
+    Thread sig_waiter;
+    AXON_ASSERT(sig_waiter
+                    .Start(ThreadConfig{"sd_sig_wait", 0},
+                           [&sig_woken]() {
+                               auto res = WaitForShutdown(Milliseconds(2000));
+                               sig_woken.store(res.HasValue() && res.Value(),
+                                               std::memory_order_release);
+                           })
+                    .HasValue());
+    SleepFor(Milliseconds(20));
+    AXON_ASSERT(std::raise(SIGTERM) == 0);
+    sig_waiter.Join();
+    AXON_ASSERT(sig_woken.load(std::memory_order_acquire));
+    AXON_ASSERT(IsShutdownRequested());
+
+    ResetShutdownRequest();
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +418,7 @@ int main() {
     TestSharedMemory();
     TestRwLockEnvProcessAndFile();
     TestCrossProcessNotifier();
+    TestShutdownEventWait();
     std::cout << "AxonRT osal tests passed on " << axon::osal::CurrentOsName() << ".\n";
     return 0;
 }

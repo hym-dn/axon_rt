@@ -50,23 +50,35 @@ public:
      * @param header 请求帧头。
      * @param payload 剥离内部路由头后的纯业务请求载荷。
      * @param reply_topic 响应回传通道主题名。
+     * @param peer_client_id 发起本次请求的远端客户端跨进程唯一标识（0 表示未知）。
      */
     RpcContext(std::weak_ptr<ITransport> transport, const FrameHeader& header,
-               axon::core::ConstByteSpan payload, std::string_view reply_topic) noexcept;
+               axon::core::ConstByteSpan payload, std::string_view reply_topic,
+               std::uint64_t peer_client_id = 0U) noexcept;
 
     /**
      * @brief 构造直连模式（`IDirectRpcTransport`）RPC 请求上下文。
+     *
+     * @param header 请求帧头。
+     * @param payload 纯业务请求载荷。
+     * @param direct_reply_ok 直连正常响应回调。
+     * @param direct_reply_err 直连错误响应回调。
+     * @param peer_client_id 远端客户端唯一标识（由原生协议栈填充，默认 0）。
      */
     RpcContext(
         const FrameHeader& header, axon::core::ConstByteSpan payload,
         std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
-        std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err) noexcept;
+        std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err,
+        std::uint64_t peer_client_id = 0U) noexcept;
 
     /// @brief 获取请求帧头元数据。
     [[nodiscard]] const FrameHeader& RequestHeader() const noexcept { return header_; }
 
     /// @brief 获取纯业务请求载荷只读视图。
     [[nodiscard]] axon::core::ConstByteSpan RequestPayload() const noexcept { return payload_; }
+
+    /// @brief 获取发起本次请求的远端客户端跨进程唯一 ID（0 表示未提供）。
+    [[nodiscard]] std::uint64_t PeerClientId() const noexcept { return peer_client_id_; }
 
     /**
      * @brief 回传正常 RPC 业务响应载荷（自动继承请求 `correlation_id`）。
@@ -103,6 +115,7 @@ private:
     std::size_t reply_topic_len_{0U};
     std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok_{};
     std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err_{};
+    std::uint64_t peer_client_id_{0U};
     bool replied_{false};
 };
 

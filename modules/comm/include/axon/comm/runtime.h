@@ -262,6 +262,22 @@ public:
     /// @brief 获取默认传输后端类型。
     [[nodiscard]] TransportKind ActiveTransportKind() const noexcept;
 
+    /**
+     * @brief 获取本运行时托管的 `EventLoop` 弱引用（供上层模块复用单线程事件循环与定时器）。
+     *
+     * @return 运行中返回指向托管 `EventLoop` 的 `std::weak_ptr`；未启动或停机后返回过期弱引用。
+     */
+    [[nodiscard]] std::weak_ptr<axon::io::EventLoop> EventLoop() const noexcept;
+
+    /**
+     * @brief 查询当前调用线程是否属于本 `CommRuntime` 托管的任意回调/调度线程。
+     *
+     * @return 若当前线程为托管 `EventLoop`、`ThreadPool` 工作线程或任意已挂载传输后端的接收线程
+     *         （含停机排空期），返回 `true`；外部线程返回 `false`。
+     * @note 线程安全，供上层同步阻塞 API（如 SOA 同步 `Call`/`WaitForAvailable`）全面防自死锁。
+     */
+    [[nodiscard]] bool IsOnManagedThread() const noexcept;
+
 private:
     [[nodiscard]] std::shared_ptr<ITransport> ResolveTransportLocked(
         std::string_view transport_name) const noexcept;

@@ -13,10 +13,10 @@
   - **Phase 1 全部核心基础层落地**：`axon::base`、`axon::osal`、`axon::io` 均已完成洁净室设计文档、跨平台实现与单元测试。
   - **Phase 2.1 `axon::serde` 落地**：完成 `docs/modules/serde.md`、零堆分配字节流、编译期结构体反射、SOME/IP 与 CompactBinary 双线格式及畸形报文安全测试。
   - **Phase 2.2a `axon::comm` 落地并通过量产评审**：完成 `InProc`（3 档零堆 Slab）+ `SHM v5`（单字 64 位原子环槽 + 16 槽 Per-Reader 二值事件唤醒）+ 车规 E2E + `lifespan_ms` + 预分配定长 RPC 槽位池 + 回调线程安全停机，6/6 测试套件与多轮 Red-Team 审计全部通过。
-  - **Phase 3 `docs/modules/soa.md` 详细设计定稿**：完成洁净室架构与协议设计。
+  - **Phase 3 `docs/modules/soa.md` 量产设计修订定稿（v2）与 5 项底层前置增量全部落地**：完成 `axon::base`（`StatusCode::kUnauthorized`）、`axon::osal`（事件驱动 `WaitForShutdown()` 信号桥）、`axon::comm`（`RpcContext::PeerClientId()`、`CommRuntime::EventLoop()` / `IsOnManagedThread()` 与 SHM v6 64 读端位图唤醒），6/6 测试套件（含 35 读端与 21 进程 SHM 跨进程测试）100% 通过。
 - **当前聚焦**：
-  1. 按 `docs/modules/soa.md` 实现 `modules/soa`（`ServiceDiscovery` / `ServiceSkeleton` / `ServiceProxy` / `ServiceFramework` / `Application`）与跨进程 SHM SOA 集成测试。
-  2. 落地 `tools/` 最小可用 IDL 代码生成器原型与 `examples/` 端到端示例。
+  1. **[P0]** 按 `docs/modules/soa.md`（v2）实现 `modules/soa`（`ServiceDiscovery` / `ServiceSkeleton` / `ServiceProxy` / `ServiceFramework` / `Application`）并完成扩展后的单测与 `N > 16` 跨进程 SHM 集成验收。
+  2. **[P1]** 落地 `tools/` 最小可用 IDL 代码生成器原型（含 `minor` 兼容检查与 E2E `data_id` 生成）与 `examples/` 端到端示例。
 
 ---
 
@@ -31,8 +31,8 @@
 | **Phase 1** | `modules/core/osal` | `axon::osal` | `axon::osal` | `docs/modules/osal.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 1** | `modules/core/io` | `axon::io` | `axon::io` | `docs/modules/io.md` | 已完成 | 已通过 | **已完成** |
 | **Phase 2** | `modules/serialization` | `axon::serde` | `axon::serde` | `docs/modules/serde.md` | 已完成 | 已通过 | **已完成** |
-| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 已完成（`InProc` + `SHM v5`） | 已通过（单测 + 跨进程） | **已完成（2.2a）** |
-| **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md` | 进行中（设计定稿） | 待开始 | **进行中** |
+| **Phase 2** | `modules/comm` | `axon::comm` | `axon::comm` | `docs/modules/comm.md` | 已完成（`InProc` + `SHM v6` 64 读端） | 已通过（单测 + 21 进程跨进程） | **已完成（2.2a）** |
+| **Phase 3** | `modules/soa` | `axon::soa` | `axon::soa` | `docs/modules/soa.md`（v2 修订定稿） | 待开始（5 项前置增量已完成） | 待开始 | **进行中** |
 | **Phase 3** | `tools/`（IDL 与代码生成） | — | — | `docs/modules/idl-codegen.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/log` | `axon::log` | `axon::log` | `docs/modules/log.md`（待写） | 未开始 | 未开始 | **规划中** |
 | **Phase 4** | `modules/platform/datacollect` | `axon::datacollect` | `axon::dc` | `docs/modules/datacollect.md`（待写） | 未开始 | 未开始 | **规划中** |
@@ -118,16 +118,23 @@
 
 ### Phase 3：SOA 服务框架与工具链（`soa` + `tools`）
 
-**阶段目标**：提供面向服务开发的完整抽象与自动化代码生成能力。
+**阶段目标**：提供面向量产域控的服务化编程模型、生命周期治理与自动化代码生成能力。
 
-- [x] 输出设计文档 `docs/modules/soa.md`（`docs/modules/idl-codegen.md` 待 Step 2 补充）
-- [ ] 实现 `ServiceManager`（服务注册、发现、上下线通知与生命周期治理）
-- [ ] 实现 `Proxy` / `Skeleton` 基类，支持 Method（同步/异步）、Event、Field 语义
-- [ ] 实现应用框架（Execution Manifest 解析、状态机转换、优雅退出）
-- [ ] 落地最小可用 IDL 定义格式与代码生成器原型（`tools/`），自动生成类型安全的 `Proxy` / `Skeleton` 与序列化代码
+- [x] 输出并完成 `docs/modules/soa.md`（v2 量产评审收口；`docs/modules/idl-codegen.md` 待 Step 2 补充）
+- [x] **底层前置增量（5 项，已全部落地并通过单测与 21 进程 SHM 集成测试）**：
+  - [x] `axon::base`：`StatusCode::kUnauthorized = 10`
+  - [x] `axon::osal`：事件驱动退出信号等待原语 `WaitForShutdown()`（POSIX self-pipe / Win32 Event，0% 空闲 CPU）
+  - [x] `axon::comm`：`RpcContext::PeerClientId()`、`CommRuntime::EventLoop()` 与 `CommRuntime::IsOnManagedThread()`
+  - [x] `axon::comm`：`ShmTransport` v6 升级至 64 读端槽位（64 位 `active_reader_mask` 按位迭代唤醒 + 35 读端单测 & 21 进程跨进程验证）
+- [ ] 实现 `ServiceDiscovery`（预编码零堆心跳、跨重启单调 `provider_epoch`、乱序 `Offer`/`StopOffer` 过滤、双提供者脑裂收敛、Codec/Transport 强校验与表上限/限速防洪）
+- [ ] 实现 `ServiceSkeleton` / `ServiceProxy`（Method Sync/Async/OneWay、默认 `ThreadPool` 派发、带 `RpcCallContext` 闭环 IAM 授权、Event 值回调 & `Sample<T>` E2E 状态机、带单调版本号防乱序 Field）
+- [ ] 实现 `ServiceFramework` 与 `Application`（SWC 状态机、环境变量优先级合并、OSAL 信号事件优雅反序停机）
+- [ ] 落地最小可用 IDL 定义格式与代码生成器原型（`tools/`），自动生成类型安全的 `Proxy` / `Skeleton`、序列化代码与 `minor` 兼容性静态检查
 - [ ] **SOME/IP 与 FDBus 车载服务总线后端（`with_someip` / `with_fdbus`）**：以 `Direct` 模式接入 `axon::comm`，分别对接 `vsomeip3`（联动 `axon::serde` SOME/IP 线格式、`axon::soa` SD 及 `runtime/` 路由配置）与 `FDBus`（跨 Linux/QNX/Android 座舱分布式服务总线）
 
 **Phase 3 验收标准（DoD）**：
+- 完成全部 5 项底层前置增量单测、`modules/soa` 全量单测（含 epoch 回退、旧 `StopOffer`、双提供者脑裂、Codec/Transport 失配、洪泛/超表容、Field 版本乱序、全受管线程防死锁、IAM 401/403 短路与 OOM `noexcept`）。
+- 跨进程 SHM 集成测试覆盖双进程全原语闭环、`N > 16`（20+ 并发读端）跨进程发现与 RPC、高频 Event 溢环下的控制面隔离、真实 `SIGINT`/`SIGTERM` 信号退出，且满足发现/离线检测确定性时序预算与 Sanitizer（ASan/TSan/UBSan）零报错。
 - 可通过一份 IDL 文件自动生成服务双端代码，并基于 `axon::soa` 完成跨进程服务发现、事件订阅与 RPC 调用示例。
 
 ---
@@ -168,5 +175,5 @@
 
 ## 5. 近期行动项（Next Up）
 
-1. **[P0]** 编写 `docs/modules/comm.md` 并实现 `axon::comm`（`SimpleAPI` + `InProc`/`SHM` 传输后端）。
-2. **[P1]** 在 `examples/` 落地首个端到端 Pub/Sub + RPC 示例，跑通 Phase 1 + Phase 2 垂直切片。
+1. **[P0]** 按 `docs/modules/soa.md`（v2）实现 `modules/soa` 核心代码、全量单元测试与跨进程 SHM 集成测试。
+2. **[P1]** 落地 `tools/` IDL 代码生成器原型与 `examples/` 端到端 SOA 示例。

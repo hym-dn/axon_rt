@@ -91,8 +91,12 @@ constexpr std::size_t kStackReqTopicBytes = 256U;
 // --- RpcContext ---
 
 RpcContext::RpcContext(std::weak_ptr<ITransport> transport, const FrameHeader& header,
-                       axon::core::ConstByteSpan payload, std::string_view reply_topic) noexcept
-    : transport_(std::move(transport)), header_(header), payload_(payload) {
+                       axon::core::ConstByteSpan payload, std::string_view reply_topic,
+                       std::uint64_t peer_client_id) noexcept
+    : transport_(std::move(transport)),
+      header_(header),
+      payload_(payload),
+      peer_client_id_(peer_client_id) {
     if (!reply_topic.empty() && reply_topic.size() <= reply_topic_buf_.size()) {
         std::memcpy(reply_topic_buf_.data(), reply_topic.data(), reply_topic.size());
         reply_topic_len_ = reply_topic.size();
@@ -102,11 +106,13 @@ RpcContext::RpcContext(std::weak_ptr<ITransport> transport, const FrameHeader& h
 RpcContext::RpcContext(
     const FrameHeader& header, axon::core::ConstByteSpan payload,
     std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
-    std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err) noexcept
+    std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err,
+    std::uint64_t peer_client_id) noexcept
     : header_(header),
       payload_(payload),
       direct_reply_ok_(std::move(direct_reply_ok)),
-      direct_reply_err_(std::move(direct_reply_err)) {}
+      direct_reply_err_(std::move(direct_reply_err)),
+      peer_client_id_(peer_client_id) {}
 
 axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_payload) noexcept {
     if (replied_) {
@@ -279,7 +285,8 @@ axon::core::Result<void> RpcServer::RegisterMethod(std::string_view method,
                 std::array<char, 40U> reply_topic_buf{};
                 const std::string_view reply_topic =
                     FormatRpcReplyTopicToStack(reply_client_id, reply_topic_buf);
-                RpcContext ctx(weak_transport, frame.header, user_payload, reply_topic);
+                RpcContext ctx(weak_transport, frame.header, user_payload, reply_topic,
+                               reply_client_id);
                 cb(ctx);
             } catch (...) {
                 // 隔离服务端业务回调异常

@@ -783,4 +783,17 @@ TransportKind CommRuntime::ActiveTransportKind() const noexcept {
     return TransportKind::kInProc;
 }
 
+std::weak_ptr<axon::io::EventLoop> CommRuntime::EventLoop() const noexcept {
+    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+    if (!running_) {
+        return {};
+    }
+    return event_loop_;
+}
+
+bool CommRuntime::IsOnManagedThread() const noexcept {
+    axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
+    return IsOnManagedThreadLocked();
+}
+
 }  // namespace axon::comm

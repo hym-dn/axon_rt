@@ -5,7 +5,7 @@
  *
  * 核心量产架构：
  * 1. 共享内存连续 64B 对齐物理布局（零三方依赖，硬件无锁原子守门）：
- *    - `ShmControlBlock` (1408B = 22 × 64B 缓存行：2 条全局控制 + 4 档 Slab 元数据 + 16 读端槽位)
+ *    - `ShmControlBlock` (4480B = 70 × 64B 缓存行：2 条全局控制 + 4 档 Slab 元数据 + 64 读端槽位)
  *    - `ShmRingEntry[ring_count]` (16B/项，仅传递 32 位 `ChunkHandle`，不搬运载荷)
  *    - `Tier 0..N-1` 分级 Slab 内存池（默认 256B / 4KB / max_payload_bytes，支持自定义最多 4 档）
  * 2. 多档分级 Slab MemPool（大幅节省内存 + 向上溢出借用）：
@@ -28,22 +28,22 @@
  *
  *  低地址 (base + 0x0000)
  *  +=============================================================================================+
- *  | 1. ShmControlBlock (固定 1408B = 22 × 64B 缓存行)                                            |
+ *  | 1. ShmControlBlock (固定 4480B = 70 × 64B 缓存行)                                            |
  *  +---------------------------------------------------------------------------------------------+
  *  | CL0  [0x0000..0x003F] 只读配置与初始化栅栏:                                                   |
- *  |      init_state(0/1/2) | magic("AXSM") | version(5) | ring_count | tier_count | max_payload |
- *  |      max_readers(16)                                                                        |
+ *  |      init_state(0/1/2) | magic("AXSM") | version(6) | ring_count | tier_count | max_payload |
+ *  |      max_readers(64)                                                                        |
  *  +---------------------------------------------------------------------------------------------+
  *  | CL1  [0x0040..0x007F] 热路径全局控制 (与 CL0 隔离，消除伪共享):                                |
- *  |      write_seq (全局发号器) | writer_heartbeat_ns | active_reader_mask (16 位活跃读端位图)    |
+ *  |      write_seq (全局发号器) | writer_heartbeat_ns | active_reader_mask (64 位活跃读端位图)    |
  *  +---------------------------------------------------------------------------------------------+
  *  | CL2..CL5 [0x0080..0x017F] tiers[0..3] (ShmSlabTierMeta, 每档 64B 独立缓存行):                |
  *  |      free_head(tag<<32|idx) | chunks_offset | payload_bytes | chunk_stride | chunk_count    |
  *  +---------------------------------------------------------------------------------------------+
- *  | CL6..CL21 [0x0180..0x057F] readers[0..15] (ShmReaderSlot, 每读端 64B 独立缓存行, FFI 隔离):  |
+ *  | CL6..CL69 [0x0180..0x117F] readers[0..63] (ShmReaderSlot, 每读端 64B 独立缓存行, FFI 隔离):  |
  *  |      state(0/1/2) | waiting(0/1) | generation | pid | heartbeat_ns                          |
  *  +=============================================================================================+
- *  | 2. ShmRingEntry[ring_count] (起点 0x0580，每项 16B，总大小 AlignUp64(ring_count * 16B))      |
+ *  | 2. ShmRingEntry[ring_count] (起点 0x1180，每项 16B，总大小 AlignUp64(ring_count * 16B))      |
  *  +---------------------------------------------------------------------------------------------+
  *  | [0] { packed(8B) | rsv(8B) }  [1] { packed(8B) | rsv(8B) }  ... [R-1]                       |
  *  |                                                                                             |
@@ -104,14 +104,14 @@ namespace {
 // 协议常量与编译期硬件能力校验
 // -------------------------------------------------------------------------------------------------
 constexpr std::uint32_t kShmMagic = 0x4158534DU;  // "AXSM"，用于校验共享内存段是否已被本协议初始化
-constexpr std::uint32_t kShmVersion = 5U;  // v5: 单字 64 位原子环槽发布 + Per-Reader 二值唤醒 + seq_cst
+constexpr std::uint32_t kShmVersion = 6U;  // v6: 64 槽 Per-Reader 64 位位图唤醒 + 单字 64 位原子环槽 + seq_cst
 constexpr std::size_t kCacheLineBytes =
     axon::core::kCacheLineSize;  // 通常为 64B，用于避免跨核伪共享
 constexpr std::size_t kMaxShmTotalBytes =
     256U * 1024U * 1024U;                        // 单段共享内存上限 256 MiB，防畸形配置耗尽内存
 constexpr std::uint32_t kMaxSlabTiers = 4U;      // 最多支持 4 档不同尺寸的 Slab 池
-constexpr std::uint32_t kMaxShmReaders = 16U;    // 单通道最多并发独立读端槽位数（Per-Reader 隔离）
-constexpr std::size_t kMaxChannelNameLen = 56U;  // 预留 "_r15" 后缀，确保通知器名称 < 64B
+constexpr std::uint32_t kMaxShmReaders = 64U;    // 单通道最多并发独立读端槽位数（Per-Reader 隔离）
+constexpr std::size_t kMaxChannelNameLen = 56U;  // 预留 "_r63" / "_init" 后缀，确保通知器名称 < 64B
 constexpr std::uint32_t kSmallTierPayloadBytes = 256U;    // 自动分级：小包档单块上限 256B
 constexpr std::uint32_t kMediumTierPayloadBytes = 4096U;  // 自动分级：中包档单块上限 4KB
 constexpr std::uint32_t kInvalidChunkIdx =
@@ -229,7 +229,41 @@ static_assert(sizeof(ShmReaderSlot) == 64U, "ShmReaderSlot must be 64 bytes");
 static_assert(std::is_standard_layout_v<ShmReaderSlot>,
               "ShmReaderSlot must remain standard-layout");
 
-/// @brief 共享内存控制块（1408B = 22 × 64B 缓存行：2 条全局控制 + 4 档 Slab + 16 独立读端槽位）。
+/// @brief 计算非零 64 位无符号整数的最低置位比特索引（O(1) 无分支二分查找，零平台头依赖）。
+[[nodiscard]] constexpr std::uint32_t CountTrailingZeros64(std::uint64_t v) noexcept {
+    std::uint32_t n = 0U;
+    if ((v & 0x00000000FFFFFFFFULL) == 0ULL) {
+        n += 32U;
+        v >>= 32U;
+    }
+    if ((v & 0x000000000000FFFFULL) == 0ULL) {
+        n += 16U;
+        v >>= 16U;
+    }
+    if ((v & 0x00000000000000FFULL) == 0ULL) {
+        n += 8U;
+        v >>= 8U;
+    }
+    if ((v & 0x000000000000000FULL) == 0ULL) {
+        n += 4U;
+        v >>= 4U;
+    }
+    if ((v & 0x0000000000000003ULL) == 0ULL) {
+        n += 2U;
+        v >>= 2U;
+    }
+    if ((v & 0x0000000000000001ULL) == 0ULL) {
+        n += 1U;
+    }
+    return n;
+}
+
+static_assert(CountTrailingZeros64(1ULL << 0U) == 0U, "CTZ bit 0 check");
+static_assert(CountTrailingZeros64(1ULL << 15U) == 15U, "CTZ bit 15 check");
+static_assert(CountTrailingZeros64(1ULL << 32U) == 32U, "CTZ bit 32 check");
+static_assert(CountTrailingZeros64(1ULL << 63U) == 63U, "CTZ bit 63 check");
+
+/// @brief 共享内存控制块（4480B = 70 × 64B 缓存行：2 条全局控制 + 4 档 Slab + 64 独立读端槽位）。
 struct alignas(kCacheLineBytes) ShmControlBlock {
     // 缓存行 0：初始化与只读配置元数据
     std::atomic<std::uint64_t> init_state;  ///< 0=未初始化, 1=初始化中, 2=就绪
@@ -241,20 +275,19 @@ struct alignas(kCacheLineBytes) ShmControlBlock {
     std::uint32_t max_readers;
     std::uint8_t pad0[32];
 
-    // 缓存行 1：环形队列写序号、心跳与活跃读端位图
+    // 缓存行 1：环形队列写序号、心跳与 64 位活跃读端位图
     std::atomic<std::uint64_t> write_seq;
     std::atomic<std::uint64_t> writer_heartbeat_ns;
-    std::atomic<std::uint32_t> active_reader_mask;  ///< 第 i 位为 1 表示 readers[i] 活跃
-    std::uint32_t pad1_u32;
+    std::atomic<std::uint64_t> active_reader_mask;  ///< 第 i 位为 1 表示 readers[i] 活跃（0..63）
     std::uint8_t pad1[40];
 
     // 缓存行 2..5：最多 4 档分级 Slab 池元数据
     ShmSlabTierMeta tiers[kMaxSlabTiers];
 
-    // 缓存行 6..21：最多 16 个独立读端注册与唤醒槽位（FFI 隔离）
+    // 缓存行 6..69：最多 64 个独立读端注册与唤醒槽位（FFI 隔离）
     ShmReaderSlot readers[kMaxShmReaders];
 };
-static_assert(sizeof(ShmControlBlock) == 1408U, "ShmControlBlock must be 1408 bytes");
+static_assert(sizeof(ShmControlBlock) == 4480U, "ShmControlBlock must be 4480 bytes");
 static_assert(std::is_standard_layout_v<ShmControlBlock>,
               "ShmControlBlock must remain standard-layout for cross-process mapping");
 
@@ -366,7 +399,7 @@ struct ShmRegion {
             slot.waiting.store(0U, std::memory_order_relaxed);
             slot.pid.store(my_pid, std::memory_order_relaxed);
             reader_notifiers[idx].Drain();
-            ctrl->active_reader_mask.fetch_or(1U << idx, std::memory_order_seq_cst);
+            ctrl->active_reader_mask.fetch_or(std::uint64_t{1U} << idx, std::memory_order_seq_cst);
             std::uint64_t expected = PackReaderStateGen(new_gen, 2U);
             if (!slot.state_gen.compare_exchange_strong(expected, PackReaderStateGen(new_gen, 1U),
                                                         std::memory_order_acq_rel,
@@ -442,7 +475,8 @@ struct ShmRegion {
                                                    std::memory_order_acquire)) {
             slot.heartbeat_ns.store(axon::osal::MonotonicNowNs(), std::memory_order_release);
             slot.waiting.store(0U, std::memory_order_seq_cst);
-            ctrl->active_reader_mask.fetch_and(~(1U << idx), std::memory_order_seq_cst);
+            ctrl->active_reader_mask.fetch_and(~(std::uint64_t{1U} << idx),
+                                               std::memory_order_seq_cst);
             slot.pid.store(0U, std::memory_order_relaxed);
             slot.heartbeat_ns.store(0U, std::memory_order_relaxed);
             std::uint64_t expected_trans = PackReaderStateGen(gen, 2U);
@@ -461,15 +495,10 @@ struct ShmRegion {
         if (ctrl == nullptr) {
             return;
         }
-        std::uint32_t mask = ctrl->active_reader_mask.load(std::memory_order_seq_cst);
-        while (mask != 0U) {
-            const std::uint32_t bit = mask & (~mask + 1U);
-            std::uint32_t idx = 0U;
-            std::uint32_t tmp = bit;
-            while ((tmp >>= 1U) != 0U) {
-                ++idx;
-            }
-            mask ^= bit;
+        std::uint64_t mask = ctrl->active_reader_mask.load(std::memory_order_seq_cst);
+        while (mask != 0ULL) {
+            const std::uint32_t idx = CountTrailingZeros64(mask);
+            mask &= (mask - 1ULL);
             if (idx >= kMaxShmReaders) {
                 continue;
             }

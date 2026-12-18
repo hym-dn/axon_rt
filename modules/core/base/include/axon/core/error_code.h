@@ -38,6 +38,7 @@ enum class StatusCode : std::uint16_t {
     kBufferTooSmall = 7,       ///< 提供的缓冲区容量不足
     kSerializationFailed = 8,  ///< 序列化或反序列化失败
     kInternalError = 9,        ///< 内部未知错误
+    kUnauthorized = 10,        ///< 未认证、令牌过期或非法凭据（区别于无权限 kPermissionDenied）
 };
 
 /**

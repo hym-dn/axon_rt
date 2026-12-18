@@ -4,7 +4,7 @@
 > **CMake Target**：`axon::comm`（共享/静态库名 `axon_comm`）  
 > **C++ 命名空间**：`axon::comm`  
 > **依赖**：`axon::base`、`axon::osal`、`axon::io`、`axon::serde`（严格遵守单向依赖矩阵，严禁依赖 `axon::soa` 及在公开头文件暴露三方库）  
-> **文档状态**：与当前量产级实现（SHM v5 / 全尺寸零堆 / 车规 E2E / 确定性停机）100% 同步
+> **文档状态**：与当前量产级实现（SHM v6 64 读端 / 全尺寸零堆 / 车规 E2E / 确定性停机）100% 同步
 
 ---
 
@@ -39,7 +39,7 @@ flowchart TB
         ITr["ITransport (General 模式)<br/>LoanSendBuffer / CommitSendBuffer / RequestStopAsync"]
         IDir["IDirectRpcTransport (可选 Direct 模式扩展)"]
         InProc["InProcTransport<br/>3档 Slab (4K/64K/1M) + 8B SBO 异步派发池"]
-        Shm["ShmTransport (v5 协议)<br/>64b 单字原子环槽 + 4档无锁 Slab + 16槽 Per-Reader 唤醒"]
+        Shm["ShmTransport (v6 协议)<br/>64b 单字原子环槽 + 4档无锁 Slab + 64槽 Per-Reader 唤醒"]
         Future["后续扩展插件 (conan options 隔离)<br/>TCP / ZeroMQ / SOME/IP / FDBus / Iceoryx / DDS"]
         ITr --> InProc
         ITr --> Shm
@@ -92,7 +92,7 @@ modules/comm/
     ├── frame.cpp                # FrameHeader 定宽小端编解码、CRC32 与 E2E 状态机校验实现
     ├── transport_registry.cpp   # Transport 创建器注册与查找
     ├── inproc_transport.cpp     # 进程内 3 档 Slab 零堆传输与共享生命周期异步派发池
-    ├── shm_transport.cpp        # 跨进程共享内存 v5 无锁环形队列 + 16 槽 Per-Reader 二值事件唤醒
+    ├── shm_transport.cpp        # 跨进程共享内存 v6 无锁环形队列 + 64 槽 Per-Reader 二值事件唤醒
     ├── pubsub.cpp               # Publisher / Subscriber 原子并发状态管理与 E2E 封装
     ├── rpc.cpp                  # RpcServer / RpcClient 预分配定长槽位池、防 ABA 与在途回调排空
     ├── monitor.cpp              # CommMonitor CallbackGate 闭嘴排空采样实现
@@ -203,27 +203,27 @@ flowchart LR
 
 ---
 
-### 4.2 `ShmTransport`（跨进程共享内存 v5 无锁零拷贝后端）
+### 4.2 `ShmTransport`（跨进程共享内存 v6 无锁零拷贝后端）
 
 #### 4.2.1 共享内存物理内存布局（64B 缓存行对齐，单段连续映射）
 
 ```text
 低地址 (base + 0x0000)
 +======================================================================================+
-| 1. ShmControlBlock (固定 1408B = 22 × 64B 缓存行，彻底消除核间伪共享)                  |
+| 1. ShmControlBlock (固定 4480B = 70 × 64B 缓存行，彻底消除核间伪共享)                  |
 +--------------------------------------------------------------------------------------+
 | CL0  [0x0000..0x003F] 只读配置与初始化栅栏:                                            |
 |      init_state([32b gen | 32b state: 0=空/1=初始化中/2=就绪]) | magic("AXSM") |       |
-|      version(5) | ring_count | tier_count | max_payload_bytes | max_readers(16)      |
+|      version(6) | ring_count | tier_count | max_payload_bytes | max_readers(64)      |
 +--------------------------------------------------------------------------------------+
 | CL1  [0x0040..0x007F] 热路径全局写控 (与 CL0 隔离):                                    |
-|      write_seq (全局发号器) | writer_heartbeat_ns | active_reader_mask (16 位位图)     |
+|      write_seq (全局发号器) | writer_heartbeat_ns | active_reader_mask (64 位位图)     |
 +--------------------------------------------------------------------------------------+
 | CL2..CL5 [0x0080..0x017F] tiers[0..3] (ShmSlabTierMeta, 每档独占 64B 缓存行):         |
 |      free_head([32b ABA tag | 32b idx]) | chunks_offset | payload_bytes | stride | N |
 +--------------------------------------------------------------------------------------+
-| CL6..CL21 [0x0180..0x057F] readers[0..15] (ShmReaderSlot, 每读端独占 64B 缓存行):     |
-|      state_gen([32b gen | 32b state: 0=空/1=过渡/2=活跃]) | waiting(0/1) | pid | hb   |
+| CL6..CL69 [0x0180..0x117F] readers[0..63] (ShmReaderSlot, 每读端独占 64B 缓存行):     |
+|      state_gen([32b gen | 32b state: 0=空/1=活跃/2=过渡]) | waiting(0/1) | pid | hb   |
 +======================================================================================+
 | 2. ShmRingEntry[ring_count] (每槽 16B，无锁单字 64 位原子发布)                          |
 |    atomic<uint64_t> packed: [高36位 lap (0=空, >=1有效) | 低28位 chunk_handle]         |

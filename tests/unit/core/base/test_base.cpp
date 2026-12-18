@@ -56,6 +56,15 @@ void TestResult() {
     auto void_err = Result<void>::Err(MakeError(ErrorDomain::kOsal, StatusCode::kPermissionDenied));
     AXON_ASSERT(!void_err.HasValue());
     AXON_ASSERT(void_err.Error().code == StatusCode::kPermissionDenied);
+
+    // 校验 kUnauthorized 与 kPermissionDenied 正交分离
+    static_assert(static_cast<std::uint16_t>(StatusCode::kUnauthorized) == 10U);
+    const auto unauth_err = MakeError(ErrorDomain::kSoa, StatusCode::kUnauthorized);
+    const auto denied_err = MakeError(ErrorDomain::kSoa, StatusCode::kPermissionDenied);
+    AXON_ASSERT(!unauth_err.Ok());
+    AXON_ASSERT(unauth_err != denied_err);
+    AXON_ASSERT(unauth_err.domain == ErrorDomain::kSoa);
+    AXON_ASSERT(unauth_err.code == StatusCode::kUnauthorized);
 }
 
 void TestSpanAndEndian() {
