@@ -37,9 +37,10 @@
 6. **禁止空闲轮询与确定性派发**：
    - 服务发现 TTL 巡检与 Offer 心跳复用 `EventLoop` 定时器，退出信号通过 OSAL 事件化原语阻塞等待，**严禁**任何形式的 `SleepFor` / 低频轮询兜底；
    - 业务 Method Handler 默认派发至 `CommRuntime::ThreadPool`，避免单个慢 Handler 阻塞同进程服务发现心跳与 TTL 定时器。
-7. **信任边界与容量边界显式化**：
-   - `peer_id` 在通用通道模式下来自请求载荷前缀，**不是**传输层认证身份；IAM 授权钩子仅适用于可信总线域，跨域/不可信网络必须由传输后端提供认证与加密；
-   - 单个 SHM 通道最多 16 个读端进程（`kMaxShmReaders = 16`），SOA 部署必须按通信域规划进程数，详见第 7 章。
+7. **信任边界、容量边界与功能安全边界显式化**：
+   - **安全信任边界**：`peer_id` 在通用通道模式下来自请求载荷前缀，**不是**传输层认证身份；IAM 授权钩子仅适用于可信总线域且仅覆盖 RPC 方法（不覆盖 Event / OneWay / SD 广播），跨域/不可信网络或事件保密诉求必须由传输后端提供认证与加密（如 `SO_PEERCRED` / QNX `ConnectClientInfo` / TLS / SecOC）并配合 Phase 4 `axon::iam`；
+   - **容量边界**：底层 `ShmTransport`（SHM v6）单通道支持最多 **64 个读端进程**（`kMaxShmReaders = 64`，64 位活跃位图按位唤醒），满足主流单域控 SWC 规模；超过 64 进程或跨物理 ECU 须按通信域分通道或切换网络后端，详见第 7 章；
+   - **功能安全合规边界**：当前 E2E 为**车规风格 QM 级自研保护**（`axon::comm` CRC32-IEEE + 32b DataID + 8b Counter + `E2EStateMachine`），**并非**经认证的 AUTOSAR E2E Profile 1/2/4/7 合规实现（如 Profile 4 要求的 `CRC32P4` 多项式、Length 字段与标准偏移），亦不含 ISO 26262 安全手册与形式化安全论证；若目标服务承载 ASIL 信号，须按目标 Profile 4/7 扩展线格式插件并补齐故障注入测试报告与安全手册。
 
 ---
 
@@ -71,48 +72,24 @@ modules/soa/
     └── application.cpp         # Application 状态机与退出事件循环实现
 ```
 
-### 2.2 对底层模块的最小增量补齐
+### 2.2 对底层模块的 5 处最小增量补齐（均已落地并通过单元测试与 21 进程跨进程验收）
 
-遵循“缺少底层原语时先干净下沉、严禁上层写临时 workaround”原则，在进入 `modules/soa` 编码前需先对 `axon::base`、`axon::osal` 与 `axon::comm` 做以下向后兼容的最小补齐（每项均须附带单元测试）：
+遵循“缺少底层原语时先干净下沉、严禁上层写临时 workaround”原则，在进入 `modules/soa` 编码前已对 `axon::base`、`axon::osal` 与 `axon::comm` 完成以下 5 处向后兼容的底层补齐并全量通过 CTest：
 
 1. **`axon::core::StatusCode`（`modules/core/base/include/axon/core/error_code.h`）**：
-   - 新增 `kUnauthorized = 10`（未认证 / 令牌过期 / 非法令牌），与现有 `kPermissionDenied = 4`（身份合法但无权限）正交分离，使 `ServiceProxy` 能够精准区分“应触发重鉴权（401）”与“永久无权限禁止重试（403）”。
-2. **`axon::comm::RpcContext`（`modules/comm/include/axon/comm/rpc.h` & `src/rpc.cpp`）**：
-   - 新增只读方法 `[[nodiscard]] std::uint64_t PeerClientId() const noexcept;`。
+   - 已新增 `kUnauthorized = 10`（未认证 / 令牌过期 / 非法令牌），与现有 `kPermissionDenied = 4`（身份合法但无权限）正交分离，使 `ServiceProxy` 能够精准区分“应触发重鉴权（401）”与“永久无权限禁止重试（403）”。
+2. **`axon::osal` 事件化退出信号桥（`modules/core/osal/include/axon/osal/process.h` & `src/process.cpp`）**：
+   - 已新增 `[[nodiscard]] axon::core::Result<bool> WaitForShutdown(Milliseconds timeout = Milliseconds(-1)) noexcept;`，并与 `InstallShutdownSignalHandler()` / `RequestShutdown()` / `ResetShutdownRequest()` 协同：
+     - **POSIX / QNX**：采用异步信号安全 `self-pipe`（`O_NONBLOCK | O_CLOEXEC`）+ `sigaction` + `poll()`（抗 `EINTR`），信号处理函数仅执行 1 字节非阻塞 `write`；
+     - **Windows**：采用 `SetConsoleCtrlHandler` + 手动重置 Win32 `Event` + `std::signal` 自动重挂，电平触发广播唤醒全部等待线程，空闲 CPU 占用 0%，彻底杜绝任何轮询兜底。
+3. **`axon::comm::RpcContext`（`modules/comm/include/axon/comm/rpc.h` & `src/rpc.cpp`）**：
+   - 已新增只读方法 `[[nodiscard]] std::uint64_t PeerClientId() const noexcept;`。
    - 通用通道模式在解包请求前缀 8B `client_id` 时直接存入成员（零解析开销、零堆分配）；直连模式由传输插件填充，供 `CallContext` 与 `IServiceAccessController` 识别跨进程调用方身份。
-3. **`axon::comm::CommRuntime`（`modules/comm/include/axon/comm/runtime.h` & `src/runtime.cpp`）**：
-   - 新增只读方法 `[[nodiscard]] std::weak_ptr<axon::io::EventLoop> EventLoop() const noexcept;`；
-   - 新增只读方法 `[[nodiscard]] bool IsOnManagedCallbackThread() const noexcept;`（覆盖 EventLoop、ThreadPool 与 SHM 收包回调线程，供 SOA 阻塞调用入口统一防死锁检测）。
-   - `ServiceDiscovery` 复用 `CommRuntime` 托管的事件循环执行周期 `Offer` 心跳与 TTL 巡检定时器，**整进程零额外后台线程**，且与 `CommRuntime` 共享 `IsInLoopThread()` 防自死锁保护。
-4. **`axon::osal::ShutdownSignalEvent`（新增 `modules/core/osal/include/axon/osal/signal_event.h` & `src/signal_event.cpp`）**：
-   - 将操作系统退出信号事件化，供 `Application::Run()` 阻塞等待（严禁轮询兜底）：
-     ```cpp
-     namespace axon::osal {
-
-     class ShutdownSignalEvent : private axon::core::NonCopyable {
-     public:
-         ShutdownSignalEvent() noexcept;
-         ~ShutdownSignalEvent() noexcept;
-
-         /// @brief 安装 SIGINT/SIGTERM 捕获并创建可阻塞等待的事件对象（POSIX: self-pipe/signalfd；Win32: 手动复位事件）。
-         [[nodiscard]] axon::core::Result<void> Install() noexcept;
-
-         /// @brief 阻塞等待退出信号或 Request() 触发（可被自身 Request()/Stop 唤醒，空闲 0% CPU）。
-         [[nodiscard]] axon::core::Result<void> Wait() noexcept;
-
-         /// @brief 线程安全且异步信号安全地触发退出事件（信号处理函数内仅做 write/SetEvent）。
-         void Request() noexcept;
-
-         /// @brief 查询是否已触发。
-         [[nodiscard]] bool IsRequested() const noexcept;
-
-         /// @brief 复位事件（仅用于测试隔离）。
-         void Reset() noexcept;
-     };
-
-     }  // namespace axon::osal
-     ```
-   - POSIX/QNX 侧必须在信号处理函数中只执行异步信号安全操作（写 self-pipe 或 `signalfd` 通知），不得在信号上下文调用锁/条件变量/内存分配。
+4. **`axon::comm::CommRuntime`（`modules/comm/include/axon/comm/runtime.h` & `src/runtime.cpp`）**：
+   - 已新增只读方法 `[[nodiscard]] std::weak_ptr<axon::io::EventLoop> EventLoop() const noexcept;`，供 `ServiceDiscovery` 复用运行时事件循环执行周期 Offer 心跳与 TTL 巡检定时器（整进程零额外后台线程）；
+   - 已新增只读方法 `[[nodiscard]] bool IsOnManagedThread() const noexcept;`（覆盖 EventLoop、ThreadPool 与全部已挂载 Transport 接收线程，含停机排空期），供 SOA 阻塞调用入口统一防死锁检测。
+5. **`axon::comm::ShmTransport` v6 读端扩容（`modules/comm/src/shm_transport.cpp`）**：
+   - 已将单通道并发读端上限由 `16` 扩容至 **`kMaxShmReaders = 64U`**（`kShmVersion = 6U`，`ShmControlBlock` 固定 4480B = 70 × 64B 缓存行），`active_reader_mask` 升至 64 位原子位图并采用 `CountTrailingZeros64` O(1) 按活跃位精确唤醒，已通过 35 并发读端单测与 21 独立进程单 SHM 通道跨进程验证。
 
 ---
 
@@ -204,16 +181,17 @@ struct SdPacket {
     std::uint16_t minor_version{0U};        ///< 次版本（kFind 表示最低要求版本）
     std::uint32_t ttl_ms{0U};               ///< 租约有效期（毫秒，仅 kOffer 有效；0 表示无效）
     std::uint32_t heartbeat_hint_ms{0U};    ///< 发布方当前 Offer 广播周期（毫秒），接收端校验 ttl_ms >= 3*heartbeat_hint_ms 并透出到 DiscoveredService 供监控
+    std::uint32_t offer_seq{0U};            ///< 同实例生命周期内严格自增的报文序号（从 1 开始；过滤同实例网络乱序旧帧，周期发包仅原地回写 4B 零堆分配）
     std::uint64_t provider_pid{0U};         ///< 发布方进程 PID
-    std::uint64_t provider_epoch{0U};       ///< 发布方实例启动代次（系统单调时钟派生，严格递增）
+    std::uint64_t provider_epoch{0U};       ///< 跨进程重启与跨 ECU 冷重启递增代次（见 §4.3）
     std::string service_name{};             ///< 服务逻辑名（1..64B）
     std::string transport_name{};           ///< 服务业务通道所在传输名（空串表示默认传输）
 };
 ```
 
-- **畸形报文防护**：收包端严格校验 `magic == 0x41585344U`、`protocol_version == 1U`、`kind ∈ {1,2,3}`、`wire_codec <= 2`、`service_name` 非空且合法；非法帧静默丢弃并计入 `malformed_packets` 诊断，不崩溃、不污染发现表。
+- **畸形报文防护**：收包端严格校验 `magic == 0x41585344U`、`protocol_version == 1U`、`kind ∈ {1,2,3}`、`wire_codec <= 2`、`service_name` 非空且合法、`kOffer`/`kStopOffer` 时 `provider_epoch > 0 && offer_seq > 0`；非法帧静默丢弃并计入 `malformed_packets` 诊断，不崩溃、不污染发现表。
 - **有界发现表**：远端实例表容量上限由 `DiscoveryConfig::max_remote_instances`（默认 256）控制；表满且收到新实例时丢弃该 Offer 并计入 `table_overflow_drops`，禁止无界增长。
-- **零堆心跳**：Offer 报文按配置预编码到固定栈/成员缓冲（无 `std::string` 重复构造），周期心跳直接 `Publisher::Publish(ConstByteSpan)` 发布。
+- **零堆心跳**：Offer 报文按配置预编码到固定成员缓冲（无 `std::string` 重复构造），周期心跳仅在固定偏移原地写入递增后的 4B `offer_seq` 后直接 `Publisher::Publish(ConstByteSpan)` 发布。
 
 ### 4.2 服务发现交互与崩溃自愈时序
 
@@ -258,17 +236,20 @@ sequenceDiagram
     Bus-->>SDB: 检测 epoch 严格增大 → 更新记录并回调 on_avail(kRestarted)
 ```
 
-### 4.3 `provider_epoch` 生成、去重、乱序与冲突收敛规则
+### 4.3 `provider_epoch` 生成、同实例 `offer_seq` 保序、乱序与冲突收敛规则
 
-1. **`provider_epoch` 生成（跨重启严格递增）**：
-   - 每次 `OfferService()`（本地首次上线）生成 `epoch = MonotonicNowNs()`（系统级单调时钟）；若与本地最近一次已发布 epoch 相等或更小（时钟分辨率边界），则取 `last_epoch + 1`；
-   - 同一次系统启动周期内进程重启后 `MonotonicNowNs()` 必然更大；整 ECU 重启后所有节点发现缓存均为空，不需要跨重启比较旧 epoch；
-   - **禁止**使用“进程内从 1 自增的计数器”或纯 PID 作为 epoch。
-2. **同键去重与乱序处理**：以 `(service_name, instance_id, major)` 为键维护 `entry{provider_pid, provider_epoch, deadline_ns, ...}`：
-   - `kOffer` 且 `epoch > entry.epoch`：视为发布方重启/更高代次接管，更新记录并触发 `kRestarted`（若此前可用）或 `kAvailable`；若此前记录尚未过期且 `provider_pid` 不同，额外计入 `conflict_offers` 诊断（仍只接受高 epoch 方，不抖动）；
-   - `kOffer` 且 `epoch == entry.epoch` 且 `provider_pid` 一致：仅刷新 `deadline_ns`，**不重复触发回调**；
+1. **`provider_epoch` 生成（兼顾同机重启与跨 ECU 冷重启）**：
+   - 每次 `OfferService()`（本地新上线）生成 64 位非零 `provider_epoch`：
+     - 若系统壁钟有效（`SystemNowNs()` 晚于 2020-01-01，即具备 RTC 或 gPTP 校时）：构造 `candidate = ((utc_ms & 0x3FFFFFFFFFFULL) << 22U) | salt_22b`（高 42 位 UTC 毫秒可用至公元 2109 年，低 22 位混入 `pid ^ MonotonicNowNs() ^ seq`），确保**即使单台 ECU 单独冷重启导致单调时钟归零，新实例的 `provider_epoch` 仍严格大于重启前旧值**；
+     - 若无有效壁钟（嵌入式板卡未配 RTC 且未完成 gPTP 同步）：自动回退使用 `MonotonicNowNs()`（满足同机 SHM 同次上电周期内进程重启严格递增）；
+     - 无论哪条路径，进程内均与原子高水位比较取 `epoch = std::max(candidate, last_epoch + 1ULL)` 且跳过 `0`；
+   - **禁止**使用“进程内从 1 自增的计数器”或纯 PID 作为 epoch；
+   - **多 ECU 无时钟场景演进说明**：若未来跨 ECU 网络域部署在既无 RTC/gPTP 又无持久化 `boot_counter` 的节点上，接入 SOME/IP / FDBus 时需改用高熵随机 `boot_session_id`（解耦重启识别与大小比较）并继续依赖 `offer_seq` 过滤同实例乱序旧包。
+2. **同键去重、同实例 `offer_seq` 保序与乱序处理**：以 `(service_name, instance_id, major)` 为键维护 `entry{provider_pid, provider_epoch, last_offer_seq, deadline_ns, ...}`：
+   - `kOffer` 且 `epoch > entry.epoch`：视为发布方重启/更高代次接管，更新记录（含 `last_offer_seq = pkt.offer_seq`）并触发 `kRestarted`（若此前可用）或 `kAvailable`；若此前记录尚未过期且 `provider_pid` 不同，额外计入 `conflict_offers` 诊断（仍只接受高 epoch 方，不抖动）；
+   - `kOffer` 且 `epoch == entry.epoch` 且 `provider_pid` 一致：仅当 `pkt.offer_seq > entry.last_offer_seq` 时接受续租并更新 `last_offer_seq` 与 `deadline_ns`（**不重复触发回调**）；`pkt.offer_seq <= entry.last_offer_seq` 视为网络乱序/重放旧帧，忽略并计入 `stale_packets_ignored`；
    - `kOffer` 且 `epoch < entry.epoch`，或 `epoch == entry.epoch` 但 `provider_pid` 不同：**忽略**并计入 `stale_packets_ignored`（防止旧代次延迟报文或伪造报文回写）；
-   - `kStopOffer` 仅当 `epoch == entry.epoch` 且 `provider_pid` 一致时生效，立即摘除并回调 `kUnavailable`；否则忽略并计入 `stale_packets_ignored`。
+   - `kStopOffer` 仅当 `epoch == entry.epoch` 且 `provider_pid` 一致且 `pkt.offer_seq > entry.last_offer_seq` 时生效，立即摘除并回调 `kUnavailable`；否则忽略并计入 `stale_packets_ignored`。
    - 该规则保证双提供者冲突（脑裂）时**只按最高 epoch 收敛一次**，旧提供者后续广播因 epoch 较低被持续忽略，不会产生每周期 `kRestarted` 抖动。
 3. **回调去重规则**：仅在 `kUnavailable -> kAvailable`、`kAvailable -> kUnavailable` 或更高 epoch 接管时触发 `FindServiceCallback`；相同 `(pid, epoch)` 的周期 `kOffer` 只刷新 TTL。
 4. **动态调整心跳周期**：`ServiceSkeleton::ResetOfferInterval(Milliseconds)`（内部委托 `ServiceDiscovery::ResetOfferInterval(OfferHandle, Milliseconds)`，`OfferHandle` 为 Discovery 内部句柄）支持运行期动态调整指定 Offer 的广播周期；`OfferService` 入口强制校验 `offer_interval_ms >= 50ms`，并在内部保证实际 `ttl_ms = max(configured_ttl, 3 * offer_interval_ms)`，同步写入 `SdPacket::ttl_ms` 与 `heartbeat_hint_ms`，避免心跳间隔大于 TTL 造成误摘除。
@@ -428,7 +409,7 @@ struct DiscoveredService {
 
 ### 5.2 全传输 E2E 状态机与 `Sample<T>`（`types.h` & `proxy.h`）
 
-对齐 AUTOSAR E2E SM 的四态模型并给出 AxonRT 精确转移语义，所有字段严格默认值初始化，在 `InProc` / `SHM` / 未来后端统一生效：
+参考 AUTOSAR E2E SM 的四态模型给出 AxonRT 精确转移语义（**QM 级车规风格自研实现，非认证 AUTOSAR E2E Profile 1/2/4/7 合规库**；若业务涉及 ASIL 安全信号，须按目标 Profile 4/7 在 `axon::comm` 扩展标准 CRC 多项式/布局插件并补充独立故障注入报告与安全手册），所有字段严格默认值初始化，在 `InProc` / `SHM` / 未来后端统一生效：
 
 ```cpp
 enum class E2ESmState : std::uint8_t {
@@ -854,7 +835,7 @@ stateDiagram-v2
     kStopping --> kStopped: OnShutdown() → StopOffer → 停 Skeleton → 停 Proxy → 停 Framework (SD → CommRuntime)
 ```
 
-- `Application::Run()` 使用 `axon::osal::ShutdownSignalEvent` 阻塞等待退出事件（**严禁**高频率空转轮询或低频 `SleepFor` 巡检兜底）；`RequestShutdown()` 通过 `Request()` 唤醒同一事件，`Start()` 的异常自动回滚路径与 `Stop()` 均幂等。
+- `Application::Run()` 安装 `axon::osal::InstallShutdownSignalHandler()` 后调用 `axon::osal::WaitForShutdown()` 阻塞等待退出事件（**严禁**高频率空转轮询或低频 `SleepFor` 巡检兜底）；`RequestShutdown()` 通过 `axon::osal::RequestShutdown()` 唤醒同一事件，`Start()` 的异常自动回滚路径与 `Stop()` 均幂等。
 
 ---
 
@@ -874,7 +855,7 @@ Application::state_mutex_
 
 1. **严格锁外回调**：`ServiceDiscovery`、`ServiceSkeleton`、`ServiceProxy` 在触发任何用户回调（`AvailabilityCallback`、`SubscriptionStateCallback`、`E2EErrorCallback`、`set_validator`、`IServiceAccessController`、`CallContext` Handler）前，**必须先拷贝回调/目标对象到栈局部变量并释放内部锁**。
 2. **闭嘴排空（`CallbackGate`）**：`ServiceDiscovery::StopFindService()`、`EventSubscription::Stop()`、`ServiceSkeleton::Stop()`、`ServiceProxy::Stop()` 均追踪 `inflight_callbacks` + `drain_cv`，并支持线程局部自身回调重入检测（扣除自身计数后等待其他线程并发回调归零），确保 `Stop()` 返回后零幽灵回调、零 UAF。
-3. **阻塞 API 受管线程统一拦截**：`ServiceProxy::Call()`、`ServiceProxy::WaitForAvailable()`、`FieldProxy::Get()` / `Set()` 在入口检测 `CommRuntime::IsOnManagedCallbackThread()`（覆盖 EventLoop / ThreadPool / SHM rx 回调线程），命中直接返回 `MakeSoaError(StatusCode::kInvalidArgument)`，杜绝自死锁与线程池饿死。
+3. **阻塞 API 受管线程统一拦截**：`ServiceProxy::Call()`、`ServiceProxy::WaitForAvailable()`、`FieldProxy::Get()` / `Set()` 在入口检测 `CommRuntime::IsOnManagedThread()`（覆盖 EventLoop / ThreadPool / 全部已挂载 Transport 接收线程），命中直接返回 `MakeSoaError(StatusCode::kInvalidArgument)`，杜绝自死锁与线程池饿死。
 4. **默认 Handler 派发与短时约束**：
    - Skeleton 的 Method / Field Get / Field Set Handler 默认经 `SkeletonOptions::handler_dispatch_mode = kThreadPool` 派发到 `CommRuntime::ThreadPool`，避免阻塞服务发现定时器与其他服务；
    - 若业务显式选择 `kEventLoop`，Handler、`Authorize`、`set_validator` 必须短时非阻塞（禁止阻塞 I/O、同步 RPC、长临界区），设计文档与代码注释强制标注；
@@ -887,14 +868,14 @@ Application::state_mutex_
 
 ## 7. 容量、QoS、传输域与信任边界
 
-### 7.1 SHM 通信域与 16 读端容量规划
+### 7.1 SHM v6 通信域与 64 读端容量规划
 
-- `axon::comm` 当前 `ShmTransport` 单通道固定 `kMaxShmReaders = 16`（每进程打开一条 SHM 通道占用一个读端槽位，槽位满时 `ShmTransport::Start()` 返回 `kUnavailable`）。
-- **SOA 通信域定义**：一个命名 `transport` 实例（`QosPolicy::transport_name`）即一个通信域；`ServiceDiscovery` 只在同一通信域内广播 `sd/announce` / `sd/query`，因此**同域进程总数（含服务提供方与消费方）不得超过 16 个**。
+- `axon::comm` `ShmTransport`（SHM v6，已落地）单通道支持 **`kMaxShmReaders = 64`** 个并发读端槽位（64 位 `active_reader_mask` 按位迭代唤醒，每进程打开一条 SHM 通道占用 1 个槽位，槽位满时 `ShmTransport::Start()` 返回 `kUnavailable`）。
+- **SOA 通信域定义**：一个命名 `transport` 实例（`QosPolicy::transport_name`）即一个通信域；`ServiceDiscovery` 只在同一通信域内广播 `sd/announce` / `sd/query`，因此**单条 SHM 通道同域进程总数（含服务提供方与消费方）支持最多 64 个**。
 - **部署约束**：
-  - 进程数 > 16 的域控必须按服务组拆分到多个 SHM 通道（在 `SoaConfig::comm.transports` 中声明多条 SHM 传输入口），跨通道服务发现/调用需由独立路由桥进程或后续 SOME/IP / FDBus 后端承担（本期设计预留，不在 `axon::soa` 内实现跨通道透明转发）；
-  - `ServiceFramework::Start()` 在配置校验阶段拒绝非法传输参数；超过 16 个进程启动第 17 个进程时，`CommRuntime::Start()` 返回 `kUnavailable`，SOA 须原样透传并给出明确错误语义（不得静默降级重试）；
-  - 验收测试必须覆盖 16 进程边界与第 17 进程失败的确定性表现。
+  - 进程数 > 64 或需要高频大帧隔离的域控按功能域拆分到多个 SHM 通道（在 `SoaConfig::comm.transports` 中声明多条 SHM 传输入口，如控制面/SD 通道与高频感知数据通道分离），跨域发现与调用由独立路由桥进程或后续 Phase 2.2b/3 网络后端（`TCP` / `SOME/IP` / `FDBus`）承担；
+  - `ServiceFramework::Start()` 在配置校验阶段拒绝非法传输参数；超过 64 个进程启动第 65 个进程时，`CommRuntime::Start()` 返回 `kUnavailable`，SOA 原样透传并给出明确错误语义（不得静默降级重试）；
+  - 验收测试覆盖 `N > 16`（20+ 进程并发发现/调用）、多 SHM 通道隔离运行与第 65 读端超限返回 `kUnavailable` 的确定性表现。
 - **传输一致性**：Skeleton/Proxy 的业务端点必须与 `ServiceDiscovery` 位于同一通信域（`rpc_qos.transport_name` 与 `DiscoveryConfig::sd_transport_name` 解析后一致）；Proxy 收到 `transport_name` 或 `wire_codec` 与本端期望不一致的 Offer 时不上报 `kAvailable` 并计入对应 `*_mismatch_drops` 诊断。
 - **SHM 有损语义**：同一通信域内所有主题共享单条环形队列，高频/大报文可能覆盖未消费槽位或触发慢读者丢帧；Pub/Sub、OneWay 与 RPC 均为 best-effort（RPC 丢失表现为超时，框架不自动重试，业务须保证幂等）；`StopOffer` 丢失时最坏下线延迟为 TTL 窗口。建议每域按载荷峰值配置 `ShmTransportConfig::max_payload_bytes`（默认 4 KiB）与 `slot_count`，并避免与高频大帧事件混域。
 
@@ -916,7 +897,7 @@ Application::state_mutex_
 
 ### 7.4 与 Phase 3 Step 2 / Phase 4 的无缝对接
 
-- **IDL 代码生成器（`tools/`，Phase 3 Step 2）**：生成三件套 `*_types.h`（纯值 struct + `AXON_SERDE_FIELDS`）、`*_proxy.h`（薄包装 `axon::soa::ServiceProxy` 的强类型方法/事件/属性 API）、`*_skeleton.h`（纯虚业务接口 + 自动注册至 `ServiceSkeleton`），并**强制校验 3.3 的尾部追加兼容规则与默认 E2E/Codec 契约**，实现零样板代码开发。
+- **IDL 代码生成器与 Execution Manifest（`tools/`，Phase 3 Step 2）**：生成三件套 `*_types.h`（纯值 struct + `AXON_SERDE_FIELDS`）、`*_proxy.h`（薄包装 `axon::soa::ServiceProxy` 的强类型方法/事件/属性 API）、`*_skeleton.h`（纯虚业务接口 + 自动注册至 `ServiceSkeleton`），**强制校验 3.3 的尾部追加兼容规则与默认 E2E/Codec 契约**，并补齐 Execution Manifest 配置文件解析与 schema 校验治理（Phase 3 Step 1 由强类型 `SoaConfig` + `AXON_*` 环境变量承担配置装配）。
 - **平台鉴权服务（`axon::iam`，Phase 4）**：提供实现 `IServiceAccessController` 的控制器与认证握手 Handler；IAM 内部维护 `peer_id -> 会话/权限` 表（凭据由认证 Handler 的 `Req` 承载并校验），不依赖 `request_id` 会话键；跨域安全由传输层认证补齐。
 - **SOME/IP / FDBus 后端接入（Phase 3 后期）**：当 `CommConfig` 切换为 `kSomeIp` / `kFdbus`（`kDirect` 模式）时，上层 `ServiceSkeleton` / `ServiceProxy` / `Field` 业务代码零改动。
 
@@ -926,6 +907,6 @@ Application::state_mutex_
 
 | 层次 | 测试套件 | 必测核心场景 |
 | :--- | :--- | :--- |
-| **单元测试** | `tests/unit/soa/test_soa.cpp` | 1. `ServiceVersion` 兼容矩阵、`ServiceInstanceId` 全序比较、名称/字段长度（含 58B 上限与 `__` 保留前缀）/配置非法校验<br>2. `ServiceDiscovery`：先开后启、后开先启（Find 秒级发现）、`StopOffer` 下线、TTL 超时摘除、epoch 严格递增重启检测、低 epoch 旧 Offer/旧 StopOffer 忽略、双提供者冲突仅收敛一次不抖动、发现表容量上限溢出丢包与诊断计数、畸形/截断/非法名称 SD 报文模糊测试<br>3. `ServiceSkeleton` / `ServiceProxy`：同步 `Call`、异步 `AsyncCall`、超时 `kTimeout`、单向 `CallOneWay`、未 Offer/未发现/已 Stop 错误码透传、服务 `transport_name`/`wire_codec` 不匹配不上报可用<br>4. `Event`：值回调与 `Sample<T>` 回调、`E2EStateMachine` 精确转移表全覆盖（含 `kNoData` 遇错保持、`kInit` 超限转 `kInvalid`、`kInvalid` 连续正常恢复）、E2E 配置边界校验、简洁回调整帧过滤、`SubscriptionState` 状态机（`kSubscribing/kSubscribed` 回调与 `kNotSubscribed` 查询）<br>5. `Field`：`Update` 广播 + `Get` 拉取初值 + `Set` 合法采纳/非法拒绝/无 Setter 返回 `kPermissionDenied`、并发 Update/Set/Get 版本单调与乱序 Notifier 丢弃旧值、重启后版本重置与重新 Get<br>6. `IServiceAccessController`：认证方法跳过前置 Authorize 并由 Handler 通过 `CallContext` 绑定 `peer_id` 会话、`kTokenExpired`/`kIllegalToken` 短路返回 `kUnauthorized`、`kNoPermission` 短路返回 `kPermissionDenied`（业务 Handler 0 执行）、`Authorize` 不依赖 `request_id`<br>7. 并发与生命周期：EventLoop 与 ThreadPool 两种受管回调线程内同步 `Call`/`WaitForAvailable`/`Field::Get`/`Set` 均拒回防死锁；慢 Handler 不阻塞 SD 心跳（ThreadPool 默认派发验证）；退订/停机闭嘴排空与回调重入；`SetAvailabilityCallback` 初始快照不漏事件；`Application` 完整状态机与事件化退出（空闲无轮询）、OOM/`noexcept` 与无空壳字段验证<br>8. 兼容性：尾部追加字段旧读端忽略、尾部外变更被 schema 检查拒绝、Codec mismatch 检测 |
-| **跨进程集成测试** | `tests/integration/soa/test_soa_cross_process.cpp` | 双独立进程基于 `SHM` 传输完成跨进程 `ServiceDiscovery` 自动发现、强类型 Method RPC、OneWay、Event（含 E2E `Sample<T>`）、Field `Get`/`Set`/Notifier 闭环、子进程异常退出后的 TTL 过期自动下线检测、进程重启 epoch 变化触发 `kRestarted` 与 Field 重新同步；扩展覆盖 **16 进程边界成功 + 第 17 进程启动返回 `kUnavailable`**、多 SHM 通道分域运行、`StopOffer` 丢失时下线延迟满足 TTL 上界实测 |
-| **质量门禁** | `tools/build_win.ps1` + Sanitizer/长稳压测 + Red-Team 审计 | 0 洁净室违规、0 编译器告警、全量 CTest 100% 通过、ASan/TSan/UBSan 回归通过、发现延迟/下线延迟 P99 基线记录、独立 Red-Team 复审 0 P0 / 0 P1 |
+| **单元测试** | `tests/unit/soa/test_soa.cpp` | 1. `ServiceVersion` 兼容矩阵、`ServiceInstanceId` 全序比较、名称/字段长度（含 58B 上限与 `__` 保留前缀）/配置非法校验<br>2. `ServiceDiscovery`：先开后启、后开先启（Find 秒级发现）、`StopOffer` 下线、TTL 超时摘除、`provider_epoch` 递增重启检测（含有效壁钟跨冷重启路径）、同实例低 `offer_seq` 乱序 Offer/StopOffer 忽略、低 epoch 旧 Offer/旧 StopOffer 忽略、双提供者冲突仅收敛一次不抖动、发现表容量上限溢出丢包与诊断计数、畸形/截断/非法名称 SD 报文模糊测试<br>3. `ServiceSkeleton` / `ServiceProxy`：同步 `Call`、异步 `AsyncCall`、超时 `kTimeout`、单向 `CallOneWay`、未 Offer/未发现/已 Stop 错误码透传、服务 `transport_name`/`wire_codec` 不匹配不上报可用<br>4. `Event`：值回调与 `Sample<T>` 回调、`E2EStateMachine` 精确转移表全覆盖（含 `kNoData` 遇错保持、`kInit` 超限转 `kInvalid`、`kInvalid` 连续正常恢复）、E2E 配置边界校验、简洁回调整帧过滤、`SubscriptionState` 状态机（`kSubscribing/kSubscribed` 回调与 `kNotSubscribed` 查询）<br>5. `Field`：`Update` 广播 + `Get` 拉取初值 + `Set` 合法采纳/非法拒绝/无 Setter 返回 `kPermissionDenied`、并发 Update/Set/Get 版本单调与乱序 Notifier 丢弃旧值、重启后版本重置与重新 Get<br>6. `IServiceAccessController`：认证方法跳过前置 Authorize 并由 Handler 通过 `CallContext` 绑定 `peer_id` 会话、`kTokenExpired`/`kIllegalToken` 短路返回 `kUnauthorized`、`kNoPermission` 短路返回 `kPermissionDenied`（业务 Handler 0 执行）、`Authorize` 不依赖 `request_id`<br>7. 并发与生命周期：EventLoop 与 ThreadPool 两种受管回调线程内同步 `Call`/`WaitForAvailable`/`Field::Get`/`Set` 均拒回防死锁（`IsOnManagedThread()`）；慢 Handler 不阻塞 SD 心跳（ThreadPool 默认派发验证）；退订/停机闭嘴排空与回调重入；`SetAvailabilityCallback` 初始快照不漏事件；`Application` 完整状态机与事件化退出（`WaitForShutdown()` 零空闲轮询）、OOM/`noexcept` 与无空壳字段验证<br>8. 兼容性：尾部追加字段旧读端忽略、尾部外变更被 schema 检查拒绝、Codec mismatch 检测 |
+| **跨进程集成测试** | `tests/integration/soa/test_soa_cross_process.cpp` | 双独立进程基于 `SHM v6` 传输完成跨进程 `ServiceDiscovery` 自动发现、强类型 Method RPC、OneWay、Event（含 E2E `Sample<T>`）、Field `Get`/`Set`/Notifier 闭环、子进程异常退出后的 TTL 过期自动下线检测、进程重启 epoch 变化触发 `kRestarted` 与 Field 重新同步；扩展覆盖 **`N > 16`（20+ 进程并发发现与 RPC）与 64 读端超限第 65 端返回 `kUnavailable`**、多 SHM 通道分域运行、SHM ring 溢出背压下发现与调用韧性、`StopOffer` 丢失时下线延迟满足 TTL 上界实测 |
+| **性能与质量门禁** | `tools/build_win.ps1` + `tests/benchmarks/` + Sanitizer/长稳压测 + Red-Team 审计 | 0 洁净室违规、0 编译器告警、全量 CTest 100% 通过、ASan/TSan/UBSan 回归通过、实测并记录发现延迟/下线延迟与 RPC/Event P99/P999 基线、长稳压测达标、独立 Red-Team 复审 0 P0 / 0 P1 |
