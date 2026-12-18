@@ -39,8 +39,10 @@ add_subdirectory(modules/core/io)
 add_subdirectory(modules/serialization)
 add_subdirectory(modules/comm)
 
+# --- SOA 服务框架层（Phase 3）---
+add_subdirectory(modules/soa)
+
 # 后续按阶段启用：
-# add_subdirectory(modules/soa)
 # add_subdirectory(modules/platform)
 # add_subdirectory(modules/hal)
 

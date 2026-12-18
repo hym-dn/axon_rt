@@ -19,3 +19,9 @@ add_test(NAME axon_serde_test COMMAND axon_serde_test)
 add_executable(axon_comm_test comm/test_comm.cpp)
 target_link_libraries(axon_comm_test PRIVATE axon::comm)
 add_test(NAME axon_comm_test COMMAND axon_comm_test)
+
+# SOA 服务框架层（Phase 3）单元测试
+add_executable(axon_soa_test soa/test_soa.cpp)
+target_link_libraries(axon_soa_test PRIVATE axon::soa)
+target_include_directories(axon_soa_test PRIVATE "${CMAKE_SOURCE_DIR}/modules/soa/src")
+add_test(NAME axon_soa_test COMMAND axon_soa_test)
