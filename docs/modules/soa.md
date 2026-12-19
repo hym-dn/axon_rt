@@ -153,7 +153,7 @@ inline constexpr std::uint16_t kAnyInstanceId = 0xFFFFU;
    - 该规则由 Phase 3 Step 2 的 IDL 代码生成器在 schema 比对阶段强制校验，不满足即拒绝生成并报错。
 2. **编解码配置一致性**：业务载荷的 `CodecConfig`（`CompactBinary` / `SomeIp`）属于接口契约的一部分，由 IDL 生成代码显式写入 Proxy/Skeleton 的 `QosPolicy::codec`，并通过 SD 报文的 `wire_codec` 字段在发现阶段交叉校验；发现到的 `wire_codec` 与本端期望不一致时视为不兼容服务（不上报 `kAvailable`，计入 `transport_mismatch_drops` 以外的 `codec_mismatch_drops`）。
 3. **默认线格式**：SD 控制面固定使用 `CompactBinary`（不受 `SoaConfig::default_codec` 影响）；`SoaConfig::default_codec` 仅作为未显式指定业务 `QosPolicy::codec` 时的缺省值。
-4. **SD 报文演进**：`SdPacket::protocol_version` 不匹配的报文一律静默丢弃并计入诊断；未来升级协议版本时，新版本代码必须显式支持解析旧版本报文，不得依赖位置编码的“尾部忽略”行为。
+4. **SD 报文演进**：`SdPacketView::protocol_version` 不匹配的报文一律静默丢弃并计入诊断；未来升级协议版本时，新版本代码必须显式支持解析旧版本报文，不得依赖位置编码的“尾部忽略”行为（收端严格校验 `pos == wire.Size()` 拒绝尾部垃圾字节）。
 
 ---
 
@@ -164,13 +164,15 @@ inline constexpr std::uint16_t kAnyInstanceId = 0xFFFFU;
 控制面报文通过 `axon::serde` 的 `CodecConfig::CompactBinary()`（小端定宽）编解码，不引入 JSON 解析开销：
 
 ```cpp
+/// @brief [热路径/协议视图] SD 控制面消息类型枚举
 enum class SdMessageKind : std::uint8_t {
     kOffer = 1U,      ///< 服务端上线通知或周期租约续期
     kStopOffer = 2U,  ///< 服务端显式下线通知
     kFind = 3U,       ///< 客户端主动探测在线服务
 };
 
-struct SdPacket {
+/// @brief [热路径/协议视图] 零拷贝 SD 报文视图（严禁含 std::string/std::vector，须保持 trivially copyable）
+struct SdPacketView {
     std::uint32_t magic{0x41585344U};       ///< 魔数 "AXSD"
     std::uint8_t protocol_version{1U};      ///< SD 协议版本（当前为 1）
     std::uint8_t kind{0U};                  ///< SdMessageKind
@@ -184,9 +186,10 @@ struct SdPacket {
     std::uint32_t offer_seq{0U};            ///< 同实例生命周期内严格自增的报文序号（从 1 开始；过滤同实例网络乱序旧帧，周期发包仅原地回写 4B 零堆分配）
     std::uint64_t provider_pid{0U};         ///< 发布方进程 PID
     std::uint64_t provider_epoch{0U};       ///< 跨进程重启与跨 ECU 冷重启递增代次（见 §4.3）
-    std::string service_name{};             ///< 服务逻辑名（1..64B）
-    std::string transport_name{};           ///< 服务业务通道所在传输名（空串表示默认传输）
+    std::string_view service_name{};        ///< 服务逻辑名只读零拷贝视图（1..64B，生命周期绑定入站 wire 缓冲）
+    std::string_view transport_name{};      ///< 服务业务通道所在传输名只读零拷贝视图（空串表示默认传输）
 };
+static_assert(std::is_trivially_copyable_v<SdPacketView>);
 ```
 
 - **畸形报文防护**：收包端严格校验 `magic == 0x41585344U`、`protocol_version == 1U`、`kind ∈ {1,2,3}`、`wire_codec <= 2`、`service_name` 非空且合法、`kOffer`/`kStopOffer` 时 `provider_epoch > 0 && offer_seq > 0`；非法帧静默丢弃并计入 `malformed_packets` 诊断，不崩溃、不污染发现表。
@@ -252,7 +255,7 @@ sequenceDiagram
    - `kStopOffer` 仅当 `epoch == entry.epoch` 且 `provider_pid` 一致且 `pkt.offer_seq > entry.last_offer_seq` 时生效，立即摘除并回调 `kUnavailable`；否则忽略并计入 `stale_packets_ignored`。
    - 该规则保证双提供者冲突（脑裂）时**只按最高 epoch 收敛一次**，旧提供者后续广播因 epoch 较低被持续忽略，不会产生每周期 `kRestarted` 抖动。
 3. **回调去重规则**：仅在 `kUnavailable -> kAvailable`、`kAvailable -> kUnavailable` 或更高 epoch 接管时触发 `FindServiceCallback`；相同 `(pid, epoch)` 的周期 `kOffer` 只刷新 TTL。
-4. **动态调整心跳周期**：`ServiceSkeleton::ResetOfferInterval(Milliseconds)`（内部委托 `ServiceDiscovery::ResetOfferInterval(OfferHandle, Milliseconds)`，`OfferHandle` 为 Discovery 内部句柄）支持运行期动态调整指定 Offer 的广播周期；`OfferService` 入口强制校验 `offer_interval_ms >= 50ms`，并在内部保证实际 `ttl_ms = max(configured_ttl, 3 * offer_interval_ms)`，同步写入 `SdPacket::ttl_ms` 与 `heartbeat_hint_ms`，避免心跳间隔大于 TTL 造成误摘除。
+4. **动态调整心跳周期**：`ServiceSkeleton::ResetOfferInterval(Milliseconds)`（内部委托 `ServiceDiscovery::ResetOfferInterval(OfferHandle, Milliseconds)`，`OfferHandle` 为 Discovery 内部句柄）支持运行期动态调整指定 Offer 的广播周期；`OfferService` 入口强制校验 `offer_interval_ms >= 50ms`（且 `<= UINT32_MAX / 3`），并在内部保证实际 `ttl_ms = max(configured_ttl, 3 * offer_interval_ms)`，同步写入 `SdPacketView::ttl_ms` 与 `heartbeat_hint_ms`，避免心跳间隔大于 TTL 造成误摘除。
 5. **防错过初始就绪事件**：
    - `StartFindService()` 若本地缓存表已存在匹配的在线服务，会在登记监听后**异步投递到 `EventLoop`** 触发一次初始 `kAvailable` 通知（不持锁同步重入调用线程）；
    - `SetAvailabilityCallback()` 同样在登记后异步投递一次当前快照（`kAvailable` 或 `kUnavailable`），消除“查询 `Availability()` 与注册回调之间状态变化”的漏事件窗口；
@@ -365,6 +368,8 @@ struct DiscoveryConfig {
     std::uint32_t offer_ttl_ms{2000U};       ///< 租约 TTL（毫秒，运行时自动夹紧为 >= 3 * offer_interval_ms）
     std::uint32_t ttl_check_interval_ms{200U};  ///< 消费端 TTL 过期巡检周期（毫秒，下限 10ms）
     std::uint32_t max_remote_instances{256U};   ///< 远端发现表容量上限（有界内存）
+    std::uint32_t max_local_offers{64U};        ///< 本地 Offer 表容量上限（Start 一次性预留，防滥用 DoS）
+    std::uint32_t max_listeners{128U};          ///< 发现监听器容量上限（Start 一次性预留，防滥用 DoS）
 };
 
 /// @brief SOA 框架总配置（无空壳字段）

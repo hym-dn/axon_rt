@@ -28,6 +28,10 @@ inline constexpr std::size_t kMaxFieldNameLen = 58U;
 /// @brief 周期 Offer 广播间隔硬下限（50ms），防止误配高频广播引发 SD 控制面风暴。
 inline constexpr std::uint32_t kMinOfferIntervalMs = 50U;
 
+/// @brief 周期 Offer 广播间隔硬上限（`UINT32_MAX / 3`），确保发端 `3 * interval` 与收端 64 位校验对称不溢出。
+inline constexpr std::uint32_t kMaxOfferIntervalMs =
+    (std::numeric_limits<std::uint32_t>::max)() / 3U;
+
 /// @brief 消费端 TTL 过期巡检周期硬下限（10ms），防止过密定时器空耗 EventLoop CPU。
 inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 
@@ -125,7 +129,9 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 [[nodiscard]] inline bool IsValidDiscoveryConfig(const DiscoveryConfig& cfg) noexcept {
     return IsValidTransportName(cfg.sd_transport_name) &&
            cfg.offer_interval_ms >= kMinOfferIntervalMs &&
-           cfg.ttl_check_interval_ms >= kMinTtlCheckIntervalMs && cfg.max_remote_instances >= 1U;
+           cfg.offer_interval_ms <= kMaxOfferIntervalMs &&
+           cfg.ttl_check_interval_ms >= kMinTtlCheckIntervalMs && cfg.max_remote_instances >= 1U &&
+           cfg.max_local_offers >= 1U && cfg.max_listeners >= 1U;
 }
 
 /**

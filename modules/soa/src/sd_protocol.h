@@ -123,31 +123,31 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     }
 
     std::size_t pos = 0U;
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.magic);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.magic));
     pos += 4U;
     out[pos++] = pkt.protocol_version;
     out[pos++] = pkt.kind;
     out[pos++] = pkt.wire_codec;
     out[pos++] = pkt.reserved;
-    (void)axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.instance_id);
+    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.instance_id));
     pos += 2U;
-    (void)axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.major_version);
+    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.major_version));
     pos += 2U;
-    (void)axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.minor_version);
+    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.minor_version));
     pos += 2U;
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.ttl_ms);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.ttl_ms));
     pos += 4U;
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.heartbeat_hint_ms);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.heartbeat_hint_ms));
     pos += 4U;
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.offer_seq);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.offer_seq));
     pos += 4U;
-    (void)axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_pid);
+    static_cast<void>(axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_pid));
     pos += 8U;
-    (void)axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_epoch);
+    static_cast<void>(axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_epoch));
     pos += 8U;
 
     const auto svc_len = static_cast<std::uint32_t>(pkt.service_name.size());
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), svc_len);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), svc_len));
     pos += 4U;
     if (svc_len > 0U) {
         std::memcpy(out.Data() + pos, pkt.service_name.data(), svc_len);
@@ -155,7 +155,7 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     }
 
     const auto tr_len = static_cast<std::uint32_t>(pkt.transport_name.size());
-    (void)axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), tr_len);
+    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), tr_len));
     pos += 4U;
     if (tr_len > 0U) {
         std::memcpy(out.Data() + pos, pkt.transport_name.data(), tr_len);
@@ -269,6 +269,13 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     out.transport_name =
         tr_len == 0U ? std::string_view{}
                      : std::string_view(reinterpret_cast<const char*>(wire.Data() + pos), tr_len);
+    pos += tr_len;
+
+    // 严格拒绝尾部夹带多余垃圾字节的畸形帧（不依赖位置编码的“尾部忽略”行为）
+    if (pos != wire.Size()) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kSerializationFailed));
+    }
 
     if (!IsValidUserSymbol(out.service_name, kMaxIdentifierLen) ||
         !IsValidTransportName(out.transport_name)) {

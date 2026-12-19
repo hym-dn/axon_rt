@@ -195,6 +195,8 @@ struct DiscoveryConfig {
     std::uint32_t offer_ttl_ms{2000U};           ///< 租约有效期 TTL（毫秒，运行时强制夹紧 `>= 3 * offer_interval_ms`）
     std::uint32_t ttl_check_interval_ms{200U};   ///< 消费端 TTL 过期巡检定时器周期（毫秒，下限 10ms）
     std::uint32_t max_remote_instances{256U};    ///< 远端发现表最大条目上限（有界内存，防恶意洪泛 DoS，须 >= 1）
+    std::uint32_t max_local_offers{64U};         ///< 本进程同时发布的本地 Offer 上限（`Start()` 一次性预留，须 >= 1）
+    std::uint32_t max_listeners{128U};           ///< 本进程同时注册的发现监听器上限（`Start()` 一次性预留，须 >= 1）
 };
 
 /**

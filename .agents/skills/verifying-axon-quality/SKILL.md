@@ -26,8 +26,8 @@ ctest --test-dir build --output-on-failure -C Release
 2. **Conan 依赖与工具链生成**：执行 `conan install . --build=missing -s compiler.cppstd=17`（交叉编译目标板时附带 `-pr:h <qnx_profile>`），生成 `CMakeToolchain`、`CMakeDeps` 与 `compile_commands.json`。
 3. **CMake 配置与编译**：执行 `conan build . -s compiler.cppstd=17`（或使用生成的 CMake Preset），确认所有已启用目标在高严格告警下顺利编译通过。
 4. **代码格式与静态分析（车载规范门禁）**：若环境安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对 `modules/` 源码执行检查，确保符合 MISRA C++:2023 / AUTOSAR C++14 核心安全子集。
-5. **运行单元测试**：在 `build` 目录执行 `ctest --output-on-failure`，逐项检查失败用例。
-6. **输出验证报告**：清晰汇总洁净室扫描结果、Conan Profile 信息、静态检查状态、已构建目标及测试通过率。
+5. **运行单元测试（含热路径零堆验证）**：在 `build` 目录执行 `ctest --output-on-failure`（必要时加 `--repeat until-fail:5` 防并发偶发），并核对涉及编解码/收发/心跳/巡检的模块单测已包含 `operator new` 计数守卫的零堆断言（覆盖 `> 32B` 字符串绕过 SSO）。
+6. **输出验证报告**：清晰汇总洁净室扫描结果、Conan Profile 信息、静态检查状态、热路径零堆断言覆盖情况、已构建目标及测试通过率。
 
 ## 红线与约束
 

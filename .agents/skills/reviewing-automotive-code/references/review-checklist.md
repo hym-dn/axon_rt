@@ -14,7 +14,8 @@
 
 ## 3. 内存与实时确定性（Blocker / Warning）
 - [ ] 是否完全避免裸 `new`/`delete`、`malloc`/`free`？
-- [ ] 通信收发、序列化、回调分发等热路径是否存在隐式堆分配（如临时 `std::string`、`std::vector` 扩容、`std::function` 大捕获对象）？
+- [ ] **类型成员表审计（强制）**：逐一列出本次新增/修改的 `struct`/`class` 及其调用路径归属（控制面 vs 热路径/协议/收发/定时）；协议视图、内部槽位、定时器任务体是否**完全不含** `std::string`/`std::vector`/`std::map`/`std::function`，且附 `static_assert(std::is_trivially_copyable_v<T>)`？
+- [ ] 通信收发、编解码、心跳/巡检、回调分发等热路径是否存在隐式堆分配（如临时 `std::string`、`std::vector` 扩容、`std::function` 大捕获对象、或寄望 15B SSO）？单测是否用 `operator new` 计数守卫 + `> 32B` 字符串验证 0 堆分配？
 - [ ] 缓冲区读写是否全部具备显式长度与边界校验？
 
 ## 4. 并发与生命周期安全（Blocker 级）
