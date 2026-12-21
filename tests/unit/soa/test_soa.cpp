@@ -16,12 +16,40 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+namespace {
+
+thread_local bool g_track_thread_allocs = false;
+thread_local std::uint64_t g_thread_alloc_count = 0U;
+std::atomic<bool> g_track_global_allocs{false};
+std::atomic<std::uint64_t> g_global_alloc_count{0U};
+
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (g_track_thread_allocs) {
+        ++g_thread_alloc_count;
+    }
+    if (g_track_global_allocs.load(std::memory_order_relaxed)) {
+        g_global_alloc_count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 namespace {
 
@@ -919,7 +947,7 @@ void TestSdCallbackGateDrainAndSelfReentrantStop() {
         AXON_EXPECT(stopper
                         .Start(tcfg,
                                [&sd, h = fh_res.Value(), &stop_returned]() noexcept {
-                                   (void)sd.StopFindService(h);
+                                   static_cast<void>(sd.StopFindService(h));
                                    stop_returned.store(true, std::memory_order_release);
                                })
                         .HasValue());
@@ -1073,7 +1101,7 @@ void TestSdRedTeamHardeningConcurrentStopAndNoGhostUnavailable() {
         AXON_EXPECT(t_stop_find
                         .Start(cfg2,
                                [&sd, h = fh_res.Value(), &stop_find_done]() noexcept {
-                                   (void)sd.StopFindService(h);
+                                   static_cast<void>(sd.StopFindService(h));
                                    stop_find_done.store(true, std::memory_order_release);
                                })
                         .HasValue());
@@ -1286,6 +1314,218 @@ void TestSdRedTeamHardeningConcurrentStopAndNoGhostUnavailable() {
     runtime.Stop();
 }
 
+void TestHotPathZeroHeapAllocationsAndDrainingBudget() {
+    using namespace axon::soa;
+    using namespace axon::soa::detail;
+
+    // 1. 超过 32B 的长字符串（彻底绕过所有平台 15B/22B SSO），验证全部热路径基础原语严格 0 堆分配
+    const std::string long_service = "Chassis.AutonomousDriving.BrakeControlService_01";  // 48B
+    const std::string long_transport = "shm_vehicle_control_plane_channel_alpha";        // 39B
+    const std::string long_event = "WheelSpeedAndSlipAngleTelemetrySampleEvent_01";      // 45B
+    const std::string long_field = "VehicleAutonomousDrivingActiveOperatingMode";        // 43B
+    AXON_EXPECT(long_service.size() > 32U && long_transport.size() > 32U);
+    AXON_EXPECT(long_event.size() > 32U && long_field.size() > 32U);
+
+    const ServiceInstanceId long_id{long_service, 42U, {2U, 5U}};
+    std::array<std::uint8_t, kSdMaxPacketBytes> wire{};
+    RouteStackBuf route_buf{};
+    E2EStateMachine sm(E2ESmConfig{2U, 1U, 2U, 4U});
+
+    g_thread_alloc_count = 0U;
+    g_track_thread_allocs = true;
+    for (std::uint32_t seq = 1U; seq <= 32U; ++seq) {
+        SdPacketView pkt{};
+        pkt.kind = static_cast<std::uint8_t>(SdMessageKind::kOffer);
+        pkt.wire_codec = static_cast<std::uint8_t>(axon::serde::WireFormat::kCompactBinary);
+        pkt.instance_id = 42U;
+        pkt.major_version = 2U;
+        pkt.minor_version = 5U;
+        pkt.ttl_ms = 2000U;
+        pkt.heartbeat_hint_ms = 500U;
+        pkt.offer_seq = seq;
+        pkt.provider_pid = 12345U;
+        pkt.provider_epoch = 999999ULL;
+        pkt.service_name = long_service;
+        pkt.transport_name = long_transport;
+
+        auto enc = EncodeSdPacket(pkt, axon::core::ByteSpan(wire.data(), wire.size()));
+        if (!enc.HasValue() ||
+            !PatchSdOfferSeqInPlace(axon::core::ByteSpan(wire.data(), enc.Value()), seq + 1U)) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            return;
+        }
+        SdPacketView parsed{};
+        if (!DecodeAndValidateSdPacket(axon::core::ConstByteSpan(wire.data(), enc.Value()), parsed)
+                 .HasValue() ||
+            parsed.service_name != long_service || parsed.transport_name != long_transport ||
+            parsed.offer_seq != seq + 1U) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            return;
+        }
+
+        const std::string_view r1 = FormatRpcServiceName(long_id, route_buf);
+        const std::string_view r2 = FormatOneWayTopic(long_id, long_event, route_buf);
+        const std::string_view r3 = FormatEventTopic(long_id, long_event, route_buf);
+        const std::string_view r4 = FormatFieldNotifierTopic(long_id, long_field, route_buf);
+        const std::string_view r5 = FormatFieldGetterMethod(long_field, route_buf);
+        const std::string_view r6 = FormatFieldSetterMethod(long_field, route_buf);
+        if (r1.empty() || r2.empty() || r3.empty() || r4.empty() || r5.empty() || r6.empty()) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            return;
+        }
+
+        const CallContext ctx{seq, seq * 10U, long_service, 42U, {2U, 5U}, long_event};
+        const AccessRequest req{ctx.peer_id,     ctx.request_id, ctx.service_name,
+                                ctx.instance_id, ctx.version,    ctx.method_name};
+        if (req.service_name.size() != long_service.size()) {
+            g_track_thread_allocs = false;
+            AXON_EXPECT(false);
+            return;
+        }
+
+        const auto st1 = sm.OnCheck(axon::comm::E2ECheckStatus::kOk);
+        const auto st2 = sm.OnCheck(axon::comm::E2ECheckStatus::kError);
+        static_cast<void>(st1);
+        static_cast<void>(st2);
+    }
+    g_track_thread_allocs = false;
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+
+    // 2. ServiceDiscovery 稳态周期心跳发包 + 续租收包 + TTL 巡检热路径 0 堆分配验证（> 32B 长服务名）
+    axon::comm::CommRuntime runtime{};
+    axon::comm::CommConfig ccfg{};
+    AXON_EXPECT(runtime.Start(ccfg).HasValue());
+
+    DiscoveryConfig dcfg{};
+    dcfg.offer_interval_ms = 50U;
+    dcfg.offer_ttl_ms = 250U;
+    dcfg.ttl_check_interval_ms = 20U;
+
+    ServiceDiscovery server_sd{};
+    ServiceDiscovery client_sd{};
+    AXON_EXPECT(server_sd.Start(runtime, dcfg).HasValue());
+    AXON_EXPECT(client_sd.Start(runtime, dcfg).HasValue());
+
+    SdEventCollector collector{};
+    ServiceFilter filter{};
+    filter.service_name = long_service;
+    filter.instance_id = 1U;
+    filter.min_major = 1U;
+    filter.min_minor = 0U;
+    auto fh = client_sd.StartFindService(
+        filter, [&collector](ServiceAvailability avail, const DiscoveredService& info) {
+            collector.Push(avail, info);
+        });
+    AXON_EXPECT(fh.HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(20));
+
+    OfferRequest offer_req{};
+    offer_req.id = ServiceInstanceId{long_service, 1U, {1U, 0U}};
+    auto oh = server_sd.OfferService(offer_req);
+    AXON_EXPECT(oh.HasValue());
+    AXON_EXPECT(collector.WaitCount(1U, 1000));
+
+    // 进入稳态续租期：等待多轮 50ms 心跳与 20ms TTL 巡检，断言全局与当前线程堆分配严格为 0
+    const std::uint64_t pub_before = server_sd.SnapshotDiagnostics().offers_published;
+    g_thread_alloc_count = 0U;
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_thread_allocs = true;
+    g_track_global_allocs.store(true, std::memory_order_release);
+
+    axon::osal::SleepFor(axon::osal::Milliseconds(180));
+    const DiscoveryDiagnostics steady_diag = server_sd.SnapshotDiagnostics();
+
+    g_track_global_allocs.store(false, std::memory_order_release);
+    g_track_thread_allocs = false;
+
+    AXON_EXPECT(steady_diag.offers_published > pub_before);
+    AXON_EXPECT(g_thread_alloc_count == 0U);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+    AXON_EXPECT(collector.Snapshot().size() == 1U);
+
+    AXON_EXPECT(server_sd.StopOfferService(oh.Value()).HasValue());
+    AXON_EXPECT(client_sd.StopFindService(fh.Value()).HasValue());
+    client_sd.Stop();
+    server_sd.Stop();
+
+    // 3. 验证 draining_listeners 计入 max_listeners 总预算：慢回调排空期间不可突破预留容量
+    {
+        DiscoveryConfig cap_cfg{};
+        cap_cfg.offer_interval_ms = 200U;
+        cap_cfg.offer_ttl_ms = 1000U;
+        cap_cfg.ttl_check_interval_ms = 50U;
+        cap_cfg.max_listeners = 1U;
+
+        ServiceDiscovery sd{};
+        AXON_EXPECT(sd.Start(runtime, cap_cfg).HasValue());
+
+        axon::osal::Mutex gate_mtx{};
+        axon::osal::ConditionVariable gate_cv{};
+        bool entered = false;
+        bool release_cb = false;
+
+        ServiceFilter f{};
+        f.service_name = "DrainBudgetSvc";
+        f.instance_id = 1U;
+        auto h1 = sd.StartFindService(f, [&](ServiceAvailability, const DiscoveredService&) {
+            axon::osal::UniqueLock lock(gate_mtx);
+            entered = true;
+            gate_cv.NotifyAll();
+            gate_cv.Wait(lock, [&release_cb]() noexcept { return release_cb; });
+        });
+        AXON_EXPECT(h1.HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(20));
+
+        OfferRequest r{};
+        r.id = ServiceInstanceId{"DrainBudgetSvc", 1U, {1U, 0U}};
+        AXON_EXPECT(sd.OfferService(r).HasValue());
+
+        {
+            axon::osal::UniqueLock lock(gate_mtx);
+            AXON_EXPECT(gate_cv.WaitFor(lock, axon::osal::Milliseconds(1000),
+                                        [&entered]() noexcept { return entered; }));
+        }
+
+        // 在后台线程调用 StopFindService(h1)，使其从 listeners 移入 draining_listeners 并等待排空
+        axon::osal::Thread stopper{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "sd_dbudget";
+        AXON_EXPECT(stopper
+                        .Start(tcfg,
+                               [&sd, h = h1.Value()]() noexcept {
+                                   static_cast<void>(sd.StopFindService(h));
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(30));
+
+        // 此时 listeners 为空但 draining_listeners=1 == max_listeners，再次注册必须返回 kUnavailable
+        auto h2 = sd.StartFindService(
+            f, [](ServiceAvailability, const DiscoveredService&) noexcept {});
+        AXON_EXPECT(!h2.HasValue() && h2.Error().code == axon::core::StatusCode::kUnavailable);
+
+        {
+            axon::osal::LockGuard lock(gate_mtx);
+            release_cb = true;
+        }
+        gate_cv.NotifyAll();
+        stopper.Join();
+
+        // 排空结束后预算释放，重新注册必须成功
+        auto h3 = sd.StartFindService(
+            f, [](ServiceAvailability, const DiscoveredService&) noexcept {});
+        AXON_EXPECT(h3.HasValue());
+        if (h3.HasValue()) {
+            AXON_EXPECT(sd.StopFindService(h3.Value()).HasValue());
+        }
+        sd.Stop();
+    }
+
+    runtime.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1299,6 +1539,7 @@ int main() {
     TestSdDefenseMalformedOverflowCodecAndAntiFlood();
     TestSdCallbackGateDrainAndSelfReentrantStop();
     TestSdRedTeamHardeningConcurrentStopAndNoGhostUnavailable();
+    TestHotPathZeroHeapAllocationsAndDrainingBudget();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_soa_test (Batch 1 + Batch 2 ServiceDiscovery) all checks passed.\n");

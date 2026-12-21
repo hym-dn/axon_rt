@@ -160,7 +160,11 @@ public:
      */
     void Stop() noexcept;
 
-    /// @brief 查询服务发现引擎是否处于运行状态。
+    /**
+     * @brief 查询服务发现引擎是否处于运行状态。
+     *
+     * @return 处于运行态返回 `true`，未启动或已停机返回 `false`。
+     */
     [[nodiscard]] bool IsRunning() const noexcept;
 
     /**
@@ -188,7 +192,7 @@ public:
      * interval`。
      *
      * @param handle 由 `OfferService()` 返回的本地 Offer 句柄。
-     * @param interval 新的心跳周期（必须 `>= 50ms`）。
+     * @param interval 新的心跳周期（有效范围 `[50ms, UINT32_MAX / 3 ms]`，防高频风暴与 `3 * interval` 溢出）。
      * @return 成功返回 `Result<void>::Ok()`；周期低于下限或句柄无效返回 `kInvalidArgument`，
      *         句柄不存在返回 `kNotFound`，未启动返回 `kUnavailable`。
      */

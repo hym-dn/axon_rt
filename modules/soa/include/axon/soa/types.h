@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <string>
 #include <tuple>
+#include <type_traits>
 
 namespace axon::soa {
 
@@ -88,6 +89,9 @@ struct ServiceVersion {
         return (major != other.major) ? (major < other.major) : (minor < other.minor);
     }
 };
+
+static_assert(std::is_trivially_copyable_v<ServiceVersion>,
+              "ServiceVersion 必须保持平凡可拷贝，供热路径协议视图与上下文直接内嵌");
 
 /**
  * @brief SOA 服务的唯一“门牌号”四元组 `(service_name, instance_id, major, minor)`。
@@ -365,7 +369,11 @@ public:
      */
     [[nodiscard]] E2ESmState OnCheck(axon::comm::E2ECheckStatus status) noexcept;
 
-    /// @brief 只读查询当前状态机所处状态（旁路查询，不修改窗口）。
+    /**
+     * @brief 只读查询当前状态机所处状态（旁路查询，不修改窗口）。
+     *
+     * @return 当前 `E2ESmState` 健康状态。
+     */
     [[nodiscard]] E2ESmState State() const noexcept { return state_; }
 
     /// @brief 将状态机重置回初始态 `kNoData` 并清空全部滑动窗口计数。

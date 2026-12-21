@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 namespace axon::soa {
 
@@ -50,6 +51,9 @@ struct CallContext {
     std::string_view method_name{};   ///< 被调用的目标方法名（Field 读写对应 `__get_*` / `__set_*`）
 };
 
+static_assert(std::is_trivially_copyable_v<CallContext>,
+              "CallContext 必须保持平凡可拷贝，确保 RPC 入站热路径零堆分配");
+
 /**
  * @brief 传递给 `IServiceAccessController::Authorize()` 的只读授权判定输入。
  *
@@ -66,6 +70,9 @@ struct AccessRequest {
     ServiceVersion version{};         ///< 目标服务接口版本
     std::string_view method_name{};   ///< 目标方法名（含 Field `__get_*` / `__set_*`）
 };
+
+static_assert(std::is_trivially_copyable_v<AccessRequest>,
+              "AccessRequest 必须保持平凡可拷贝，确保 RPC 鉴权热路径零堆分配");
 
 /**
  * @brief `ServiceSkeleton` 侧入站 RPC 访问控制插件纯虚接口（由业务层或 Phase 4 `axon::iam` 实现）。

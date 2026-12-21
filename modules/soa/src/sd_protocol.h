@@ -5,7 +5,7 @@
  * @details **热路径全尺寸零堆分配设计**：
  *          - SD 控制面固定采用小端定宽线格式（42B 固定头 + 两个 `[uint32 len][bytes]` 字符串字段，
  *            最大单帧 `178B <= 256B`），与 `axon::serde::CodecConfig::CompactBinary()` 字节级完全一致；
- *          - **收包热路径零堆分配**：`DecodeAndValidateSdPacketView()` 直接解析入站 `wire` 缓冲，
+ *          - **收包热路径零堆分配**：`DecodeAndValidateSdPacket()` 直接解析入站 `wire` 缓冲，
  *            输出 `SdPacketView` 中的 `service_name` / `transport_name` 为零拷贝 `std::string_view`，
  *            单帧收包 **0 次 `malloc`/`new`**；
  *          - **发包心跳零堆分配**：所有定宽字段前置（编译期 `static_assert` 锁定 `offer_seq` 偏移 `22B`），
@@ -27,8 +27,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace axon::soa::detail {
 
@@ -85,6 +85,9 @@ struct SdPacketView {
     std::string_view transport_name{};                  ///< [变长] 业务传输名零拷贝视图（0..64B）
 };
 
+static_assert(std::is_trivially_copyable_v<SdPacketView>,
+              "SdPacketView 严禁含动态容器成员，必须保持平凡可拷贝以确保收发零堆分配");
+
 // 编译期锁定 `offer_seq` 精确偏移与固定头总长，杜绝后续加减字段导致原地回写静默写错字节
 static_assert(sizeof(SdPacketView::magic) + sizeof(SdPacketView::protocol_version) +
                       sizeof(SdPacketView::kind) + sizeof(SdPacketView::wire_codec) +
@@ -106,7 +109,7 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
  * @param out 目标可写字节视图（建议容量 `kSdMaxPacketBytes = 256U`）。
  * @return 成功返回编码后的实际字节长度；缓冲不足返回 `kBufferTooSmall`。
  * @note 入口已前置校验 `out.Size() >= total_size`，因此后续全部定长 `Subspan` 与
- *       `WriteLittleEndianXX` 必然成功，`(void)` 显式忽略返回值安全可靠。
+ *       `WriteLittleEndianXX` 必然成功，`static_cast<void>` 显式忽略返回值安全可靠。
  */
 [[nodiscard]] inline axon::core::Result<std::size_t> EncodeSdPacket(
     const SdPacketView& pkt, axon::core::ByteSpan out) noexcept {

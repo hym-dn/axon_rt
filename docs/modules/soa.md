@@ -63,7 +63,7 @@ modules/soa/
 │   └── application.h           # Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
 └── src/
     ├── routing.h               # 内部确定性路由名格式化器（栈缓冲零分配优先）
-    ├── sd_protocol.h           # 内部 SD 控制面二进制报文定义与 axon::serde 定宽编解码
+    ├── sd_protocol.h           # 内部 SD 控制面二进制报文定义与零堆小端定宽编解码（字节级兼容 CompactBinary）
     ├── validation.h            # 统一名称/版本/配置校验与预留前缀规则
     ├── service_discovery.cpp   # ServiceDiscovery 实现（Offer 周期广播、Find 探测、TTL 巡检、epoch 收敛、CallbackGate）
     ├── skeleton.cpp            # ServiceSkeleton 核心实现（Method 派发、授权短路、OneWay 接收、Offer 协同）
@@ -161,7 +161,7 @@ inline constexpr std::uint16_t kAnyInstanceId = 0xFFFFU;
 
 ### 4.1 SD 控制面二进制线格式（`sd_protocol.h`）
 
-控制面报文通过 `axon::serde` 的 `CodecConfig::CompactBinary()`（小端定宽）编解码，不引入 JSON 解析开销：
+控制面报文采用与 `axon::serde::CodecConfig::CompactBinary()`（小端定宽）字节级完全一致的零堆手写编解码（支持 `std::string_view` 零拷贝解码与固定偏移原地回写 `offer_seq`，不引入 JSON 解析开销）：
 
 ```cpp
 /// @brief [热路径/协议视图] SD 控制面消息类型枚举
