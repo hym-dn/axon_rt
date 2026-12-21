@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>axon::soa 模块全景图</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    background: #f1f5fb;
+    color: #1e293b;
+    line-height: 1.55;
+  }
+  .page { max-width: 1500px; margin: 0 auto; padding: 26px 36px 90px; }
+  header.top {
+    background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 55%, #0ea5e9 100%);
+    color: #fff; border-radius: 16px; padding: 26px 34px; margin-bottom: 22px;
+    box-shadow: 0 8px 24px rgba(37, 99, 235, .25);
+  }
+  header.top h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: .5px; }
+  header.top p { margin: 3px 0; font-size: 13.5px; opacity: .93; }
+  .badge-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge-row span {
+    background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.28);
+    color: #fff; font-size: 11.5px; padding: 2px 10px; border-radius: 999px;
+  }
+  .section {
+    background: #fff; border: 1px solid #e2e8f2; border-radius: 14px;
+    padding: 22px 26px 24px; margin: 22px 0;
+    box-shadow: 0 3px 12px rgba(15, 23, 42, .05);
+  }
+  .section > h2 {
+    margin: 0 0 4px; font-size: 20px; color: #0f172a;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .section > h2 .num {
+    display: inline-flex; width: 30px; height: 30px; border-radius: 9px;
+    background: #2563eb; color: #fff; font-size: 15px; align-items: center; justify-content: center;
+    font-weight: 700; flex: none;
+  }
+  .section > .sub { color: #64748b; font-size: 13px; margin: 0 0 16px 40px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .card {
+    border: 1px solid #dee6f2; border-radius: 11px; padding: 12px 14px;
+    background: #fbfcff;
+  }
+  .card h3, .card h4 { margin: 0 0 8px; font-size: 14.5px; color: #0f172a; }
+  .card .tag {
+    display: inline-block; font-size: 10.5px; font-weight: 700; padding: 1px 8px;
+    border-radius: 999px; margin-left: 6px; vertical-align: middle;
+  }
+  .blue   { border-top: 3px solid #2563eb; }
+  .green  { border-top: 3px solid #059669; }
+  .orange { border-top: 3px solid #d97706; }
+  .purple { border-top: 3px solid #7c3aed; }
+  .red    { border-top: 3px solid #dc2626; }
+  .teal   { border-top: 3px solid #0d9488; }
+  .slate  { border-top: 3px solid #64748b; }
+  .tag.blue   { background: #dbeafe; color: #1d4ed8; border: none; }
+  .tag.green  { background: #d1fae5; color: #047857; border: none; }
+  .tag.orange { background: #fef3c7; color: #b45309; border: none; }
+  .tag.purple { background: #ede9fe; color: #6d28d9; border: none; }
+  .tag.red    { background: #fee2e2; color: #b91c1c; border: none; }
+  .tag.teal   { background: #ccfbf1; color: #0f766e; border: none; }
+  .tag.slate  { background: #e2e8f0; color: #475569; border: none; }
+  .mono { font-family: Consolas, "SFMono-Regular", Menlo, monospace; font-size: 12px; }
+  code {
+    font-family: Consolas, "SFMono-Regular", Menlo, monospace; font-size: 12px;
+    background: #eef2f9; color: #0f3b7a; padding: 1px 5px; border-radius: 4px;
+  }
+  table { border-collapse: collapse; width: 100%; font-size: 12.3px; }
+  th, td { border-bottom: 1px solid #edf1f7; padding: 5px 7px; text-align: left; vertical-align: top; }
+  th { background: #f3f6fc; color: #334155; font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  .fn { color: #1d4ed8; font-family: Consolas, monospace; font-size: 12px; font-weight: 600; }
+  .muted { color: #64748b; font-size: 12px; }
+  .small { font-size: 11.8px; }
+  .center { text-align: center; }
+  .arrow-down { text-align: center; color: #94a3b8; font-size: 18px; line-height: 1; margin: 4px 0; }
+  .stack { display: flex; flex-direction: column; align-items: stretch; gap: 0; }
+  .stack .layer {
+    border: 1px solid #cbd5e1; border-radius: 9px; padding: 8px 12px; text-align: center;
+    font-size: 13px; background: #f8fafc;
+  }
+  .stack .layer.hl { background: #dbeafe; border-color: #3b82f6; font-weight: 700; color: #1e3a8a; }
+  .stack .layer.dark { background: #1e293b; color: #e2e8f0; border-color: #1e293b; }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  .pill {
+    display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+    background: #eef2f9; color: #334155; border: 1px solid #dbe3ef; margin: 2px 2px 2px 0;
+    font-family: Consolas, monospace;
+  }
+  .pill.b { background: #dbeafe; color: #1d4ed8; border-color: #bfdbfe; }
+  .pill.g { background: #d1fae5; color: #047857; border-color: #a7f3d0; }
+  .pill.o { background: #fef3c7; color: #b45309; border-color: #fde68a; }
+  .pill.r { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
+  .pill.p { background: #ede9fe; color: #6d28d9; border-color: #ddd6fe; }
+  .file-row {
+    display: flex; align-items: center; gap: 10px; padding: 6px 8px;
+    border-bottom: 1px dashed #e2e8f2; font-size: 12.5px;
+  }
+  .file-row:last-child { border-bottom: none; }
+  .file-row .fname { font-family: Consolas, monospace; color: #0f3b7a; font-weight: 600; min-width: 220px; }
+  .file-row .lines { margin-left: auto; font-size: 11px; color: #64748b; background: #eef2f9; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+  .flow {
+    display: flex; align-items: stretch; gap: 0; flex-wrap: wrap;
+  }
+  .flow .step {
+    flex: 1 1 0; min-width: 120px; border: 1px solid #dbe3ef; border-radius: 9px;
+    background: #f8fafc; padding: 8px 10px; font-size: 12px;
+  }
+  .flow .step b { display: block; font-size: 12.5px; color: #0f172a; margin-bottom: 2px; }
+  .flow .step .k { color: #2563eb; }
+  .flow .ar {
+    display: flex; align-items: center; justify-content: center; color: #94a3b8;
+    font-size: 18px; padding: 0 6px; flex: none;
+  }
+  .decision {
+    border-left: 4px solid #2563eb; background: #f8fbff; border-radius: 0 8px 8px 0;
+    padding: 7px 10px; margin: 6px 0; font-size: 12.3px;
+  }
+  .decision .cond { font-family: Consolas, monospace; color: #1d4ed8; font-weight: 600; }
+  .decision.ok { border-left-color: #059669; background: #f2fdf8; }
+  .decision.warn { border-left-color: #d97706; background: #fffaf0; }
+  .decision.bad { border-left-color: #dc2626; background: #fff5f5; }
+  .decision .out { font-weight: 600; }
+  .note {
+    background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
+    border-radius: 9px; padding: 9px 12px; font-size: 12.5px; margin-top: 12px;
+  }
+  .note.blue { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: #475569; margin: 10px 0 4px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  svg text { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .svg-wrap { width: 100%; overflow-x: auto; }
+  .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 10px; font-size: 12.3px; }
+  .kv dt { color: #64748b; font-family: Consolas, monospace; }
+  .kv dd { margin: 0; }
+  .timeline { display: grid; grid-template-columns: 92px 1fr; gap: 8px 12px; font-size: 12.4px; }
+  .timeline .who { font-weight: 700; color: #1e3a8a; background: #e0ecff; border-radius: 6px; padding: 4px 7px; text-align: center; }
+  .timeline .what { background: #f8fafc; border: 1px solid #e2e8f2; border-radius: 6px; padding: 4px 9px; }
+  .timeline .what b { color: #0f172a; }
+  .timeline .what .k { font-family: Consolas, monospace; color: #1d4ed8; font-size: 11.5px; }
+  .sep { color: #94a3b8; margin: 0 4px; }
+  footer { margin-top: 26px; color: #64748b; font-size: 12px; text-align: center; }
+  @media (max-width: 1100px) { .grid2, .grid3, .grid4 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="top">
+  <h1>axon::soa 模块全景图 · 从文件到结构、函数与流程</h1>
+  <p>对应代码：<code style="background:rgba(255,255,255,.18);color:#fff;">axon_rt/modules/soa</code>（types / access_control / service_discovery / validation / routing / sd_protocol / e2e_state_machine）</p>
+  <p>说明：当前仓库已落地“基础原语 + ServiceDiscovery 服务发现”；docs/modules/soa.md 中的 Skeleton / Proxy / Framework / Application 仍是后续蓝图。</p>
+  <div class="badge-row">
+    <span>8 个源码文件</span><span>类型字典 5 组</span><span>SD 协议 178B 定长帧</span>
+    <span>E2E 四态状态机</span><span>三级锁序</span><span>热路径零堆分配</span>
+  </div>
+</header>
+
+<!-- ============================================================ 1 -->
+<div class="section" id="s1">
+  <h2><span class="num">1</span>模块全景：分层位置、文件地图与依赖</h2>
+  <p class="sub">先看整体：soa 在中间层，上承业务、下靠 comm；模块内头文件对外，src 内部实现互相引用。</p>
+  <div class="grid2">
+    <div class="card blue">
+      <h3>1.1 分层位置（来自 docs/architecture.md + CMakeLists.txt）</h3>
+      <div class="stack">
+        <div class="layer dark">应用 / SWC 业务代码</div>
+        <div class="arrow-down">▼</div>
+        <div class="layer hl">axon::soa　服务化框架（本模块）</div>
+        <div class="arrow-down">▼</div>
+        <div class="row">
+          <div class="layer">axon::comm<br><span class="muted">Pub/Sub · RPC · 传输</span></div>
+          <div class="layer">axon::serde<br><span class="muted">反射 · 编解码</span></div>
+          <div class="layer">axon::io<br><span class="muted">EventLoop · 线程池</span></div>
+        </div>
+        <div class="arrow-down">▼</div>
+        <div class="layer">axon::osal　<span class="muted">锁 / 时钟 / 进程 / 共享内存</span></div>
+        <div class="arrow-down">▼</div>
+        <div class="layer">axon::base　<span class="muted">Result / ErrorCode / Span</span></div>
+      </div>
+      <div class="note blue" style="margin-top:12px;">
+        <b>CMake 依赖：</b>PUBLIC = <code>axon::base</code> <code>axon::osal</code> <code>axon::serde</code> <code>axon::comm</code>；
+        PRIVATE = <code>axon::io</code>。严禁直接引用具体传输后端（InProc / SHM / SOME/IP）。
+      </div>
+    </div>
+    <div class="card blue">
+      <h3>1.2 文件地图与职责（含行数）</h3>
+      <div class="file-row"><span class="fname">include/axon/soa/types.h</span><span>公共类型字典（5 组）</span><span class="lines">390 行</span></div>
+      <div class="file-row"><span class="fname">include/axon/soa/access_control.h</span><span>方法级鉴权插件接口</span><span class="lines">104 行</span></div>
+      <div class="file-row"><span class="fname">include/axon/soa/service_discovery.h</span><span>服务发现对外 API</span><span class="lines">253 行</span></div>
+      <div class="file-row"><span class="fname">src/service_discovery.cpp</span><span>服务发现全部实现（Impl）</span><span class="lines">1798 行</span></div>
+      <div class="file-row"><span class="fname">src/sd_protocol.h</span><span>SD 二进制协议 + epoch 生成</span><span class="lines">368 行</span></div>
+      <div class="file-row"><span class="fname">src/routing.h</span><span>路由名格式化（栈缓冲零堆）</span><span class="lines">196 行</span></div>
+      <div class="file-row"><span class="fname">src/validation.h</span><span>统一校验规则</span><span class="lines">154 行</span></div>
+      <div class="file-row"><span class="fname">src/e2e_state_machine.cpp</span><span>E2E 四态状态机实现</span><span class="lines">147 行</span></div>
+      <div class="file-row"><span class="fname">tests/unit/soa/test_soa.cpp</span><span>10 个测试函数（可执行规格）</span><span class="lines">1309 行</span></div>
+      <div class="file-row"><span class="fname">docs/modules/soa.md</span><span>完整设计蓝图（含未实现部分）</span><span class="lines">917 行</span></div>
+      <div style="margin-top:12px;background:#f8fafc;border:1px solid #e2e8f2;border-radius:9px;padding:10px 12px;font-size:12px;font-family:Consolas,monospace;line-height:1.75;">
+        service_discovery.cpp<br>
+        &nbsp;&nbsp;├─▶ service_discovery.h ─▶ types.h<br>
+        &nbsp;&nbsp;├─▶ routing.h ───────────▶ validation.h ─▶ types.h<br>
+        &nbsp;&nbsp;├─▶ sd_protocol.h ──────▶ validation.h ─▶ types.h<br>
+        &nbsp;&nbsp;└─▶ validation.h<br>
+        e2e_state_machine.cpp ─────▶ types.h
+      </div>
+    </div>
+  </div>
+  <div class="legend" style="margin-top:14px;">
+    <span><i style="background:#2563eb;"></i>公共类型 / 头文件</span>
+    <span><i style="background:#059669;"></i>可执行核心 / 正常路径</span>
+    <span><i style="background:#d97706;"></i>配置 / 边界</span>
+    <span><i style="background:#dc2626;"></i>异常 / 拦截</span>
+    <span><i style="background:#7c3aed;"></i>内部实现</span>
+  </div>
+</div>
+
+<!-- ============================================================ 2 -->
+<div class="section" id="s2">
+  <h2><span class="num">2</span>types.h · 公共类型字典（5 组）</h2>
+  <p class="sub">整个模块的“通用语言”。头文件按职责分成 5 组，每个结构/枚举/函数的字段与作用如下。</p>
+
+  <div class="grid2">
+    <div class="card blue">
+      <h3>第 1 组 · 服务“身份证” <span class="tag blue">身份</span></h3>
+      <table>
+        <tr><th style="width:185px;">定义</th><th>字段 / 成员 / 作用</th></tr>
+        <tr><td><span class="fn">kAnyInstanceId</span></td><td><code>0xFFFF</code>：仅消费端 <code>ServiceFilter.instance_id</code> 模糊扫描全部实例；<b>OfferService 禁用</b>（返回 kInvalidArgument）。</td></tr>
+        <tr><td><span class="fn">MakeSoaError(code)</span></td><td>把通用 <code>StatusCode</code> 包进 <code>ErrorDomain::kSoa</code>，日志可区分 SOA 层错误与 comm/osal 层错误。</td></tr>
+        <tr><td><span class="fn">struct ServiceVersion</span></td><td><code>major=1</code>（破坏性变更）、<code>minor=0</code>（尾部兼容追加）。<br>
+          <span class="fn">IsCompatibleWith(required)</span> = <code>major 相等 && minor &gt;= required.minor</code>；另含 <code>== != &lt;</code>。</td></tr>
+        <tr><td><span class="fn">struct ServiceInstanceId</span></td><td><code>service_name</code>（1..64B，字符集 <code>[A-Za-z0-9_.-]</code>，禁 <code>__</code> 前缀）<br>
+          <code>instance_id=1</code>、<code>version</code>。<br>
+          <code>operator&lt;</code> 用 <code>std::tie</code> 比完整四元组，可直接做 map/set 键。</td></tr>
+      </table>
+    </div>
+
+    <div class="card teal">
+      <h3>第 2 组 · 运行期“状态灯” <span class="tag teal">状态</span></h3>
+      <table>
+        <tr><th style="width:175px;">枚举</th><th>取值与含义</th></tr>
+        <tr><td><span class="fn">ServiceAvailability</span></td><td>
+          <span class="pill r">kUnavailable=0</span> 离线/过期/已下线<br>
+          <span class="pill g">kAvailable=1</span> 在线且版本/线格式兼容<br>
+          <span class="pill o">kRestarted=2</span> 仅回调边沿事件：更高 epoch 重启上线（快照永不返回）</td></tr>
+        <tr><td><span class="fn">SubscriptionState</span></td><td>
+          <span class="pill">kNotSubscribed=0</span> 未订阅/已 Stop（仅 State() 查询）<br>
+          <span class="pill">kSubscribing=1</span> 已受理但目标服务离线<br>
+          <span class="pill g">kSubscribed=2</span> 在线且链路就绪（不等首帧数据）</td></tr>
+        <tr><td><span class="fn">ServiceOpStatus</span></td><td>
+          <span class="pill g">kOk=0</span> 成功<br>
+          <span class="pill">kAlreadyOffered=1</span> 幂等重复 Offer<br>
+          <span class="pill">kNotOffered=2</span> 未 Offer 时 Stop<br>
+          <span class="pill r">kResourceFailed=3</span> 不可恢复资源故障，需上报</td></tr>
+      </table>
+      <div class="note blue" style="margin-top:10px;">
+        这三个枚举分别由 <code>ServiceDiscovery</code> 的回调、以及后续 <code>EventSubscription</code> / <code>ServiceSkeleton</code> 使用。
+      </div>
+    </div>
+
+    <div class="card orange">
+      <h3>第 3 组 · 启动“配置单” <span class="tag orange">配置</span></h3>
+      <table>
+        <tr><th style="width:165px;">结构</th><th>字段（默认值）与作用</th></tr>
+        <tr><td><span class="fn">AppIdentity</span></td><td><code>app_id=0</code>、<code>app_name="axon_app"</code>（可由 <code>AXON_APP_NAME</code> 覆写）</td></tr>
+        <tr><td><span class="fn">DiscoveryConfig</span></td><td>
+          <code>sd_transport_name=""</code>（空串=默认后端）<br>
+          <code>offer_interval_ms=500</code>（≥50ms）<br>
+          <code>offer_ttl_ms=2000</code>（运行时夹紧 ≥3×interval）<br>
+          <code>ttl_check_interval_ms=200</code>（≥10ms）<br>
+          <code>max_remote_instances=256</code>（发现表上限）<br>
+          <code>max_local_offers=64</code>、<code>max_listeners=128</code>（Start 时预留）</td></tr>
+        <tr><td><span class="fn">SoaConfig</span></td><td><code>identity</code> + <code>comm(CommConfig)</code> + <code>discovery</code> + <code>default_rpc_timeout_ms=1000</code> + <code>default_codec=CompactBinary</code></td></tr>
+        <tr><td><span class="fn">SkeletonOptions</span></td><td><code>rpc_qos</code> + <code>handler_dispatch_mode=kThreadPool</code>（防止慢 Handler 卡死 SD 心跳与 TTL 巡检）</td></tr>
+      </table>
+    </div>
+
+    <div class="card purple">
+      <h3>第 4 组 · 跨进程数据包与运维体检 <span class="tag purple">快照 / 诊断</span></h3>
+      <table>
+        <tr><th style="width:165px;">结构</th><th>字段与作用</th></tr>
+        <tr><td><span class="fn">template FieldValue&lt;T&gt;</span></td><td><code>value</code> + <code>version(从1递增)</code>；<code>AXON_SERDE_FIELDS(value, version)</code>。<br>客户端丢弃 <code>version &lt;= 已见最大版本</code> 的旧通知，防“旧值覆盖新值”。</td></tr>
+        <tr><td><span class="fn">DiscoveredService</span></td><td><code>id</code>（四元组含实际 minor）、<code>transport_name</code>、<code>provider_pid</code>、<code>provider_epoch</code>、<code>heartbeat_hint_ms</code>、<code>wire_format</code>、<code>availability</code></td></tr>
+        <tr><td><span class="fn">DiscoveryDiagnostics</span></td><td>
+          <span class="pill">malformed_packets</span> 畸形帧<br>
+          <span class="pill">stale_packets_ignored</span> 乱序/旧包<br>
+          <span class="pill">conflict_offers</span> 双提供者脑裂<br>
+          <span class="pill">table_overflow_drops</span> 表满丢弃<br>
+          <span class="pill">transport_mismatch_drops</span> 传输域不匹配<br>
+          <span class="pill">codec_mismatch_drops</span> 线格式不一致<br>
+          <span class="pill">find_probes_sent</span> 发出的 kFind<br>
+          <span class="pill">offers_published</span> 发出的 Offer/StopOffer</td></tr>
+      </table>
+    </div>
+
+    <div class="card red">
+      <h3>第 5 组 · 功能安全 E2E 体检仪 <span class="tag red">E2E</span></h3>
+      <table>
+        <tr><th style="width:165px;">定义</th><th>字段 / 成员与作用</th></tr>
+        <tr><td><span class="fn">enum E2ESmState</span></td><td>
+          <span class="pill">kNoData=0</span> 尚未收到有效帧<br>
+          <span class="pill">kInit=1</span> 观察期，积累连续正常帧<br>
+          <span class="pill g">kValid=2</span> 可信，可采信数据<br>
+          <span class="pill r">kInvalid=3</span> 不可信，业务应降级</td></tr>
+        <tr><td><span class="fn">E2ESmConfig</span></td><td><code>min_ok_state_init=1</code>、<code>max_error_state_valid=1</code>、<code>min_ok_state_invalid=2</code>、<code>window_size=4</code>（均 1..16，max_error ≤ window）</td></tr>
+        <tr><td><span class="fn">template Sample&lt;T&gt;</span></td><td><code>value</code>、<code>timestamp_ns</code>、<code>sequence</code>、<code>check_status(默认 kError)</code>、<code>sm_state(默认 kNoData)</code>、<code>value_valid(false)</code></td></tr>
+        <tr><td><span class="fn">class E2EStateMachine</span></td><td><code>kMaxWindowSize=16</code><br>
+          <span class="fn">E2EStateMachine(cfg)</span> 构造并夹紧配置<br>
+          <span class="fn">OnCheck(status)</span> 喂入单帧校验结论，返回推进后状态<br>
+          <span class="fn">State()</span> 只读查询<br>
+          <span class="fn">Reset()</span> 回到 kNoData 并清窗<br>
+          私有 <span class="fn">PushWindow / ClearWindow</span>；成员：<code>cfg_ / state_ / window_[16] / write_idx_ / filled_ / error_count_ / consecutive_ok_</code>（约 24B，零堆）</td></tr>
+      </table>
+    </div>
+
+    <div class="card slate">
+      <h3>公共类型关系速览</h3>
+      <div style="font-size:12px;line-height:1.8;font-family:Consolas,monospace;background:#f8fafc;border:1px solid #e2e8f2;border-radius:9px;padding:10px 12px;">
+        ServiceInstanceId { service_name, instance_id, ServiceVersion }<br>
+        &nbsp;&nbsp;├─ 用于 OfferRequest.id / ServiceFilter / DiscoveredService.id<br>
+        &nbsp;&nbsp;├─ 版本兼容：major 必须等，minor 服务端 ≥ 客户端<br>
+        &nbsp;&nbsp;└─ 路由：routing.h 把 id → soa/&lt;svc&gt;/&lt;inst&gt;/v&lt;major&gt;<br><br>
+        SoaConfig { AppIdentity, CommConfig, DiscoveryConfig,<br>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;default_rpc_timeout_ms, default_codec }<br>
+        DiscoveryDiagnostics ← ServiceDiscovery::SnapshotDiagnostics()<br>
+        Sample&lt;T&gt; ← 单帧 check_status + E2EStateMachine::OnCheck()<br>
+        FieldValue&lt;T&gt; ← Field 的 {value, version} 防乱序信封
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 3 -->
+<div class="section" id="s3">
+  <h2><span class="num">3</span>validation.h 与 routing.h · 规则与路由</h2>
+  <p class="sub">验证“名字/配置合不合法”，以及“服务身份如何变成底层 comm 的路由字符串”。</p>
+  <div class="grid2">
+    <div class="card green">
+      <h3>3.1 validation.h · 所有校验的唯一口径 <span class="tag green">namespace detail</span></h3>
+      <div class="kv">
+        <dt>kMaxIdentifierLen</dt><dd>64 字节（服务名/方法/事件/传输名）</dd>
+        <dt>kMaxFieldNameLen</dt><dd>58 字节（因为要拼 6B 的 <code>__get_</code>/<code>__set_</code>，总长 ≤64）</dd>
+        <dt>kMinOfferIntervalMs</dt><dd>50 ms（防 SD 控制面广播风暴）</dd>
+        <dt>kMaxOfferIntervalMs</dt><dd><code>UINT32_MAX / 3</code>（保证 3×interval 不溢出）</dd>
+        <dt>kMinTtlCheckIntervalMs</dt><dd>10 ms</dd>
+      </div>
+      <div style="margin:10px 0 6px;font-weight:700;font-size:12.5px;color:#0f172a;">校验流水线</div>
+      <div class="flow" style="align-items:stretch;">
+        <div class="step"><b>输入 name</b><span class="muted">字符串视图</span></div>
+        <div class="ar">→</div>
+        <div class="step"><b>IsValidIdentifier</b>① 非空且 ≤ max_len<br>② 首字符 ≠ <code>.</code>/<code>-</code><br>③ 无连续 <code>..</code><br>④ 字符 ∈ <code>[A-Za-z0-9_.-]</code></div>
+        <div class="ar">→</div>
+        <div class="step"><b>IsValidUserSymbol</b>且 <code>!HasReservedPrefix(name)</code><br><span class="muted">禁止 <code>__</code> 开头</span></div>
+      </div>
+      <table style="margin-top:10px;">
+        <tr><th style="width:190px;">函数</th><th>判定条件 / 作用</th></tr>
+        <tr><td><span class="fn">IsAllowedIdentChar(ch)</span></td><td>是否属于 <code>[A-Za-z0-9_.-]</code>，排除 <code>/</code>、空白、控制字符。</td></tr>
+        <tr><td><span class="fn">IsValidTransportName</span></td><td>空串合法（默认后端），非空须满足标识符规则。</td></tr>
+        <tr><td><span class="fn">IsValidConcreteServiceId</span></td><td>service_name 合法 + <code>instance_id ≠ 0</code> + <code>≠ 0xFFFF</code> + <code>major ≠ 0</code>。</td></tr>
+        <tr><td><span class="fn">IsValidE2ESmConfig</span></td><td>window/init/invalid ∈ [1,16]，<code>max_error_state_valid ≤ window_size</code>。</td></tr>
+        <tr><td><span class="fn">IsValidDiscoveryConfig</span></td><td>transport 合法；interval ∈ [50, MAX/3]；ttl_check ≥10；max_* ≥1。</td></tr>
+        <tr><td><span class="fn">ComputeEffectiveTtlMs(ttl, interval)</span></td><td><code>max(configured_ttl, 3 × interval)</code>，乘法前判 <code>interval &gt; UINT32_MAX/3</code> 防回绕。</td></tr>
+      </table>
+    </div>
+
+    <div class="card blue">
+      <h3>3.2 routing.h · SOA 原语 → 底层 comm 路由 <span class="tag blue">栈缓冲 256B · 零堆</span></h3>
+      <div class="kv">
+        <dt>kSdAnnounceTopic</dt><dd><code>axon/soa/sd/announce</code>（Offer / StopOffer）</dd>
+        <dt>kSdQueryTopic</dt><dd><code>axon/soa/sd/query</code>（Find）</dd>
+        <dt>kRouteStackBufSize</dt><dd>256（最长 RPC 路由 159B）</dd>
+        <dt>RouteStackBuf</dt><dd><code>std::array&lt;char,256&gt;</code>，调用方栈上分配</dd>
+      </div>
+      <table style="margin-top:8px;">
+        <tr><th>SOA 原语</th><th>底层载体</th><th>路由格式（示例 id = BrakeSvc/1/v2）</th></tr>
+        <tr><td>Method Sync/Async</td><td>RpcServer/RpcClient</td><td>服务名 <code>soa/BrakeSvc/1/v2</code>；方法名 <code>SetSpeed</code></td></tr>
+        <tr><td>Method OneWay</td><td>Pub/Sub</td><td><code>soa/BrakeSvc/1/v2/ow/SetSpeed</code></td></tr>
+        <tr><td>Event</td><td>Pub/Sub</td><td><code>soa/BrakeSvc/1/v2/evt/Obstacle</code></td></tr>
+        <tr><td>Field Notifier</td><td>Pub/Sub</td><td><code>soa/BrakeSvc/1/v2/fld/Speed</code></td></tr>
+        <tr><td>Field Getter</td><td>同服务 RPC</td><td>方法名 <code>__get_Speed</code></td></tr>
+        <tr><td>Field Setter</td><td>同服务 RPC</td><td>方法名 <code>__set_Speed</code></td></tr>
+        <tr><td>SD 广播 / 探测</td><td>Pub/Sub</td><td><code>axon/soa/sd/announce</code> / <code>axon/soa/sd/query</code></td></tr>
+      </table>
+      <table style="margin-top:8px;">
+        <tr><th style="width:225px;">函数</th><th>作用</th></tr>
+        <tr><td><span class="fn">AppendUintDecimal</span></td><td>自己实现无前导零十进制追加，不调 snprintf，不依赖 locale。</td></tr>
+        <tr><td><span class="fn">AppendView</span></td><td>安全检查余量后 memcpy 追加字符串（先判 pos &gt; cap 再减法，防下溢）。</td></tr>
+        <tr><td><span class="fn">FormatRpcServiceName</span></td><td><code>soa/&lt;service&gt;/&lt;instance&gt;/v&lt;major&gt;</code>；非法 id 返回空视图。</td></tr>
+        <tr><td><span class="fn">FormatServiceSubTopic</span></td><td>通用子主题 <code>.../&lt;kind&gt;/&lt;name&gt;</code>，内部再做符号校验。</td></tr>
+        <tr><td><span class="fn">FormatOneWayTopic</span></td><td>kind=<code>ow</code>，symbol 上限 64。</td></tr>
+        <tr><td><span class="fn">FormatEventTopic</span></td><td>kind=<code>evt</code>，symbol 上限 64。</td></tr>
+        <tr><td><span class="fn">FormatFieldNotifierTopic</span></td><td>kind=<code>fld</code>，symbol 上限 58。</td></tr>
+        <tr><td><span class="fn">FormatFieldGetterMethod</span></td><td><code>__get_&lt;field&gt;</code>（总长 ≤64）</td></tr>
+        <tr><td><span class="fn">FormatFieldSetterMethod</span></td><td><code>__set_&lt;field&gt;</code>（总长 ≤64）</td></tr>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 4 -->
+<div class="section" id="s4">
+  <h2><span class="num">4</span>sd_protocol.h · SD 控制面二进制线格式与 epoch</h2>
+  <p class="sub">服务发现的心跳/查询报文长什么样，以及 provider_epoch 如何生成。</p>
+
+  <div class="card purple" style="padding:16px 18px;">
+    <h3>SdPacketView 线格式（小端定宽；固定头 42B + 两个变长字符串；最大 178B ≤ 256B）</h3>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1320 330" style="width:100%;height:auto;display:block;" role="img" aria-label="SD packet wire layout">
+        <!-- Row 1: offsets 0..21 -->
+        <text x="20" y="26" font-size="13" fill="#475569">① 固定头前半段（0..21）</text>
+        <!-- magic 4B -->
+        <rect x="20" y="40" width="140" height="46" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="90" y="61" font-size="12.5" text-anchor="middle" fill="#1e3a8a" font-weight="700">magic</text>
+        <text x="90" y="77" font-size="11" text-anchor="middle" fill="#1d4ed8">0..3 · 4B</text>
+        <!-- 4 x 1B -->
+        <rect x="168" y="40" width="62" height="46" rx="6" fill="#e0e7ff" stroke="#6366f1"/>
+        <text x="199" y="60" font-size="11.5" text-anchor="middle" fill="#3730a3" font-weight="700">ver</text>
+        <text x="199" y="76" font-size="10.5" text-anchor="middle" fill="#4338ca">4 · 1B</text>
+        <rect x="238" y="40" width="62" height="46" rx="6" fill="#e0e7ff" stroke="#6366f1"/>
+        <text x="269" y="60" font-size="11.5" text-anchor="middle" fill="#3730a3" font-weight="700">kind</text>
+        <text x="269" y="76" font-size="10.5" text-anchor="middle" fill="#4338ca">5 · 1B</text>
+        <rect x="308" y="40" width="62" height="46" rx="6" fill="#e0e7ff" stroke="#6366f1"/>
+        <text x="339" y="57" font-size="11" text-anchor="middle" fill="#3730a3" font-weight="700">codec</text>
+        <text x="339" y="76" font-size="10.5" text-anchor="middle" fill="#4338ca">6 · 1B</text>
+        <rect x="378" y="40" width="62" height="46" rx="6" fill="#e0e7ff" stroke="#6366f1"/>
+        <text x="409" y="60" font-size="11.5" text-anchor="middle" fill="#3730a3" font-weight="700">rsv</text>
+        <text x="409" y="76" font-size="10.5" text-anchor="middle" fill="#4338ca">7 · 1B</text>
+        <!-- instance, major, minor 2B -->
+        <rect x="448" y="40" width="86" height="46" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="491" y="60" font-size="12" text-anchor="middle" fill="#1e3a8a" font-weight="700">instance</text>
+        <text x="491" y="76" font-size="10.5" text-anchor="middle" fill="#1d4ed8">8..9 · 2B</text>
+        <rect x="542" y="40" width="86" height="46" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="585" y="60" font-size="12" text-anchor="middle" fill="#1e3a8a" font-weight="700">major</text>
+        <text x="585" y="76" font-size="10.5" text-anchor="middle" fill="#1d4ed8">10..11 · 2B</text>
+        <rect x="636" y="40" width="86" height="46" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="679" y="60" font-size="12" text-anchor="middle" fill="#1e3a8a" font-weight="700">minor</text>
+        <text x="679" y="76" font-size="10.5" text-anchor="middle" fill="#1d4ed8">12..13 · 2B</text>
+        <!-- ttl, hb 4B -->
+        <rect x="730" y="40" width="120" height="46" rx="6" fill="#fef3c7" stroke="#d97706"/>
+        <text x="790" y="60" font-size="12" text-anchor="middle" fill="#92400e" font-weight="700">ttl_ms</text>
+        <text x="790" y="76" font-size="10.5" text-anchor="middle" fill="#b45309">14..17 · 4B</text>
+        <rect x="858" y="40" width="160" height="46" rx="6" fill="#fef3c7" stroke="#d97706"/>
+        <text x="938" y="60" font-size="12" text-anchor="middle" fill="#92400e" font-weight="700">heartbeat_hint_ms</text>
+        <text x="938" y="76" font-size="10.5" text-anchor="middle" fill="#b45309">18..21 · 4B</text>
+        <text x="1040" y="60" font-size="12" fill="#64748b">固定头前半段 = 22B</text>
+        <text x="1040" y="78" font-size="11" fill="#94a3b8">（发端预编码，心跳仅改后段 offer_seq）</text>
+
+        <!-- Row 2: offsets 22..41 -->
+        <text x="20" y="128" font-size="13" fill="#475569">② 固定头后半段（22..41）</text>
+        <!-- offer_seq highlighted -->
+        <rect x="20" y="142" width="190" height="48" rx="6" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
+        <text x="115" y="163" font-size="12.5" text-anchor="middle" fill="#991b1b" font-weight="700">offer_seq ⚡原地回写</text>
+        <text x="115" y="180" font-size="11" text-anchor="middle" fill="#b91c1c">22..25 · 4B（偏移 22 编译期锁定）</text>
+        <rect x="218" y="142" width="260" height="48" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="348" y="163" font-size="12.5" text-anchor="middle" fill="#1e3a8a" font-weight="700">provider_pid</text>
+        <text x="348" y="180" font-size="11" text-anchor="middle" fill="#1d4ed8">26..33 · 8B</text>
+        <rect x="486" y="142" width="300" height="48" rx="6" fill="#ede9fe" stroke="#7c3aed"/>
+        <text x="636" y="163" font-size="12.5" text-anchor="middle" fill="#4c1d95" font-weight="700">provider_epoch（重启代次）</text>
+        <text x="636" y="180" font-size="11" text-anchor="middle" fill="#6d28d9">34..41 · 8B</text>
+        <text x="810" y="163" font-size="12" fill="#64748b">固定头合计 42B；</text>
+        <text x="810" y="181" font-size="11" fill="#94a3b8">两条 static_assert 锁定字段顺序/偏移</text>
+
+        <!-- Row 3: variable strings -->
+        <text x="20" y="232" font-size="13" fill="#475569">③ 变长字符串区（42..177，最长 64B 各一段）</text>
+        <rect x="20" y="246" width="110" height="46" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+        <text x="75" y="266" font-size="11.5" text-anchor="middle" fill="#115e59" font-weight="700">svc_len</text>
+        <text x="75" y="282" font-size="10.5" text-anchor="middle" fill="#0f766e">42..45 4B</text>
+        <rect x="138" y="246" width="330" height="46" rx="6" fill="#d1fae5" stroke="#059669"/>
+        <text x="303" y="266" font-size="12" text-anchor="middle" fill="#065f46" font-weight="700">service_name（1..64B，零拷贝视图）</text>
+        <text x="303" y="282" font-size="10.5" text-anchor="middle" fill="#047857">46..109（最大）</text>
+        <rect x="476" y="246" width="110" height="46" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+        <text x="531" y="266" font-size="11.5" text-anchor="middle" fill="#115e59" font-weight="700">tr_len</text>
+        <text x="531" y="282" font-size="10.5" text-anchor="middle" fill="#0f766e">下一段 4B</text>
+        <rect x="594" y="246" width="330" height="46" rx="6" fill="#d1fae5" stroke="#059669"/>
+        <text x="759" y="266" font-size="12" text-anchor="middle" fill="#065f46" font-weight="700">transport_name（0..64B，空串=默认传输）</text>
+        <text x="759" y="282" font-size="10.5" text-anchor="middle" fill="#047857">114..177（最大）</text>
+        <text x="960" y="264" font-size="12" fill="#475569">总长 = 42 + 4 + svc + 4 + tr ≤ 178B</text>
+        <text x="960" y="282" font-size="11" fill="#94a3b8">预编码缓冲 kSdMaxPacketBytes = 256B</text>
+
+        <!-- Bottom notes -->
+        <text x="20" y="318" font-size="11.5" fill="#64748b">必填校验：magic == "AXSD"(0x41585344) · version == 1 · kind ∈ {1,2,3} · codec ≤ SomeIpTlv · 尾部不得夹带多余字节 · 名称满足 IsValidUserSymbol/IsValidTransportName</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="grid2" style="margin-top:16px;">
+    <div class="card green">
+      <h3>SdMessageKind 与 SdPacketView 字段</h3>
+      <table>
+        <tr><th style="width:150px;">项</th><th>说明</th></tr>
+        <tr><td><span class="pill g">kOffer = 1</span></td><td>上线/续租心跳（发 announce）；必填 instance≠0/≠0xFFFF、major≠0、ttl≠0、epoch≠0、seq≠0；若 hb&gt;0 需 ttl ≥ 3×hb。</td></tr>
+        <tr><td><span class="pill o">kStopOffer = 2</span></td><td>显式下线（发 announce）；除 ttl 外校验同上。</td></tr>
+        <tr><td><span class="pill b">kFind = 3</span></td><td>主动探测（发 query）；instance 可为 0xFFFF，major 可为 0 通配，minor 表最低要求。</td></tr>
+      </table>
+      <div class="note blue" style="margin-top:10px;">
+        <b>SdPacketView 字段：</b><code>magic, protocol_version, kind, wire_codec, reserved, instance_id, major_version, minor_version, ttl_ms, heartbeat_hint_ms, offer_seq, provider_pid, provider_epoch, service_name(string_view), transport_name(string_view)</code>。
+      </div>
+    </div>
+    <div class="card green">
+      <h3>4 个核心函数</h3>
+      <table>
+        <tr><th style="width:225px;">函数</th><th>作用</th></tr>
+        <tr><td><span class="fn">EncodeSdPacket(pkt, out)</span></td><td>零堆序列化到调用方预分配缓冲；返回实际字节数或 <code>kBufferTooSmall</code>。</td></tr>
+        <tr><td><span class="fn">PatchSdOfferSeqInPlace(buf, seq)</span></td><td>心跳热路径：仅在偏移 22 原地写 4B 新序号，不重编码。</td></tr>
+        <tr><td><span class="fn">DecodeAndValidateSdPacket(wire, out)</span></td><td>零堆零拷贝解码：string_view 直接指向入站缓冲；逐段判长防截断，拒绝尾部垃圾；成功 Ok，截断 kSerializationFailed，非法 kInvalidArgument。</td></tr>
+        <tr><td><span class="fn">GenerateProviderEpoch(high_water)</span></td><td>生成 64 位非零、跨重启严格递增的 epoch：<br>
+          ① 壁钟有效（≥2020-01-01）：<code>((utc_ms &amp; 42b) &lt;&lt; 22) | salt22</code><br>
+          ② 无壁钟回退：<code>((mono_ns&gt;&gt;10) &amp; 48b) &lt;&lt; 16 | pid_salt16</code><br>
+          最后与原子 <code>high_water</code> 做 CAS 取 <code>max(candidate, prev+1)</code>，跳过 0。</td></tr>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 5 -->
+<div class="section" id="s5">
+  <h2><span class="num">5</span>ServiceDiscovery · 对外 API 与内部 Impl 结构</h2>
+  <p class="sub">service_discovery.h 定义“用户能用什么”，service_discovery.cpp 里的 Impl 定义“里面怎么转”。</p>
+  <div class="grid2">
+    <div class="card blue">
+      <h3>5.1 对外类型与 API（service_discovery.h）</h3>
+      <table>
+        <tr><th style="width:195px;">定义</th><th>字段 / 作用</th></tr>
+        <tr><td><span class="fn">FindServiceCallback</span></td><td><code>std::function&lt;void(ServiceAvailability, const DiscoveredService&amp;)&gt;</code>；严禁持内部锁调用。</td></tr>
+        <tr><td><span class="fn">FindHandle / OfferHandle</span></td><td><code>uint64_t value</code>，0 无效；含 <code>IsValid()/==/!=</code>。</td></tr>
+        <tr><td><span class="fn">ServiceFilter</span></td><td><code>service_name</code>、<code>instance_id=kAnyInstanceId</code>、<code>min_major=0</code>(0=任意)、<code>min_minor=0</code>、<code>enforce_wire_format=false</code>、<code>expected_wire_format</code>。</td></tr>
+        <tr><td><span class="fn">OfferRequest</span></td><td><code>id</code>（具体四元组）、<code>transport_name</code>（须与 SD 域一致）、<code>wire_format</code>。</td></tr>
+      </table>
+      <table style="margin-top:8px;">
+        <tr><th style="width:245px;">ServiceDiscovery 方法</th><th>作用</th></tr>
+        <tr><td><span class="fn">Start(runtime, config)</span></td><td>校验配置/runtime → 建 Impl → 建 SD Pub/Sub 端点与 TTL 定时器 → 提交。</td></tr>
+        <tr><td><span class="fn">Stop()</span></td><td>幂等停机：三阶段（取消定时器/发 StopOffer/停端点并排空回调）。</td></tr>
+        <tr><td><span class="fn">IsRunning()</span></td><td>impl_ 是否非空。</td></tr>
+        <tr><td><span class="fn">OfferService(request)</span></td><td>登记本地服务；生成 epoch；预编码 Offer 帧；挂周期心跳定时器；发首帧。重复返回 kAlreadyExists。</td></tr>
+        <tr><td><span class="fn">StopOfferService(handle)</span></td><td>移除 Offer、seq+1 发 kStopOffer、取消定时器。</td></tr>
+        <tr><td><span class="fn">ResetOfferInterval(handle, interval)</span></td><td>运行期改心跳周期：重算 TTL（≥3×interval）、重编码、换定时器（timer_generation 防并发错配）。</td></tr>
+        <tr><td><span class="fn">StartFindService(filter, cb)</span></td><td>登记 ListenerEntry；EventLoop 异步交付初始快照；发一次 kFind 探测。</td></tr>
+        <tr><td><span class="fn">StopFindService(handle)</span></td><td>注销监听并同步排空在途回调（可回调内自重入）。</td></tr>
+        <tr><td><span class="fn">QueryAvailableServices(filter)</span></td><td>同步返回未过期且匹配的服务快照 vector（非热路径）。</td></tr>
+        <tr><td><span class="fn">SnapshotDiagnostics()</span></td><td>返回 8 项诊断计数快照。</td></tr>
+      </table>
+    </div>
+
+    <div class="card purple">
+      <h3>5.2 Impl 内部结构（service_discovery.cpp）</h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="card" style="border-top:3px solid #2563eb;margin:0;">
+          <b style="font-size:12.5px;">通信端点</b>
+          <div class="small mono" style="margin-top:5px;line-height:1.8;">
+            announce_pub / announce_sub<br>→ <span class="pill b">axon/soa/sd/announce</span><br>
+            query_pub / query_sub<br>→ <span class="pill o">axon/soa/sd/query</span><br>
+            SD QoS：CompactBinary + kEventLoop
+          </div>
+        </div>
+        <div class="card" style="border-top:3px solid #dc2626;margin:0;">
+          <b style="font-size:12.5px;">锁与同步</b>
+          <div class="small" style="margin-top:5px;line-height:1.7;">
+            <code>impl_mutex_</code> L1（指针切换）<br>
+            <code>announce_tx_mutex</code> L2（保序发布）<br>
+            <code>mutex</code> L3（全部业务表）<br>
+            <code>drain_cv</code>（回调排空等待）<br>
+            <code>TimerRegistry::mutex</code>（叶锁）
+          </div>
+        </div>
+        <div class="card" style="border-top:3px solid #059669;margin:0;">
+          <b style="font-size:12.5px;">三张定长/预留表</b>
+          <div class="small" style="margin-top:5px;line-height:1.75;">
+            <code>local_offers</code> → <b>LocalOfferEntry</b><br>
+            &nbsp;&nbsp;handle · 身份 · interval/eff_ttl<br>
+            &nbsp;&nbsp;pid · epoch · offer_seq · timer_generation<br>
+            &nbsp;&nbsp;ready · timer · encoded_offer(256B)<br>
+            &nbsp;&nbsp;find_reply_window_start_ns/count<br>
+            <code>remote_table</code> → <b>RemoteSlot</b>（定长无 string）<br>
+            &nbsp;&nbsp;occupied · FixedName×2 · 身份三元组<br>
+            &nbsp;&nbsp;wire_format · pid · epoch<br>
+            &nbsp;&nbsp;last_offer_seq · heartbeat_hint_ms · deadline_ns<br>
+            <code>listeners / draining_listeners</code> → <b>ListenerEntry</b><br>
+            &nbsp;&nbsp;handle · filter · callback · active<br>
+            &nbsp;&nbsp;initial_snapshot_done · inflight
+          </div>
+        </div>
+        <div class="card" style="border-top:3px solid #7c3aed;margin:0;">
+          <b style="font-size:12.5px;">8 个 atomic 诊断计数</b>
+          <div class="small mono" style="margin-top:5px;line-height:1.75;">
+            malformed_packets<br>stale_packets_ignored<br>conflict_offers<br>table_overflow_drops<br>transport_mismatch_drops<br>codec_mismatch_drops<br>find_probes_sent<br>offers_published
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-top:10px;font-weight:700;font-size:12.5px;color:#0f172a;">Impl 内部函数（按职责分）</div>
+      <table style="margin-top:5px;">
+        <tr><th style="width:210px;">分组 / 方法</th><th>作用</th></tr>
+        <tr><td><span class="fn">FindRemoteSlotLocked / FindFreeRemoteSlotLocked / FindLocalOfferLocked</span></td><td>线性查表（remote 按 <code>(svc, inst, major)</code> 查；local 按 handle 查）。</td></tr>
+        <tr><td><span class="fn">OnAnnounceFrame(frame)</span></td><td>收 kOffer/kStopOffer：解码→查表→新建/接管/续租/摘除→锁外派发状态跃迁。</td></tr>
+        <tr><td><span class="fn">OnQueryFrame(frame)</span></td><td>收 kFind：匹配本地 Offer（含通配/minor）→防洪水限流→推进 seq 并回播。</td></tr>
+        <tr><td><span class="fn">OnHeartbeatTick(handle)</span></td><td>周期心跳：推进 seq 原地 patch → 拷贝帧 → 锁外 Publish。</td></tr>
+        <tr><td><span class="fn">OnTtlCheckTick()</span></td><td>周期 TTL 巡检 → PurgeExpiredRemoteSlotsUnlocked。</td></tr>
+        <tr><td><span class="fn">DispatchBatchUnlocked(batch)</span></td><td>锁外逐条派发 PendingNotification：检查 active → inflight++ → 回调（捕获异常）→ inflight-- → notify drain。</td></tr>
+        <tr><td><span class="fn">DispatchSlotTransitionUnlocked(prev, cur, is_unavailable)</span></td><td>拿锁遍历监听者匹配过滤条件，决定 kAvailable/kUnavailable/kRestarted；栈上 StaticVector 分批。</td></tr>
+        <tr><td><span class="fn">PurgeExpiredRemoteSlotsUnlocked(now)</span></td><td>分批清除 now ≥ deadline 的槽并通知对应监听者 kUnavailable。</td></tr>
+        <tr><td><span class="fn">DeliverInitialSnapshot(listener)</span></td><td>EventLoop 异步初始快照：先清过期槽，再对已匹配在线槽发 kAvailable。</td></tr>
+        <tr><td><span class="fn">TimerRegistry / TimerTickTask</span></td><td>进程级定时路由：16B 平凡可拷贝任务（SBO 零堆）→ weak_ptr&lt;Impl&gt; → 分发到心跳/TTL。</td></tr>
+        <tr><td><span class="fn">ActiveCallbackScope / CountSelfInflight / IsCurrentThreadInImplCallback</span></td><td>thread_local 在途回调栈帧链：识别“回调内自重入”并排除自己，防自死锁。</td></tr>
+        <tr><td><span class="fn">FixedName / EncodedSdFrame / BuildSnapshot / EncodeLocalOfferBuffer / AdvanceOfferSeqAndPatch / BuildStopOfferFrame</span></td><td>零堆辅助：64B 名称、256B 预编码帧、槽→DiscoveredService、编码 Offer、seq 推进/溢出重编码、StopOffer 帧。</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid2" style="margin-top:16px;">
+    <div class="card red">
+      <h3>5.3 三级锁序（无环）</h3>
+      <div class="flow">
+        <div class="step"><b>L1 · impl_mutex_</b><span class="muted">独立短锁，只保护 impl_ / stopping_impl_ 切换；Wait 时释放并重持；绝不嵌套其它锁。</span></div>
+        <div class="ar">→</div>
+        <div class="step"><b>L2 · announce_tx_mutex</b><span class="muted">串行化 offer_seq 推进 + announce Publish，防 Offer/StopOffer 乱序“僵尸复活”。</span></div>
+        <div class="ar">→</div>
+        <div class="step"><b>L3 · Impl::mutex</b><span class="muted">保护本地/远端/监听/排空表；调用 Publish / CancelTimer / 用户回调前必先解锁。</span></div>
+      </div>
+      <div class="note" style="margin-top:10px;">叶锁：<code>TimerRegistry::mutex</code> 只做纳秒级 weak_ptr 查找，不与上述任何锁嵌套。</div>
+    </div>
+    <div class="card orange">
+      <h3>5.4 回调闭嘴原则（CallbackGate）</h3>
+      <div class="flow">
+        <div class="step"><b>派发前</b>加锁检查 <code>active</code>，<code>++inflight</code>，写入 thread_local ActiveCallbackFrame</div>
+        <div class="ar">→</div>
+        <div class="step"><b>回调中</b>try/catch 隔离用户异常；<code>ActiveCallbackScope</code> 记录 listener 指针</div>
+        <div class="ar">→</div>
+        <div class="step"><b>派发后</b>加锁 <code>--inflight</code>；若 !active 且归零则移除并 NotifyAll</div>
+      </div>
+      <div class="note blue" style="margin-top:10px;">
+        <code>StopFindService()</code> 等待条件：<code>target-&gt;inflight &lt;= CountSelfInflight(target)</code>——允许回调内调自己而不死锁。
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 6 -->
+<div class="section" id="s6">
+  <h2><span class="num">6</span>ServiceDiscovery 决策流程与状态跃迁</h2>
+  <p class="sub">把 service_discovery.cpp 里最长的两个函数拆成决策树，一眼看懂每个分支做什么、记哪个诊断计数。</p>
+
+  <div class="grid2">
+    <div class="card green">
+      <h3>6.1 OnAnnounceFrame · 收到 kOffer / kStopOffer</h3>
+      <div class="decision"><span class="cond">DecodeAndValidateSdPacket 失败 或 kind 非 Offer/StopOffer</span> → <span class="out">malformed_packets++，丢弃</span></div>
+      <div class="decision"><span class="cond">归一化 transport ≠ 本端 normalized_sd_transport</span> → <span class="out">transport_mismatch_drops++，丢弃</span></div>
+      <div class="decision"><span class="cond">加 mutex，查现有槽 existing = (service_name, instance_id, major_version)</span></div>
+
+      <div class="decision ok"><b>kOffer · existing == nullptr</b>（新服务）<br>
+        找空槽 → 无空槽则先锁外 PurgeExpired 重试一次 → 仍满：<span class="out">table_overflow_drops++，丢弃</span><br>
+        有空槽：填槽（minor / wire_format / pid / epoch / seq / hb / deadline=now+ttl），<code>++active_remote_count</code> → 跃迁 <span class="out">新上线（kAvailable）</span>
+      </div>
+      <div class="decision ok"><b>kOffer · existing 存在，pkt.epoch &gt; existing.epoch</b>（重启/更高代次接管）<br>
+        若旧记录未过期且 PID 不同：<span class="out">conflict_offers++</span>（只认高 epoch，不抖动）<br>
+        更新全部字段 → 跃迁：之前匹配过该监听者 → <span class="out">kRestarted</span>；否则 <span class="out">kAvailable</span>
+      </div>
+      <div class="decision warn"><b>kOffer · epoch 相同 且 pid 相同</b>（正常心跳续租热路径）<br>
+        要求：<code>offer_seq &gt; last_offer_seq</code> 且 <code>minor_version 相同</code> 且 <code>wire_codec 相同</code><br>
+        满足 → 仅更新 last_seq / heartbeat_hint / deadline，<span class="out">0 回调</span>；<br>
+        任一不满足 → <span class="out">stale_packets_ignored++</span>
+      </div>
+      <div class="decision bad"><b>kOffer · 其它</b>（低 epoch / 同 epoch 异 PID）→ <span class="out">stale_packets_ignored++，忽略</span></div>
+      <div class="decision warn"><b>kStopOffer</b><br>
+        仅当 <code>epoch == existing.epoch && pid == existing.pid && offer_seq &gt; last_offer_seq</code>：清槽、<code>--active_remote_count</code> → <span class="out">kUnavailable</span><br>
+        否则 <span class="out">stale_packets_ignored++</span>
+      </div>
+      <div class="note blue">有 transition 时解锁后调用 <code>DispatchSlotTransitionUnlocked(prev, cur, is_unavailable)</code>；否则全程不碰监听者。</div>
+    </div>
+
+    <div class="card green">
+      <h3>6.2 OnQueryFrame · 收到 kFind 探测</h3>
+      <div class="decision"><span class="cond">解码失败 或 kind ≠ kFind</span> → <span class="out">malformed_packets++</span></div>
+      <div class="decision"><span class="cond">归一化 transport 不匹配</span> → <span class="out">静默丢弃</span></div>
+      <div class="decision"><span class="cond">匹配本地 Offer 条件：service_name 相等 · instance（Find 可 0xFFFF）· major（Find 可 0）· offer.minor ≥ pkt.minor</span></div>
+      <div class="decision warn"><b>防洪水限流（每个 Offer 独立）</b><br>
+        50ms 窗口（<code>kFindReplyWindowNs</code>）内最多回播 <code>kMaxFindRepliesPerWindow = 4</code> 帧；窗口到期或被时钟回退则重置计数。</div>
+      <div class="decision ok"><b>回播</b><br>
+        <code>AdvanceOfferSeqAndPatch(offer)</code> 推进 seq 并原地写 4B → 拷贝 256B <code>EncodedSdFrame</code> → 分批（8 帧/批）在持 <code>announce_tx_mutex</code> 下发到 announce；<code>offers_published++</code></div>
+      <div class="decision">同样以栈上 <code>StaticVector&lt;EncodedSdFrame,8&gt;</code> + <code>cursor_handle</code> 游标续批，0 堆分配、0 丢帧。</div>
+
+      <h3 style="margin-top:14px;">6.3 远端槽状态跃迁（监听者视角）</h3>
+      <table>
+        <tr><th>事件</th><th>之前匹配过 filter？</th><th>回调事件</th></tr>
+        <tr><td>新槽出现 / 高 epoch 接管</td><td>否</td><td><span class="pill g">kAvailable</span></td></tr>
+        <tr><td>高 epoch 接管</td><td>是</td><td><span class="pill o">kRestarted</span></td></tr>
+        <tr><td>StopOffer / TTL 过期 / 变不匹配</td><td>是</td><td><span class="pill r">kUnavailable</span></td></tr>
+        <tr><td>同 epoch 同 pid 心跳续租</td><td>—</td><td>无回调（仅续 deadline）</td></tr>
+        <tr><td>旧 epoch / 低 seq / 异 pid</td><td>—</td><td>无（stale_packets_ignored++）</td></tr>
+      </table>
+      <div class="note" style="margin-top:8px;">
+        <b>kRestarted 的业务含义：</b>对端进程重启，客户端应重新鉴权，并对关注的 Field 重新 Get 同步最新权威值。
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 7 -->
+<div class="section" id="s7">
+  <h2><span class="num">7</span>四条关键时序 · 谁在什么时候做了什么</h2>
+  <p class="sub">把代码路径串成时间线，推荐边看这四条线边对照 service_discovery.cpp。</p>
+
+  <div class="grid2">
+    <div class="card blue">
+      <h3>A · 服务端上线 Offer</h3>
+      <div class="timeline">
+        <div class="who">调用者</div><div class="what"><b>OfferService(req)</b> → <span class="k">IsValidConcreteServiceId</span> → transport 一致 → 录入 local_offers（生成 epoch、预编码帧）→ 锁外 <span class="k">SchedulePeriodic(interval)</span> → 持 announce_tx_mutex 挂 timer 置 ready → <span class="k">Publish(首帧 kOffer)</span></div>
+        <div class="who">客户端</div><div class="what"><b>OnAnnounceFrame</b>：解码 → transport 校验 → 新建远端槽 <code>deadline = now + ttl</code> → <b>DispatchSlotTransitionUnlocked</b> → 匹配监听者回调 <span class="pill g">kAvailable</span></div>
+      </div>
+    </div>
+    <div class="card blue">
+      <h3>B · 客户端主动发现 Find（服务端已在线）</h3>
+      <div class="timeline">
+        <div class="who">客户端</div><div class="what"><b>StartFindService(filter, cb)</b>：登记 ListenerEntry → EventLoop.<b>Post(DeliverInitialSnapshot)</b>（若本地已有匹配则异步发 kAvailable）→ 编码 kFind → <span class="k">Publish(sd/query)</span>，find_probes_sent++</div>
+        <div class="who">服务端</div><div class="what"><b>OnQueryFrame</b>：匹配 local_offers（service/instance/major/minor）→ 限流检查 → <b>AdvanceOfferSeqAndPatch</b> → 分批 Publish(kOffer)</div>
+        <div class="who">客户端</div><div class="what"><b>OnAnnounceFrame</b>：新槽 → 回调 <span class="pill g">kAvailable</span></div>
+      </div>
+    </div>
+    <div class="card orange">
+      <h3>C · 正常下线 vs 进程崩溃</h3>
+      <div class="timeline">
+        <div class="who">正常下线</div><div class="what"><b>StopOfferService(handle)</b>：移除条目 → <span class="k">BuildStopOfferFrame</span>（seq+1）→ 持 announce_tx_mutex 发 kStopOffer → 取消心跳定时器；客户端校验 epoch/pid/seq 通过 → 清槽 → 回调 <span class="pill r">kUnavailable</span></div>
+        <div class="who">崩溃 kill-9</div><div class="what">服务端不再发心跳 → 客户端 <b>OnTtlCheckTick</b>（每 200ms）发现 <code>now ≥ deadline</code> → <b>PurgeExpiredRemoteSlotsUnlocked</b> 清槽 → 回调 <span class="pill r">kUnavailable</span>（最坏 2000+200ms）</div>
+      </div>
+    </div>
+    <div class="card orange">
+      <h3>D · 服务重启（epoch 变大）</h3>
+      <div class="timeline">
+        <div class="who">服务端</div><div class="what">重启后 <b>OfferService</b> → <span class="k">GenerateProviderEpoch</span> 生成严格大于旧值的 epoch → 发 kOffer</div>
+        <div class="who">客户端</div><div class="what"><b>OnAnnounceFrame</b>：<code>pkt.epoch &gt; existing.epoch</code> → （若旧记录未过期且 PID 不同：conflict_offers++）→ 更新记录 → 之前匹配过 → 回调 <span class="pill o">kRestarted</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card red" style="margin-top:16px;">
+    <h3>7.1 Stop() 三阶段（确定性反序停机）</h3>
+    <div class="flow">
+      <div class="step"><b>阶段 1 · 熄灯</b><span class="muted">锁 mutex：running=false；所有 listener active=false 并整体 swap 到 draining_listeners；取出 ttl_timer 后解锁取消。</span></div>
+      <div class="ar">→</div>
+      <div class="step"><b>阶段 2 · 下线广播</b><span class="muted">分批 pop local_offers：每批持 announce_tx_mutex + mutex 取最多 8 个 Offer → 在 tx 锁内发 kStopOffer → 解锁后 CancelTimer。</span></div>
+      <div class="ar">→</div>
+      <div class="step"><b>阶段 3 · 停端点 + 排空</b><span class="muted">Stop query_sub/announce_sub/query_pub/announce_pub → drain_cv 等待所有 draining listener 的 inflight ≤ 自己正在跑的 → 清空 remote_table → 释放 stopping_impl_ 并 NotifyAll。</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 8 -->
+<div class="section" id="s8">
+  <h2><span class="num">8</span>E2EStateMachine · 四态状态机与滑动窗口</h2>
+  <p class="sub">e2e_state_machine.cpp 的 147 行全部围绕这张状态转移图。</p>
+
+  <div class="card red">
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1340 600" style="width:100%;height:auto;display:block;" role="img" aria-label="E2E state machine diagram">
+        <defs>
+          <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+          </marker>
+          <marker id="arrG" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L0,6 L9,3 z" fill="#059669"/>
+          </marker>
+          <marker id="arrR" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L0,6 L9,3 z" fill="#dc2626"/>
+          </marker>
+          <marker id="arrO" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L0,6 L9,3 z" fill="#d97706"/>
+          </marker>
+        </defs>
+
+        <!-- boxes -->
+        <rect x="60" y="240" width="200" height="86" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="2"/>
+        <text x="160" y="272" font-size="17" text-anchor="middle" fill="#334155" font-weight="700">kNoData (0)</text>
+        <text x="160" y="296" font-size="12" text-anchor="middle" fill="#64748b">尚未收到任何有效帧</text>
+        <text x="160" y="314" font-size="11" text-anchor="middle" fill="#94a3b8">不可作为控制输入</text>
+
+        <rect x="440" y="70" width="200" height="86" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+        <text x="540" y="102" font-size="17" text-anchor="middle" fill="#92400e" font-weight="700">kInit (1)</text>
+        <text x="540" y="126" font-size="12" text-anchor="middle" fill="#b45309">观察期：积累连续正常帧</text>
+        <text x="540" y="144" font-size="11" text-anchor="middle" fill="#d97706">尚未达到可信门槛</text>
+
+        <rect x="840" y="70" width="200" height="86" rx="12" fill="#d1fae5" stroke="#059669" stroke-width="2.5"/>
+        <text x="940" y="102" font-size="17" text-anchor="middle" fill="#065f46" font-weight="700">kValid (2)</text>
+        <text x="940" y="126" font-size="12" text-anchor="middle" fill="#047857">可信：业务可安全采信数据</text>
+        <text x="940" y="144" font-size="11" text-anchor="middle" fill="#059669">仍需检查 value_valid</text>
+
+        <rect x="840" y="430" width="200" height="86" rx="12" fill="#fee2e2" stroke="#dc2626" stroke-width="2.5"/>
+        <text x="940" y="462" font-size="17" text-anchor="middle" fill="#991b1b" font-weight="700">kInvalid (3)</text>
+        <text x="940" y="486" font-size="12" text-anchor="middle" fill="#b91c1c">不可信：业务立即执行降级</text>
+        <text x="940" y="504" font-size="11" text-anchor="middle" fill="#dc2626">窗口异常数超限</text>
+
+        <!-- NoData -> Init (ok, below threshold) -->
+        <path d="M 200 240 C 250 140 350 112 440 112" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrG)"/>
+        <text x="252" y="150" font-size="12" fill="#047857" font-weight="600">ok 且 consecutive_ok &lt; min_ok_state_init</text>
+
+        <!-- NoData -> Valid (ok, reach threshold) : top arc -->
+        <path d="M 160 240 C 160 10 940 -6 940 70" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrG)"/>
+        <text x="330" y="22" font-size="12" fill="#047857" font-weight="600">ok 且 consecutive_ok ≥ min_ok_state_init（默认=1，首帧正常直达 kValid）</text>
+
+        <!-- NoData self loop -->
+        <path d="M 60 272 C 10 272 10 310 60 310" fill="none" stroke="#dc2626" stroke-width="2" marker-end="url(#arrR)"/>
+        <text x="14" y="360" font-size="12" fill="#b91c1c">error → 保持 kNoData，</text>
+        <text x="14" y="376" font-size="12" fill="#b91c1c">且不写入窗口</text>
+
+        <!-- Init -> Valid -->
+        <path d="M 640 112 L 840 112" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrG)"/>
+        <text x="655" y="100" font-size="12" fill="#047857" font-weight="600">ok 达到 min_ok_state_init</text>
+
+        <!-- Init self loop -->
+        <path d="M 470 70 C 470 28 610 28 610 70" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arrO)"/>
+        <text x="645" y="182" font-size="12" fill="#b45309">kInit 遇错：consecutive_ok 清零</text>
+        <text x="645" y="200" font-size="12" fill="#b45309">error_count ≤ max → 保持 kInit</text>
+
+        <!-- Init -> Invalid (error exceed) -->
+        <path d="M 540 156 L 540 473 L 840 473" fill="none" stroke="#dc2626" stroke-width="2.2" marker-end="url(#arrR)"/>
+        <text x="556" y="392" font-size="12" fill="#b91c1c" font-weight="600">error 且窗口 error_count &gt;</text>
+        <text x="556" y="409" font-size="12" fill="#b91c1c" font-weight="600">max_error_state_valid</text>
+
+        <!-- Valid self loop -->
+        <path d="M 880 70 C 880 26 1000 26 1000 70" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrG)"/>
+        <text x="1010" y="52" font-size="12" fill="#047857">ok 保持；偶发 error 使 error_count ≤ max 仍保持 kValid</text>
+
+        <!-- Valid -> Invalid -->
+        <path d="M 940 156 L 940 430" fill="none" stroke="#dc2626" stroke-width="2.4" marker-end="url(#arrR)"/>
+        <text x="930" y="250" font-size="12" fill="#b91c1c" font-weight="600" text-anchor="end">error 使 error_count &gt;</text>
+        <text x="930" y="268" font-size="12" fill="#b91c1c" font-weight="600" text-anchor="end">max_error_state_valid → kInvalid</text>
+        <text x="930" y="286" font-size="12" fill="#b91c1c" font-weight="600" text-anchor="end">consecutive_ok 清零</text>
+
+        <!-- Invalid self loop -->
+        <path d="M 880 516 C 880 560 990 560 990 516" fill="none" stroke="#dc2626" stroke-width="2" marker-end="url(#arrR)"/>
+        <text x="700" y="568" font-size="12" fill="#b91c1c">error → consecutive_ok 清零，保持 kInvalid</text>
+
+        <!-- Invalid -> Valid (recovery) right arc -->
+        <path d="M 1040 430 C 1240 430 1240 130 1040 113" fill="none" stroke="#059669" stroke-width="2.4" marker-end="url(#arrG)"/>
+        <text x="966" y="206" font-size="11.5" fill="#047857" font-weight="600">连续 ok ≥ min_ok_state_invalid</text>
+        <text x="966" y="224" font-size="11.5" fill="#047857" font-weight="600">→ ClearWindow() 回填连续正常帧</text>
+        <text x="966" y="242" font-size="11.5" fill="#047857" font-weight="600">→ kValid（避免旧错误残留回弹）</text>
+
+        <!-- legend -->
+        <text x="60" y="430" font-size="12.5" fill="#475569" font-weight="700">图例与默认参数</text>
+        <text x="60" y="452" font-size="12" fill="#475569">ok = E2ECheckStatus::kOk 或 kInitial</text>
+        <text x="60" y="470" font-size="12" fill="#475569">error = kRepeated / kWrongSequence / kError</text>
+        <text x="60" y="490" font-size="12" fill="#475569">默认：window_size=4 · min_ok_state_init=1</text>
+        <text x="60" y="508" font-size="12" fill="#475569">max_error_state_valid=1 · min_ok_state_invalid=2</text>
+        <text x="60" y="528" font-size="12" fill="#64748b">观测值由 OnCheck(status) 返回；State() 只读；Reset() 回 kNoData。</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="grid2" style="margin-top:16px;">
+    <div class="card purple">
+      <h3>8.1 滑动窗口内部机制（PushWindow）</h3>
+      <div style="display:flex;gap:6px;align-items:center;margin:6px 0 10px;">
+        <div class="pill g">true</div><div class="pill r">false</div><div class="pill b">true</div><div class="pill g">true</div>
+        <span class="muted">← 定长 16 槽环形数组 window_[16]，图例是 window_size=4 的有效部分</span>
+      </div>
+      <table>
+        <tr><th style="width:175px;">成员 / 函数</th><th>作用</th></tr>
+        <tr><td><span class="fn">PushWindow(ok)</span></td><td>若已满，覆盖旧槽且旧槽为异常时 <code>--error_count_</code>；写入新值，异常则 <code>++error_count_</code>；<code>write_idx_</code> 环形前进（O(1)）。</td></tr>
+        <tr><td><span class="fn">ClearWindow()</span></td><td>window_ 全 false、write_idx_/filled_/error_count_ 清零。</td></tr>
+        <tr><td><span class="fn">Reset()</span></td><td>state_=kNoData、consecutive_ok_=0、ClearWindow()。</td></tr>
+        <tr><td><span class="fn">ClampRange(val,lo,hi)</span></td><td>构造时把越界配置夹紧（防绕过校验导致数组越界）。</td></tr>
+        <tr><td><code>filled_ / error_count_ / consecutive_ok_</code></td><td>当前已填充帧数 / 窗口异常总数 / 当前连续正常帧数。</td></tr>
+      </table>
+    </div>
+    <div class="card orange">
+      <h3>8.2 业务怎么用 & Sample&lt;T&gt; 字段</h3>
+      <div class="flow">
+        <div class="step"><b>每帧</b><code>sm.OnCheck(frame.e2e_status)</code>（坏帧也要喂）</div>
+        <div class="ar">→</div>
+        <div class="step"><b>构造 Sample</b>check_status / sm_state / value_valid；仅 kOk/kInitial 才反序列化 value</div>
+        <div class="ar">→</div>
+        <div class="step"><b>业务判断</b><code>value_valid &amp;&amp; sm_state == kValid</code> 才用 value；kInvalid 降级</div>
+      </div>
+      <table style="margin-top:10px;">
+        <tr><th style="width:170px;">Sample&lt;T&gt; 字段</th><th>含义</th></tr>
+        <tr><td><code>value</code></td><td>反序列化后的业务值（仅 value_valid==true 有效）</td></tr>
+        <tr><td><code>timestamp_ns</code></td><td>发送端单调时间戳（计算端到端时延/超时）</td></tr>
+        <tr><td><code>sequence</code></td><td>发送端帧序号（FrameHeader::correlation_id）</td></tr>
+        <tr><td><code>check_status</code></td><td>本帧单帧 E2E 校验结论（默认 kError 防误判）</td></tr>
+        <tr><td><code>sm_state</code></td><td>推演本帧后的主题 E2E 状态（默认 kNoData）</td></tr>
+        <tr><td><code>value_valid</code></td><td>载荷是否通过校验并成功反序列化</td></tr>
+      </table>
+      <div class="note" style="margin-top:8px;">E2E 协议边界：QM 级自研保护（CRC32-IEEE + 32b DataID + 8b Counter），非认证 AUTOSAR E2E Profile 1/2/4/7。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 9 -->
+<div class="section" id="s9">
+  <h2><span class="num">9</span>access_control.h · 方法级鉴权接口（上层蓝图）</h2>
+  <p class="sub">目前是纯接口，等 ServiceSkeleton 落地后由它在反序列化业务载荷之前调用。</p>
+  <div class="grid2">
+    <div class="card purple">
+      <h3>9.1 定义速查</h3>
+      <table>
+        <tr><th style="width:160px;">定义</th><th>成员 / 作用</th></tr>
+        <tr><td><span class="fn">enum AuthDecision</span></td><td>
+          <span class="pill g">kAllow=0</span> 放行<br>
+          <span class="pill o">kTokenExpired=1</span> → 401 kUnauthorized<br>
+          <span class="pill o">kIllegalToken=2</span> → 401 kUnauthorized<br>
+          <span class="pill r">kNoPermission=3</span> → 403 kPermissionDenied</td></tr>
+        <tr><td><span class="fn">struct CallContext</span></td><td><code>peer_id</code>（跨进程唯一标识，绑定会话用）、<code>request_id</code>（仅日志追踪，禁作会话键）、<code>service_name(view)</code>、<code>instance_id</code>、<code>version</code>、<code>method_name(view)</code>。全部非拥有视图，0 堆分配；生命周期仅限本次同步 Handler。</td></tr>
+        <tr><td><span class="fn">struct AccessRequest</span></td><td>与 CallContext 对应，传给 <code>Authorize()</code> 的只读判定输入。</td></tr>
+        <tr><td><span class="fn">class IServiceAccessController</span></td><td>纯虚接口：<br>
+          <span class="fn">IsAuthMethod(method_name)</span> 是否免前置鉴权的认证握手方法（如 "Authenticate"）；<br>
+          <span class="fn">Authorize(req)</span> 返回 AuthDecision；实现须线程安全且 noexcept；派发器在释放内部锁后调用。</td></tr>
+      </table>
+      <div class="note" style="margin-top:10px;">
+        默认策略：CreateSkeleton 不注入（nullptr）→ 全部放行；注入后所有非认证方法强制先 Authorize。仅覆盖入站 RPC（含 Field __get_/__set_），不覆盖 Event / OneWay / SD 广播。
+      </div>
+    </div>
+    <div class="card blue">
+      <h3>9.2 设计中的调用流程（Skeleton 侧）</h3>
+      <div class="flow" style="align-items:stretch;">
+        <div class="step"><b>入站 RPC</b><span class="muted">ServiceProxy → ServiceSkeleton（尚未实现）</span></div>
+        <div class="ar">→</div>
+        <div class="step"><b>IsAuthMethod(name)?</b>是 → 跳过 Authorize，直接交给认证 Handler 验签并绑定 <code>peer_id</code> 会话</div>
+        <div class="ar">→</div>
+        <div class="step"><b>否 → Authorize(req)</b>查 <code>peer_id</code> 会话与权限</div>
+        <div class="ar">→</div>
+        <div class="step"><b>结果分流</b>kAllow → 反序列化载荷并执行 Handler；kTokenExpired/kIllegalToken → 401；kNoPermission → 403（Handler 0 执行）</div>
+      </div>
+      <div class="note" style="margin-top:12px;">
+        <b>信任边界：</b>通用 SHM 总线里 <code>peer_id</code> 由客户端随请求头携带，只适用于域内可信进程的防误调与方法级权限隔离；不可信网络/跨域必须叠加传输层身份认证（SO_PEERCRED / QNX ConnectClientInfo / TLS / SecOC）。
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ 10 -->
+<div class="section" id="s10">
+  <h2><span class="num">10</span>推荐阅读路线与测试覆盖地图</h2>
+  <div class="flow" style="align-items:stretch;">
+    <div class="step"><b>① types.h</b><span class="muted">先认全所有名词与枚举</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>② validation.h + routing.h</b><span class="muted">规则与路由字符串</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>③ sd_protocol.h</b><span class="muted">178B 报文布局 + epoch</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>④ e2e_state_machine.cpp</b><span class="muted">四态图逐条对照</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>⑤ service_discovery.h</b><span class="muted">只看 API 契约注释</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>⑥ service_discovery.cpp</b><span class="muted">先 Impl 结构，再 OnAnnounce/OnQuery/Start/Stop</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>⑦ test_soa.cpp</b><span class="muted">每读一块立刻看对应断言</span></div>
+    <div class="ar">→</div>
+    <div class="step"><b>⑧ docs/modules/soa.md</b><span class="muted">第 1~4 章 + 第 5 章蓝图</span></div>
+  </div>
+
+  <table style="margin-top:16px;">
+    <tr><th style="width:390px;">测试函数（tests/unit/soa/test_soa.cpp）</th><th>覆盖模块</th></tr>
+    <tr><td><span class="fn">TestVersionAndIdentityOrdering</span></td><td>ServiceVersion 兼容矩阵、ServiceInstanceId 全序、MakeSoaError、FieldValue 序列化往返</td></tr>
+    <tr><td><span class="fn">TestValidationRules</span></td><td>validation.h 全部规则：标识符、保留前缀 58B、ConcreteServiceId、DiscoveryConfig、TTL 夹紧、E2ESmConfig 边界</td></tr>
+    <tr><td><span class="fn">TestDeterministicRouting</span></td><td>routing.h 各格式化函数与非法入参</td></tr>
+    <tr><td><span class="fn">TestSdProtocolCodecAndEpoch</span></td><td>sd_protocol.h 编解码往返、截断/垃圾字节拒绝、provider_epoch 单调</td></tr>
+    <tr><td><span class="fn">TestE2EStateMachineTransitions</span></td><td>E2EStateMachine 全转移、Sample 默认值、Reset、fast_cfg 直达 kValid</td></tr>
+    <tr><td><span class="fn">TestSdBasicOfferFindAndResetInterval</span></td><td>OfferService / StartFindService / Query / ResetOfferInterval 基础链路</td></tr>
+    <tr><td><span class="fn">TestSdTtlExpirationAndEpochSplitBrain</span></td><td>TTL 过期摘除、高 epoch 接管、conflict_offers 诊断</td></tr>
+    <tr><td><span class="fn">TestSdDefenseMalformedOverflowCodecAndAntiFlood</span></td><td>畸形帧、表满溢出、transport/codec 不匹配、kFind 防洪水</td></tr>
+    <tr><td><span class="fn">TestSdCallbackGateDrainAndSelfReentrantStop</span></td><td>StopFindService 排空、回调内自重入、Stop 闭嘴</td></tr>
+    <tr><td><span class="fn">TestSdRedTeamHardeningConcurrentStopAndNoGhostUnavailable</span></td><td>并发 Stop、并发 Start/Stop、无幽灵 kUnavailable</td></tr>
+  </table>
+
+  <div class="note blue" style="margin-top:14px;">
+    <b>读图小贴士：</b>看到 UML/流程图里的 <code>Impl</code>，就记住它是 <code>service_discovery.cpp</code> 第 352~1014 行的大结构体；看到 <code>Locked</code> 后缀的函数，说明调用时必须已持有 <code>Impl::mutex</code>；看到 <code>Unlocked</code> 后缀，说明它自己不加锁、在锁外执行回调/发布。
+  </div>
+</div>
+
+<footer>
+  axon::soa 代码全景图 · 基于当前仓库 axon_rt/modules/soa 实际源码整理 · 与 docs/modules/soa.md 设计蓝图对照阅读更佳
+</footer>
+
+</div>
+</body>
+</html>
