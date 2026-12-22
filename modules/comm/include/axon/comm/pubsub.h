@@ -27,7 +27,7 @@
 #include <vector>
 
 namespace axon::comm {
-    
+
 namespace detail {
 struct RuntimeMetricsStore;
 }  // namespace detail

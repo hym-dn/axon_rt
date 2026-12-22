@@ -18,7 +18,8 @@ namespace axon::comm {
 
 namespace detail {
 
-/// @brief 独立于 CommRuntime 生命周期的指标采样聚合中心（供 CommMonitor weak_ptr 安全访问，杜绝裸 this 悬垂）。
+/// @brief 独立于 CommRuntime 生命周期的指标采样聚合中心（供 CommMonitor weak_ptr 安全访问，杜绝裸
+/// this 悬垂）。
 struct RuntimeSnapshotHub {
     mutable axon::osal::Mutex mutex{};
     std::vector<std::weak_ptr<ITransport>> transports{};
@@ -53,10 +54,12 @@ struct RuntimeSnapshotHub {
 
 namespace {
 
-/// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在共享 SHM 上 client_id 冲突）。
+/// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在共享 SHM 上 client_id
+/// 冲突）。
 std::atomic<std::uint32_t> g_process_rpc_client_seq{1U};
 
-/// @brief 标识当前线程是否正在执行某 CommRuntime 的完整 Stop() 排空（防 TransportStateCallback 重入 Stop/Start 死锁）。
+/// @brief 标识当前线程是否正在执行某 CommRuntime 的完整 Stop() 排空（防 TransportStateCallback 重入
+/// Stop/Start 死锁）。
 thread_local const CommRuntime* g_stopping_runtime = nullptr;
 
 struct StoppingRuntimeGuard {
@@ -70,8 +73,9 @@ struct StoppingRuntimeGuard {
 };
 
 [[nodiscard]] std::uint64_t AllocateProcessUniqueClientId() noexcept {
-    static const std::uint32_t kProcessSalt = static_cast<std::uint32_t>(
-        (axon::osal::CurrentPid() * 2654435761ULL) ^ (axon::osal::MonotonicNowNs() & 0xFFFFFFFFULL));
+    static const std::uint32_t kProcessSalt =
+        static_cast<std::uint32_t>((axon::osal::CurrentPid() * 2654435761ULL) ^
+                                   (axon::osal::MonotonicNowNs() & 0xFFFFFFFFULL));
     const std::uint32_t seq = g_process_rpc_client_seq.fetch_add(1U, std::memory_order_relaxed);
     return (static_cast<std::uint64_t>(kProcessSalt) << 32U) | static_cast<std::uint64_t>(seq);
 }
@@ -102,8 +106,9 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
-    // 若另一外部线程正在执行 Stop()，或此前有回调线程触发的延迟停机残留资源，在同一把锁下原子接管排空，
-    // 彻底杜绝两个并发 Start() 间的 TOCTOU 竞态。
+    // 若另一外部线程正在执行
+    // Stop()，或此前有回调线程触发的延迟停机残留资源，在同一把锁下原子接管排空， 彻底杜绝两个并发
+    // Start() 间的 TOCTOU 竞态。
     while (true) {
         stop_cv_.Wait(lock, [this]() noexcept { return !stopping_; });
         if (running_) {
@@ -173,8 +178,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         pool_started_ = true;
     }
 
-    auto mount_one = [this](std::string_view name,
-                            TransportKind kind,
+    auto mount_one = [this](std::string_view name, TransportKind kind,
                             const ShmTransportConfig* shm_override,
                             TransportMode mode) noexcept -> axon::core::Result<void> {
         if (name.empty()) {
@@ -250,9 +254,8 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
                     MakeCommError(axon::core::StatusCode::kBufferTooSmall));
             }
         }
-        auto def_res = mount_one(
-            config_.default_transport_name, TransportKind::kInProc, nullptr,
-            TransportMode::kGeneral);
+        auto def_res = mount_one(config_.default_transport_name, TransportKind::kInProc, nullptr,
+                                 TransportMode::kGeneral);
         if (!def_res.HasValue()) {
             rollback();
             return def_res;
@@ -276,8 +279,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         }
         if (transports_.find(config_.default_transport_name) == transports_.end()) {
             rollback();
-            return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kNotFound));
+            return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
         }
     }
 
@@ -285,15 +287,12 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
     return axon::core::Result<void>::Ok();
 }
 
-axon::core::Result<void> CommRuntime::AddTransport(
-    std::string_view name,
-    TransportKind kind,
-    const ShmTransportConfig* shm_override,
-    TransportMode mode) noexcept {
+axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, TransportKind kind,
+                                                   const ShmTransportConfig* shm_override,
+                                                   TransportMode mode) noexcept {
     axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
     if (!running_) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kUnavailable));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (name.empty()) {
         return axon::core::Result<void>::Err(
@@ -308,8 +307,7 @@ axon::core::Result<void> CommRuntime::AddTransport(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     }
     if (transports_.find(key) != transports_.end()) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kAlreadyExists));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kAlreadyExists));
     }
 
     TransportCreateContext ctx{};
@@ -371,8 +369,7 @@ axon::core::Result<void> CommRuntime::SetTransportStateListener(
         transport = ResolveTransportLocked(name);
     }
     if (transport == nullptr) {
-        return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kNotFound));
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
     }
     transport->SetStateListener(std::move(listener));
     return axon::core::Result<void>::Ok();
@@ -433,7 +430,8 @@ void CommRuntime::PerformFullStopAndUnlock(axon::osal::UniqueLock& lock) noexcep
         hub_to_clear->transports.clear();
     }
 
-    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停 EventLoop → 最后销毁对象
+    // 确定性反序停机：先停全部 Transport（阻断新入帧并排空在途回调）→ 排空 ThreadPool → 停
+    // EventLoop → 最后销毁对象
     for (auto& kv : transports_to_stop) {
         if (kv.second != nullptr) {
             kv.second->Stop();
@@ -469,7 +467,8 @@ void CommRuntime::PerformFullStopAndUnlock(axon::osal::UniqueLock& lock) noexcep
 
 void CommRuntime::Stop() noexcept {
     if (g_stopping_runtime == this) {
-        // 正在当前外部线程执行 Stop()（如 TransportStateCallback(kStopped) 内重入），直接返回防自死锁
+        // 正在当前外部线程执行 Stop()（如 TransportStateCallback(kStopped)
+        // 内重入），直接返回防自死锁
         return;
     }
 
@@ -524,11 +523,10 @@ bool CommRuntime::IsRunning() const noexcept {
 std::shared_ptr<ITransport> CommRuntime::ResolveTransportLocked(
     std::string_view transport_name) const noexcept {
     try {
-        const std::string key = transport_name.empty()
-                                    ? (config_.default_transport_name.empty()
-                                           ? NormalizeTransportName({})
-                                           : config_.default_transport_name)
-                                    : std::string(transport_name);
+        const std::string key = transport_name.empty() ? (config_.default_transport_name.empty()
+                                                              ? NormalizeTransportName({})
+                                                              : config_.default_transport_name)
+                                                       : std::string(transport_name);
         const auto it = transports_.find(key);
         if (it == transports_.end()) {
             return nullptr;
@@ -539,8 +537,8 @@ std::shared_ptr<ITransport> CommRuntime::ResolveTransportLocked(
     }
 }
 
-axon::core::Result<Publisher> CommRuntime::CreatePublisher(
-    std::string_view topic, const QosPolicy& qos) noexcept {
+axon::core::Result<Publisher> CommRuntime::CreatePublisher(std::string_view topic,
+                                                           const QosPolicy& qos) noexcept {
     if (topic.empty()) {
         return axon::core::Result<Publisher>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
@@ -559,8 +557,7 @@ axon::core::Result<Publisher> CommRuntime::CreatePublisher(
     }
 
     if (transport == nullptr) {
-        return axon::core::Result<Publisher>::Err(
-            MakeCommError(axon::core::StatusCode::kNotFound));
+        return axon::core::Result<Publisher>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
     }
 
     try {
@@ -575,8 +572,9 @@ axon::core::Result<Publisher> CommRuntime::CreatePublisher(
     }
 }
 
-axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
-    std::string_view topic, MessageCallback callback, const QosPolicy& qos) noexcept {
+axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(std::string_view topic,
+                                                             MessageCallback callback,
+                                                             const QosPolicy& qos) noexcept {
     if (topic.empty() || !callback) {
         return axon::core::Result<Subscriber>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
@@ -673,8 +671,8 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(
     }
 }
 
-axon::core::Result<RpcServer> CommRuntime::CreateRpcServer(
-    std::string_view service, const QosPolicy& qos) noexcept {
+axon::core::Result<RpcServer> CommRuntime::CreateRpcServer(std::string_view service,
+                                                           const QosPolicy& qos) noexcept {
     std::shared_ptr<ITransport> transport{};
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
@@ -685,8 +683,7 @@ axon::core::Result<RpcServer> CommRuntime::CreateRpcServer(
         transport = ResolveTransportLocked(qos.transport_name);
     }
     if (transport == nullptr) {
-        return axon::core::Result<RpcServer>::Err(
-            MakeCommError(axon::core::StatusCode::kNotFound));
+        return axon::core::Result<RpcServer>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
     }
     return RpcServer::Create(transport, service, qos);
 }
@@ -707,8 +704,7 @@ axon::core::Result<RpcClient> CommRuntime::CreateRpcClient(const QosPolicy& qos)
     }
 
     if (transport == nullptr) {
-        return axon::core::Result<RpcClient>::Err(
-            MakeCommError(axon::core::StatusCode::kNotFound));
+        return axon::core::Result<RpcClient>::Err(MakeCommError(axon::core::StatusCode::kNotFound));
     }
 
     // 使用进程级全局递增序号 + 进程启动随机盐值，确保同进程多 CommRuntime 与跨进程共享总线永不冲突

@@ -84,12 +84,15 @@ struct ShmTransportConfig {
     std::string channel_name{"axon_default_shm"};  ///< 共享内存通道逻辑名（长度 <= 56 字符）
     std::uint32_t slot_count{64U};                 ///< 环形索引队列容量（须为 2 的幂次）
     std::uint32_t max_payload_bytes{4096U};        ///< 单帧最大业务载荷字节数
-    std::uint32_t spin_iterations{200U};           ///< 读端进入内核阻塞前的纯用户态短自旋次数（0=纯事件唤醒）
-    std::uint32_t stalled_ring_timeout_ms{50U};    ///< 写端未提交槽位超时跳过阈值（毫秒，防写进程崩溃卡死）
+    std::uint32_t spin_iterations{
+        200U};  ///< 读端进入内核阻塞前的纯用户态短自旋次数（0=纯事件唤醒）
+    std::uint32_t stalled_ring_timeout_ms{
+        50U};  ///< 写端未提交槽位超时跳过阈值（毫秒，防写进程崩溃卡死）
     std::uint32_t reader_stale_timeout_ms{5000U};  ///< 死读端槽位心跳超时回收阈值（毫秒）
     std::int32_t rx_thread_priority{0};            ///< 后台接收线程相对调度优先级（0=系统默认）
     bool unlink_on_stop{false};                    ///< 停机时是否清理共享内存与每槽唤醒事件对象
-    std::vector<ShmSlabTierConfig> slab_tiers{};   ///< 可选自定义分级 Slab（为空时按 max_payload_bytes 自动分级）
+    std::vector<ShmSlabTierConfig>
+        slab_tiers{};  ///< 可选自定义分级 Slab（为空时按 max_payload_bytes 自动分级）
 };
 
 /**
@@ -116,7 +119,8 @@ enum class E2ECheckStatus : std::uint8_t {
  * @brief 端点级可选 E2E 端到端保护配置（适用于 Pub/Sub 端点，关闭时热路径零开销）。
  *
  * @note 启用 E2E 时，订阅端 Alive Counter 校验需要严格保序；若同时配置了
- *       `DispatchMode::kThreadPool`，`CommRuntime::CreateSubscriber` 将自动切回 `kEventLoop` 保序执行。
+ *       `DispatchMode::kThreadPool`，`CommRuntime::CreateSubscriber` 将自动切回 `kEventLoop`
+ * 保序执行。
  */
 struct E2EConfig {
     bool enabled{false};                 ///< 是否启用 E2E 校验与保护

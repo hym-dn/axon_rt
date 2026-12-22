@@ -53,6 +53,7 @@ class CommRuntime : private axon::core::NonMovable {
 public:
     /// @brief 默认传输后端逻辑名称常量。
     static constexpr std::string_view kDefaultTransportName = "default";
+
     /// @brief 构造未启动的通信运行时。
     CommRuntime() noexcept;
 
@@ -62,7 +63,7 @@ public:
      *          但**严禁**在受管回调线程内直接析构 `CommRuntime` 实例本身；对象析构必须在外部线程完成。
      */
     ~CommRuntime() noexcept;
-
+    
     /**
      * @brief 按指定配置启动通信运行时（启动 EventLoop、可选 ThreadPool 与目标 Transport 后端）。
      *
