@@ -3,28 +3,27 @@
  * @brief `axon::soa::ServiceDiscovery` 去中心化服务发现引擎实现。
  *
  * @details **核心量产工程设计**：
- *          1. **全路径零堆容器与有界内存**：
- *             - 远端表、本地 Offer 表与监听表全部在 `Start()` 按 `DiscoveryConfig`
- * 上限一次性预分配/预留 （运行期 0 次扩容、防无限 Offer/Find DoS）；
- *             - 收包状态派发、TTL 过期驱逐、初始快照交付、`kFind` 回播与 `Stop()` 优雅下线全部采用
- *               栈上定长 `axon::core::StaticVector` 分批处理，**彻底移除所有
- * `std::vector<PendingNotification>` 及停机期临时
- * `std::vector`**，高并发大批量场景同样零丢通知、零周期性堆分配；
- *             - 周期定时器使用 16B 平凡可拷贝 `TimerTickTask`（`static_assert` 锁定 SBO），全平台每
- * tick 0 堆分配。
+ *          1. **全路径零堆容器与平凡槽位**：
+ *             - 远端表（`RemoteSlot`）、本地 Offer 表（`LocalOfferEntry`）与监听表
+ *               （`ListenerSlot`）全部满足 `std::is_trivially_copyable_v`，并在 `Start()` 按
+ *               `DiscoveryConfig` 上限一次性预分配（运行期 0 次扩容、0 个动态成员）；
+ *             - 收包状态派发、TTL 过期驱逐、初始快照交付、`kFind` 回播与 `Stop()` 优雅下线
+ *               全部采用栈上定长 `axon::core::StaticVector` 分批处理，并通过零拷贝
+ *               `DiscoveredServiceView` 交付回调，全尺寸名称下注册、心跳、巡检与回调分派
+ *               严格 **0 次堆分配**；
+ *             - 周期定时器与初始快照投递统一使用 16B 平凡可拷贝 SBO 任务体（`TimerTickTask` /
+ *               `InitialSnapshotTask`），全平台每 tick 0 堆分配。
  *          2. **严格无环三级锁序**：
- *             - Level 1：`impl_mutex_`（独立短锁，关联 `stop_done_cv_`
- * 等待期释放并唤醒重持，绝不嵌套其它锁）；
- *             - Level 2：`Impl::announce_tx_mutex`（串行化 `offer_seq` 推进与
- * `announce_pub.Publish`，防“僵尸复活”）；
- *             - Level 3：`Impl::mutex`（保护本地/远端/监听/排空表，调用
- * `Publish`/`CancelTimer`/用户回调前必先解锁）；
- *             - 独立叶锁：`Impl::TimerRegistry::mutex`（纳秒级弱引用查找，不与上述任何锁嵌套）。
+ *             - Level 1：`impl_mutex_`（独立短锁，关联 `stop_done_cv_`，绝不嵌套其它锁）；
+ *             - Level 2：`Impl::announce_tx_mutex`（串行化 `offer_seq` 推进与 `Publish`）；
+ *             - Level 3：`Impl::mutex`（保护本地/远端/监听表，锁外执行 `Publish`/`CancelTimer`
+ *               与用户回调）；
+ *             - 独立叶锁：`Impl::TimerRegistry::mutex`（纳秒级弱引用查找，不与上述锁嵌套）。
  *          3. **零死锁零 UAF 的 `CallbackGate` 同步排空**：
- *             - 逐条校验 `active` 再增 `inflight` + `thread_local ActiveCallbackFrame`
- * 指针级自重入识别；
- *             - `stopping_impl_` + `draining_listeners` 保证并发 `Stop()` 与 `StopFindService()`
- * 全部同步排空。
+ *             - 按 `(slot_index, handle)` 逐条校验 `kActive` 再增 `inflight`，结合
+ *               `thread_local ActiveCallbackFrame` 识别自重入；
+ *             - `stopping_impl_` + `ListenerSlotState::kDraining` 保证并发 `Stop()` 与
+ *               `StopFindService()` 全部同步排空且免疫槽位复用 ABA。
  */
 
 #include <axon/soa/service_discovery.h>
@@ -63,22 +62,39 @@ constexpr std::uint64_t kFindReplyWindowNs = 50ULL * 1000000ULL;
 /// @brief 单个本地 Offer 在每个防洪泛窗口内最多即时回播的 `kOffer` 帧数。
 constexpr std::uint32_t kMaxFindRepliesPerWindow = 4U;
 
-/// @brief `OnQueryFrame` 与 `Stop()` 栈上定长发包批次容量（超限时分批处理，0 堆分配、0 丢帧）。
+/// @brief `OnQueryFrame` 与 `Stop()` 栈上定长发包批次容量（超限分批处理，0 堆分配、0 丢帧）。
 constexpr std::size_t kSdFrameStackBatchSize = 8U;
 
-/// @brief 可用性回调栈上定长派发批次容量（16 × ~128B ≈ 2KB 栈帧，超限时按句柄/槽位游标续批，0
-/// 丢通知）。
+/// @brief 可用性回调栈上定长派发批次容量（超限按槽位游标续批，0 堆分配、0 丢通知）。
 constexpr std::size_t kNotifyStackBatchSize = 16U;
 
-/// @brief 单轮 TTL 过期驱逐栈上定长暂存槽位数（超限时自动续批，0 堆分配）。
+/// @brief 单轮 TTL 过期驱逐栈上定长暂存槽位数（超限自动续批，0 堆分配）。
 constexpr std::size_t kExpiredSlotStackBatchSize = 8U;
 
-/// @brief 进程级单调 `provider_epoch` 高水位（跨 `Stop()/Start()` 与多 `ServiceDiscovery`
-/// 实例严格递增）。
+/// @brief 进程级单调 `provider_epoch` 高水位（跨 `Stop()/Start()` 与多实例严格递增）。
 std::atomic<std::uint64_t> g_process_epoch_high_water{0U};
 
 /// @brief 进程级 `ServiceDiscovery` 定时路由实例编号生成器。
 std::atomic<std::uint64_t> g_next_sd_instance_id{1U};
+
+/**
+ * @brief 向已校验 `!Full()` 的 `StaticVector` 写入元素并显式断言成功（禁止丢弃 `Result`）。
+ */
+template <typename T, std::size_t kCap>
+void AppendChecked(axon::core::StaticVector<T, kCap>& vec, const T& item) noexcept {
+    const auto res = vec.PushBack(item);
+    AXON_ASSERT(res.HasValue());
+}
+
+/**
+ * @brief 取消定时器并显式检查返回值（停机/重置并发竞态下仅允许 `kNotFound`，其余断言拦截）。
+ */
+void CancelTimerChecked(axon::io::EventLoop& loop, axon::io::TimerHandle handle) noexcept {
+    const auto res = loop.CancelTimer(handle);
+    if (!res.HasValue()) {
+        AXON_ASSERT(res.Error().code == axon::core::StatusCode::kNotFound);
+    }
+}
 
 /**
  * @brief 定长 64B 内联名称槽（零堆分配存储服务名与传输名）。
@@ -86,6 +102,7 @@ std::atomic<std::uint64_t> g_next_sd_instance_id{1U};
 struct FixedName {
     std::array<char, detail::kMaxIdentifierLen> data{};
     std::uint8_t len{0U};
+
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -93,6 +110,7 @@ struct FixedName {
         }
         len = static_cast<std::uint8_t>(n);
     }
+
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -111,8 +129,7 @@ static_assert(std::is_trivially_copyable_v<EncodedSdFrame>,
               "EncodedSdFrame 必须保持平凡可拷贝，确保心跳与分批收发零堆分配");
 
 /**
- * @brief 内部定长服务发现过滤条件（替代 `ServiceFilter` 中的
- * `std::string`，消除监听表多余堆成员）。
+ * @brief 内部定长服务发现过滤条件（替代 `ServiceFilter` 中的 `std::string`）。
  */
 struct FixedServiceFilter {
     FixedName service_name{};
@@ -194,7 +211,7 @@ struct LocalOfferEntry {
     std::uint64_t provider_epoch{0U};
     std::uint32_t offer_seq{1U};
     std::uint64_t timer_generation{1U};
-    bool ready{false};  ///< 仅在定时器挂载成功后置 true，防止初始化失败前被 `OnQueryFrame` 提前误播
+    bool ready{false};  ///< 仅在定时器挂载成功后置 true，防止初始化失败前被 `OnQueryFrame` 误播
     axon::io::TimerHandle timer{};
     EncodedSdFrame encoded_offer{};
     std::uint64_t find_reply_window_start_ns{0U};
@@ -204,54 +221,60 @@ static_assert(std::is_trivially_copyable_v<LocalOfferEntry>,
               "LocalOfferEntry 必须保持平凡可拷贝，确保本地 Offer 表与心跳热路径零堆分配");
 
 /**
- * @brief 服务发现监听条目（由 `std::shared_ptr` 托管）。
- *
- * @note 过滤条件已收口为平凡定长 `FixedServiceFilter`；唯一非平凡成员 `callback`（`std::function`）
- *       仅在控制面 `StartFindService()` 注册期一次性 `std::move` 托管，派发阶段只引用不拷贝，
- *       且活跃与排空总条目严格受 `DiscoveryConfig::max_listeners` 容量上限约束。
+ * @brief 预分配监听槽位生命周期状态（活跃与排空共同占用 `max_listeners` 有界预算）。
  */
-struct ListenerEntry {
-    FindHandle handle{};
-    FixedServiceFilter filter{};
-    FindServiceCallback callback{};
-    bool active{true};
-    bool initial_snapshot_done{false};
-    std::size_t inflight{0U};
+enum class ListenerSlotState : std::uint8_t {
+    kFree = 0U,      ///< 空闲可分配
+    kActive = 1U,    ///< 活跃监听态
+    kDraining = 2U,  ///< 已注销等待在途回调归零后回收
 };
 
 /**
- * @brief 锁外待派发的单条监听者任务项（不含 `std::string`/`DiscoveredService`，持锁收集阶段严格 0
- * 堆分配）。
- *
- * @note 唯一非平凡成员 `listener`（`std::shared_ptr`）用于在锁外 `CallbackGate` 期间安全延寿，
- *       批次容量固定为 `kNotifyStackBatchSize = 16`。
+ * @brief 预分配服务发现监听表槽位（完全平凡可拷贝，严禁含 `std::function` 或动态成员）。
+ */
+struct ListenerSlot {
+    ListenerSlotState state{ListenerSlotState::kFree};
+    FindHandle handle{};
+    FixedServiceFilter filter{};
+    FindServiceCallback callback{};
+    bool initial_snapshot_done{false};
+    std::size_t inflight{0U};
+};
+static_assert(std::is_trivially_copyable_v<ListenerSlot>,
+              "ListenerSlot 必须保持平凡可拷贝，严禁在预分配槽位持有动态容器或 std::function");
+
+/**
+ * @brief 锁外待派发的单条监听者任务项（平凡可拷贝，通过 `(slot_index, handle)` 免疫 ABA）。
  */
 struct PendingListenerDispatch {
-    std::shared_ptr<ListenerEntry> listener{};
+    std::size_t slot_index{0U};
+    FindHandle handle{};
     ServiceAvailability availability{ServiceAvailability::kUnavailable};
     bool use_previous{false};
 };
+static_assert(std::is_trivially_copyable_v<PendingListenerDispatch>,
+              "PendingListenerDispatch 必须保持平凡可拷贝，确保分批派发零堆分配");
 
 using ListenerDispatchBatch =
     axon::core::StaticVector<PendingListenerDispatch, kNotifyStackBatchSize>;
 
 /**
- * @brief 线程局部在途回调栈帧（零堆侵入式链表，按 `ListenerEntry*` 指针精确识别自重入）。
+ * @brief 线程局部在途回调栈帧（零堆侵入式链表，按 `(owner_impl, handle)` 精确识别自重入）。
  */
 struct ActiveCallbackFrame {
     const ActiveCallbackFrame* prev{nullptr};
     const void* owner_impl{nullptr};
-    const ListenerEntry* listener{nullptr};
+    FindHandle listener_handle{};
 };
 
 thread_local const ActiveCallbackFrame* g_active_callback_frame{nullptr};
 
 class ActiveCallbackScope final {
 public:
-    ActiveCallbackScope(const void* owner_impl, const ListenerEntry* listener) noexcept {
+    ActiveCallbackScope(const void* owner_impl, FindHandle listener_handle) noexcept {
         frame_.prev = g_active_callback_frame;
         frame_.owner_impl = owner_impl;
-        frame_.listener = listener;
+        frame_.listener_handle = listener_handle;
         g_active_callback_frame = &frame_;
     }
 
@@ -264,10 +287,11 @@ private:
     ActiveCallbackFrame frame_{};
 };
 
-[[nodiscard]] std::size_t CountSelfInflight(const ListenerEntry* target) noexcept {
+[[nodiscard]] std::size_t CountSelfInflight(const void* owner_impl,
+                                            FindHandle target_handle) noexcept {
     std::size_t count = 0U;
     for (const ActiveCallbackFrame* f = g_active_callback_frame; f != nullptr; f = f->prev) {
-        if (f->listener == target) {
+        if (f->owner_impl == owner_impl && f->listener_handle == target_handle) {
             ++count;
         }
     }
@@ -302,8 +326,33 @@ private:
     return !filter.enforce_wire_format || slot.wire_format == filter.expected_wire_format;
 }
 
-[[nodiscard]] bool FillSnapshot(const RemoteSlot& slot, ServiceAvailability availability,
-                                DiscoveredService& out) noexcept {
+/**
+ * @brief 从定长 `RemoteSlot` 构造零堆只读视图 `DiscoveredServiceView`（全尺寸 0 次堆分配）。
+ *
+ * @note 返回视图中的 `service_name` / `transport_name` 直接借用 `slot` 内部定长字符槽，
+ *       调用方须确保 `slot` 在本次同步回调执行期间保持有效。
+ */
+[[nodiscard]] DiscoveredServiceView MakeSnapshotView(const RemoteSlot& slot,
+                                                     ServiceAvailability availability) noexcept {
+    DiscoveredServiceView view{};
+    view.service_name = slot.service_name.View();
+    view.instance_id = slot.instance_id;
+    view.version.major = slot.major_version;
+    view.version.minor = slot.minor_version;
+    view.transport_name = slot.transport_name.View();
+    view.provider_pid = slot.provider_pid;
+    view.provider_epoch = slot.provider_epoch;
+    view.heartbeat_hint_ms = slot.heartbeat_hint_ms;
+    view.wire_format = slot.wire_format;
+    view.availability = availability;
+    return view;
+}
+
+/**
+ * @brief 构造持有型 `DiscoveredService` 快照（仅用于非热路径 `QueryAvailableServices()`）。
+ */
+[[nodiscard]] bool FillOwnedSnapshot(const RemoteSlot& slot, ServiceAvailability availability,
+                                     DiscoveredService& out) noexcept {
 #if defined(__cpp_exceptions)
     try {
 #endif
@@ -360,13 +409,11 @@ void AdvanceOfferSeqAndPatch(LocalOfferEntry& offer) noexcept {
             axon::core::ByteSpan(offer.encoded_offer.bytes.data(), offer.encoded_offer.length),
             offer.offer_seq);
         AXON_ASSERT(patched);
-        static_cast<void>(patched);
     } else {
         offer.provider_epoch = detail::GenerateProviderEpoch(g_process_epoch_high_water);
         offer.offer_seq = 1U;
         const bool ok = EncodeLocalOfferBuffer(offer);
         AXON_ASSERT(ok);
-        static_cast<void>(ok);
     }
 }
 
@@ -399,6 +446,15 @@ void AdvanceOfferSeqAndPatch(LocalOfferEntry& offer) noexcept {
     return true;
 }
 
+void ResetListenerSlotLocked(ListenerSlot& slot) noexcept {
+    slot.state = ListenerSlotState::kFree;
+    slot.handle = {};
+    slot.filter = {};
+    slot.callback = {};
+    slot.initial_snapshot_done = false;
+    slot.inflight = 0U;
+}
+
 }  // namespace
 
 struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDiscovery::Impl> {
@@ -412,9 +468,9 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     axon::comm::Subscriber announce_sub{};
     axon::comm::Subscriber query_sub{};
 
-    // 锁级 2：串行化 announce 通道的 seq 推进与 Publish，保证 kOffer/kStopOffer 严格保序不“复活”
+    // 锁级 2：串行化 announce 通道的 seq 推进与 Publish，保证 kOffer/kStopOffer 严格保序
     axon::osal::Mutex announce_tx_mutex{};
-    // 锁级 3：保护运行状态、本地 Offer 表、远端发现表、监听表与排空表
+    // 锁级 3：保护运行状态、本地 Offer 表、远端发现表与预分配监听表
     mutable axon::osal::Mutex mutex{};
     axon::osal::ConditionVariable drain_cv{};
 
@@ -423,12 +479,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     std::uint64_t next_offer_handle{1U};
     std::uint64_t next_find_handle{1U};
 
-    // 以下 4 个容器均在 Start() 一次性按配置上限 reserve/resize，运行期零动态扩容
+    // 以下 3 张表均在 Start() 一次性按配置上限预分配，且元素全为平凡可拷贝类型，运行期零堆分配
     std::vector<LocalOfferEntry> local_offers{};
     std::vector<RemoteSlot> remote_table{};
     std::size_t active_remote_count{0U};
-    std::vector<std::shared_ptr<ListenerEntry>> listeners{};
-    std::vector<std::shared_ptr<ListenerEntry>> draining_listeners{};
+    std::vector<ListenerSlot> listener_table{};
 
     // 无锁黑匣子诊断计数器
     std::atomic<std::uint64_t> malformed_packets{0U};
@@ -472,37 +527,48 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return nullptr;
     }
 
-    void EraseDrainingListenerIfIdleLocked(const ListenerEntry* target) noexcept {
-        for (std::size_t i = 0U; i < draining_listeners.size(); ++i) {
-            if (draining_listeners[i].get() == target && draining_listeners[i]->inflight == 0U) {
-                draining_listeners.erase(draining_listeners.begin() +
-                                         static_cast<std::ptrdiff_t>(i));
-                return;
+    [[nodiscard]] std::size_t FindListenerIndexLocked(FindHandle handle) const noexcept {
+        for (std::size_t i = 0U; i < listener_table.size(); ++i) {
+            const ListenerSlot& slot = listener_table[i];
+            if (slot.state != ListenerSlotState::kFree && slot.handle == handle) {
+                return i;
             }
         }
+        return listener_table.size();
     }
 
-    bool InvokeListenerUnlocked(const std::shared_ptr<ListenerEntry>& listener,
-                                ServiceAvailability availability,
-                                const DiscoveredService& info) noexcept {
-        if (listener == nullptr) {
+    [[nodiscard]] std::size_t FindFreeListenerIndexLocked() const noexcept {
+        for (std::size_t i = 0U; i < listener_table.size(); ++i) {
+            if (listener_table[i].state == ListenerSlotState::kFree) {
+                return i;
+            }
+        }
+        return listener_table.size();
+    }
+
+    [[nodiscard]] bool InvokeListenerUnlocked(std::size_t slot_index, FindHandle expected_handle,
+                                              ServiceAvailability availability,
+                                              const DiscoveredServiceView& info) noexcept {
+        if (slot_index >= listener_table.size() || !expected_handle.IsValid()) {
             return false;
         }
+        FindServiceCallback cb{};
         {
             axon::osal::LockGuard lock(mutex);
-            if (!listener->active) {
+            ListenerSlot& slot = listener_table[slot_index];
+            if (slot.state != ListenerSlotState::kActive || slot.handle != expected_handle ||
+                !slot.callback.IsValid()) {
                 return false;
             }
-            ++listener->inflight;
+            cb = slot.callback;
+            ++slot.inflight;
         }
         {
-            ActiveCallbackScope scope(this, listener.get());
+            ActiveCallbackScope scope(this, expected_handle);
 #if defined(__cpp_exceptions)
             try {
 #endif
-                if (listener->callback) {
-                    listener->callback(availability, info);
-                }
+                cb.fn(cb.user_data, availability, info);
 #if defined(__cpp_exceptions)
             } catch (...) {
                 // 隔离用户回调异常，防止跨越 noexcept 边界触发 std::terminate
@@ -512,14 +578,16 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         bool notify_drain = false;
         {
             axon::osal::LockGuard lock(mutex);
-            AXON_ASSERT(listener->inflight > 0U);
-            if (listener->inflight > 0U) {
-                --listener->inflight;
+            ListenerSlot& slot = listener_table[slot_index];
+            AXON_ASSERT(slot.handle == expected_handle);
+            AXON_ASSERT(slot.inflight > 0U);
+            if (slot.inflight > 0U) {
+                --slot.inflight;
             }
-            if (!listener->active) {
+            if (slot.state == ListenerSlotState::kDraining) {
                 notify_drain = true;
-                if (listener->inflight == 0U) {
-                    EraseDrainingListenerIfIdleLocked(listener.get());
+                if (slot.inflight == 0U) {
+                    ResetListenerSlotLocked(slot);
                 }
             }
         }
@@ -530,62 +598,64 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     }
 
     /**
-     * @brief 以栈上 `ListenerDispatchBatch` 分批派发单个远端槽位的状态跃迁（持锁阶段 0 堆分配、0
-     * 丢通知）。
+     * @brief 以栈上 `ListenerDispatchBatch` 分批派发单个远端槽位的状态跃迁（全程 0 堆分配）。
      *
-     * @note 使用单调递增的 `listener->handle.value` 作为续批游标，即使回调内自重入删改 `listeners`
-     *       也不会跳过或重复任何其它监听者；同一事件的所有匹配监听者锁外共享同一份
-     * `DiscoveredService` 快照，避免在锁内及每个监听者上重复构造 `std::string`。
+     * @note `listener_table` 大小固定且元素永不移位，按槽位游标 `slot_cursor` 线性分批扫表可
+     *       保证自重入注销或并发增删时既不跳过也不重复任何已有监听者；锁外直接通过
+     *       `MakeSnapshotView()` 借用调用方栈槽位字符串，全尺寸零堆分配。
      */
     void DispatchSlotTransitionUnlocked(const RemoteSlot* previous, const RemoteSlot& current,
                                         bool is_unavailable) noexcept {
-        DiscoveredService cur_snap{};
-        bool cur_snap_ready = false;
-        DiscoveredService prev_snap{};
-        bool prev_snap_ready = false;
+        const ServiceAvailability cur_state =
+            is_unavailable ? ServiceAvailability::kUnavailable : ServiceAvailability::kAvailable;
+        const DiscoveredServiceView cur_view = MakeSnapshotView(current, cur_state);
+        const DiscoveredServiceView prev_view =
+            (previous != nullptr)
+                ? MakeSnapshotView(*previous, ServiceAvailability::kUnavailable)
+                : DiscoveredServiceView{};
 
-        std::uint64_t cursor_handle = 0U;
+        std::size_t slot_cursor = 0U;
         for (;;) {
             ListenerDispatchBatch batch{};
             bool has_more = false;
-
             {
                 axon::osal::LockGuard lock(mutex);
                 if (!running) {
                     return;
                 }
-                for (const std::shared_ptr<ListenerEntry>& listener : listeners) {
-                    if (listener == nullptr || !listener->active ||
-                        !listener->initial_snapshot_done ||
-                        listener->handle.value <= cursor_handle) {
+                while (slot_cursor < listener_table.size()) {
+                    const ListenerSlot& slot = listener_table[slot_cursor];
+                    if (slot.state != ListenerSlotState::kActive || !slot.initial_snapshot_done) {
+                        ++slot_cursor;
                         continue;
                     }
 
                     bool should_notify = false;
+                    bool record_codec_mismatch = false;
                     ServiceAvailability event = ServiceAvailability::kUnavailable;
                     bool use_previous = false;
 
                     if (is_unavailable) {
-                        if (MatchesIdentityAndVersion(current, listener->filter) &&
-                            MatchesWireFormat(current, listener->filter)) {
+                        if (MatchesIdentityAndVersion(current, slot.filter) &&
+                            MatchesWireFormat(current, slot.filter)) {
                             should_notify = true;
                             event = ServiceAvailability::kUnavailable;
                         }
                     } else {
                         const bool prev_matched =
                             (previous != nullptr) &&
-                            MatchesIdentityAndVersion(*previous, listener->filter) &&
-                            MatchesWireFormat(*previous, listener->filter);
+                            MatchesIdentityAndVersion(*previous, slot.filter) &&
+                            MatchesWireFormat(*previous, slot.filter);
                         const bool cur_id_matched =
-                            MatchesIdentityAndVersion(current, listener->filter);
+                            MatchesIdentityAndVersion(current, slot.filter);
                         if (!cur_id_matched) {
                             if (prev_matched) {
                                 should_notify = true;
                                 event = ServiceAvailability::kUnavailable;
                                 use_previous = true;
                             }
-                        } else if (!MatchesWireFormat(current, listener->filter)) {
-                            codec_mismatch_drops.fetch_add(1U, std::memory_order_relaxed);
+                        } else if (!MatchesWireFormat(current, slot.filter)) {
+                            record_codec_mismatch = true;
                             if (prev_matched) {
                                 should_notify = true;
                                 event = ServiceAvailability::kUnavailable;
@@ -599,19 +669,27 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     }
 
                     if (!should_notify) {
+                        if (record_codec_mismatch) {
+                            codec_mismatch_drops.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        ++slot_cursor;
                         continue;
                     }
                     if (batch.Full()) {
                         has_more = true;
                         break;
                     }
+                    if (record_codec_mismatch) {
+                        codec_mismatch_drops.fetch_add(1U, std::memory_order_relaxed);
+                    }
 
-                    cursor_handle = listener->handle.value;
                     PendingListenerDispatch item{};
-                    item.listener = listener;
+                    item.slot_index = slot_cursor;
+                    item.handle = slot.handle;
                     item.availability = event;
                     item.use_previous = use_previous;
-                    static_cast<void>(batch.PushBack(std::move(item)));
+                    ++slot_cursor;
+                    AppendChecked(batch, item);
                 }
             }
 
@@ -621,24 +699,14 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     if (previous == nullptr) {
                         continue;
                     }
-                    if (!prev_snap_ready) {
-                        prev_snap_ready =
-                            FillSnapshot(*previous, ServiceAvailability::kUnavailable, prev_snap);
-                    }
-                    if (prev_snap_ready) {
-                        static_cast<void>(
-                            InvokeListenerUnlocked(item.listener, item.availability, prev_snap));
+                    if (!InvokeListenerUnlocked(item.slot_index, item.handle, item.availability,
+                                                prev_view)) {
+                        continue;
                     }
                 } else {
-                    if (!cur_snap_ready) {
-                        const ServiceAvailability snap_state =
-                            is_unavailable ? ServiceAvailability::kUnavailable
-                                           : ServiceAvailability::kAvailable;
-                        cur_snap_ready = FillSnapshot(current, snap_state, cur_snap);
-                    }
-                    if (cur_snap_ready) {
-                        static_cast<void>(
-                            InvokeListenerUnlocked(item.listener, item.availability, cur_snap));
+                    if (!InvokeListenerUnlocked(item.slot_index, item.handle, item.availability,
+                                                cur_view)) {
+                        continue;
                     }
                 }
             }
@@ -649,13 +717,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     }
 
     /**
-     * @brief 分批清理所有已过期远端槽位并通知旧监听者（无过期时 0 堆分配、0 锁外开销）。
+     * @brief 分批清理所有已过期远端槽位并通知旧监听者（全程 0 堆分配）。
      */
     void PurgeExpiredRemoteSlotsUnlocked(std::uint64_t now_ns) noexcept {
         for (;;) {
             axon::core::StaticVector<RemoteSlot, kExpiredSlotStackBatchSize> expired_batch{};
             bool has_more = false;
-
             {
                 axon::osal::LockGuard lock(mutex);
                 if (!running || active_remote_count == 0U) {
@@ -669,7 +736,7 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                         has_more = true;
                         break;
                     }
-                    static_cast<void>(expired_batch.PushBack(slot));
+                    AppendChecked(expired_batch, slot);
                     slot.occupied = false;
                     AXON_ASSERT(active_remote_count > 0U);
                     if (active_remote_count > 0U) {
@@ -677,7 +744,6 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     }
                 }
             }
-
             for (std::size_t i = 0U; i < expired_batch.Size(); ++i) {
                 DispatchSlotTransitionUnlocked(nullptr, expired_batch[i], true);
             }
@@ -713,23 +779,21 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         RemoteSlot prev_slot{};
         RemoteSlot cur_slot{};
 
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        for (std::uint32_t attempt = 0U; attempt < 2U; ++attempt) {
             need_purge_and_retry = false;
             {
                 axon::osal::LockGuard lock(mutex);
                 if (!running) {
                     return;
                 }
-
                 RemoteSlot* existing =
                     FindRemoteSlotLocked(pkt.service_name, pkt.instance_id, pkt.major_version);
-
                 if (kind == detail::SdMessageKind::kOffer) {
                     if (existing == nullptr) {
                         RemoteSlot* free_slot = FindFreeRemoteSlotLocked();
                         if (free_slot == nullptr) {
-                            if (attempt == 0) {
-                                // 首次遇满先在锁外批量驱逐过期僵尸槽后重试一次，避免巡检窗口期误丢新服务
+                            if (attempt == 0U) {
+                                // 首次遇满先在锁外批量驱逐过期僵尸槽后重试一次
                                 need_purge_and_retry = true;
                             } else {
                                 table_overflow_drops.fetch_add(1U, std::memory_order_relaxed);
@@ -749,7 +813,6 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                             free_slot->heartbeat_hint_ms = pkt.heartbeat_hint_ms;
                             free_slot->deadline_ns = ComputeDeadlineNs(now_ns, pkt.ttl_ms);
                             ++active_remote_count;
-
                             has_transition = true;
                             transition_is_stop = false;
                             has_previous = false;
@@ -808,7 +871,6 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     }
                 }
             }
-
             if (need_purge_and_retry) {
                 PurgeExpiredRemoteSlotsUnlocked(now_ns);
                 continue;
@@ -835,14 +897,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         if (NormalizeTransportName(pkt.transport_name) != normalized_sd_transport.View()) {
             return;
         }
-
         const std::uint64_t now_ns = axon::osal::MonotonicNowNs();
         std::uint64_t cursor_handle = 0U;
-
         for (;;) {
             axon::core::StaticVector<EncodedSdFrame, kSdFrameStackBatchSize> batch{};
             bool has_more = false;
-
             axon::osal::LockGuard tx_lock(announce_tx_mutex);
             {
                 axon::osal::LockGuard lock(mutex);
@@ -863,9 +922,7 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     if (offer.minor_version < pkt.minor_version) {
                         continue;
                     }
-
-                    // 每 Offer 独立防洪泛限流（50ms 内最多回播 4
-                    // 帧）；显式防御虚拟化环境单调时钟回退下溢
+                    // 每 Offer 独立防洪泛限流（50ms 内最多回播 4 帧），防御单调时钟回退下溢
                     if (offer.find_reply_window_start_ns == 0U ||
                         now_ns < offer.find_reply_window_start_ns ||
                         (now_ns - offer.find_reply_window_start_ns) >= kFindReplyWindowNs) {
@@ -879,14 +936,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                         has_more = true;
                         break;
                     }
-
                     ++offer.find_reply_window_count;
                     AdvanceOfferSeqAndPatch(offer);
                     cursor_handle = offer.handle.value;
-                    static_cast<void>(batch.PushBack(offer.encoded_offer));
+                    AppendChecked(batch, offer.encoded_offer);
                 }
             }
-
             for (std::size_t i = 0U; i < batch.Size(); ++i) {
                 const EncodedSdFrame& tx = batch[i];
                 if (announce_pub.Publish(axon::core::ConstByteSpan(tx.bytes.data(), tx.length))
@@ -903,7 +958,6 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     void OnHeartbeatTick(OfferHandle handle) noexcept {
         EncodedSdFrame tx{};
         bool should_send = false;
-
         axon::osal::LockGuard tx_lock(announce_tx_mutex);
         {
             axon::osal::LockGuard lock(mutex);
@@ -918,7 +972,6 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
             tx = offer->encoded_offer;
             should_send = (tx.length > 0U);
         }
-
         if (should_send) {
             if (announce_pub.Publish(axon::core::ConstByteSpan(tx.bytes.data(), tx.length))
                     .HasValue()) {
@@ -932,15 +985,16 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     }
 
     /**
-     * @brief 在 `EventLoop` 中异步交付新监听者的初始在线快照。
+     * @brief 在 `EventLoop` 中异步交付新监听者的初始在线快照（全尺寸 0 堆分配）。
      *
-     * @note 持 `mutex` 扫描全表复杂度为 `O(max_remote_instances)`（默认 256 槽位微秒级完成；
-     *       若未来扩展至数千远端实例，可按 `service_name` 增加定长二级哈希索引）。
+     * @note 持 `mutex` 扫描全表复杂度为 `O(max_remote_instances)`（默认 256 槽位微秒级完成）。
      */
-    void DeliverInitialSnapshot(const std::shared_ptr<ListenerEntry>& listener) noexcept {
-        if (listener == nullptr) {
+    void DeliverInitialSnapshot(FindHandle handle) noexcept {
+        if (!handle.IsValid()) {
             return;
         }
+        std::size_t slot_index = 0U;
+        FixedServiceFilter filter{};
 
         // 先确保所有已过期槽位清理完毕（仅通知旧监听者），再在同一临界区内将新监听者置为就绪
         for (;;) {
@@ -948,7 +1002,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
             bool has_expired = false;
             {
                 axon::osal::LockGuard lock(mutex);
-                if (!running || !listener->active) {
+                if (!running) {
+                    return;
+                }
+                slot_index = FindListenerIndexLocked(handle);
+                if (slot_index >= listener_table.size() ||
+                    listener_table[slot_index].state != ListenerSlotState::kActive) {
                     return;
                 }
                 for (const RemoteSlot& slot : remote_table) {
@@ -958,24 +1017,24 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                     }
                 }
                 if (!has_expired) {
-                    listener->initial_snapshot_done = true;
+                    listener_table[slot_index].initial_snapshot_done = true;
+                    filter = listener_table[slot_index].filter;
                     break;
                 }
             }
             PurgeExpiredRemoteSlotsUnlocked(now_ns);
         }
 
-        // 使用平凡栈批次 StaticVector<RemoteSlot> 分批收集当前匹配在线槽位（持锁阶段 0 堆分配），
-        // 锁外复用单一 DiscoveredService 缓冲逐条回调
-        DiscoveredService snap{};
+        // 使用栈上 StaticVector<RemoteSlot> 分批收集当前匹配在线槽位，锁外零堆视图逐条回调
         std::size_t slot_cursor = 0U;
         for (;;) {
             axon::core::StaticVector<RemoteSlot, kNotifyStackBatchSize> slot_batch{};
             bool has_more = false;
-
             {
                 axon::osal::LockGuard lock(mutex);
-                if (!running || !listener->active) {
+                if (!running || slot_index >= listener_table.size() ||
+                    listener_table[slot_index].state != ListenerSlotState::kActive ||
+                    listener_table[slot_index].handle != handle) {
                     return;
                 }
                 while (slot_cursor < remote_table.size()) {
@@ -984,11 +1043,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                         ++slot_cursor;
                         continue;
                     }
-                    if (!MatchesIdentityAndVersion(slot, listener->filter)) {
+                    if (!MatchesIdentityAndVersion(slot, filter)) {
                         ++slot_cursor;
                         continue;
                     }
-                    if (!MatchesWireFormat(slot, listener->filter)) {
+                    if (!MatchesWireFormat(slot, filter)) {
                         codec_mismatch_drops.fetch_add(1U, std::memory_order_relaxed);
                         ++slot_cursor;
                         continue;
@@ -998,15 +1057,14 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                         break;
                     }
                     ++slot_cursor;
-                    static_cast<void>(slot_batch.PushBack(slot));
+                    AppendChecked(slot_batch, slot);
                 }
             }
-
             for (std::size_t i = 0U; i < slot_batch.Size(); ++i) {
-                if (!FillSnapshot(slot_batch[i], ServiceAvailability::kAvailable, snap)) {
-                    continue;
-                }
-                if (!InvokeListenerUnlocked(listener, ServiceAvailability::kAvailable, snap)) {
+                const DiscoveredServiceView view =
+                    MakeSnapshotView(slot_batch[i], ServiceAvailability::kAvailable);
+                if (!InvokeListenerUnlocked(slot_index, handle, ServiceAvailability::kAvailable,
+                                            view)) {
                     return;
                 }
             }
@@ -1017,8 +1075,7 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     }
 
     /**
-     * @brief 进程级定长定时路由注册表：将 16B 平凡可拷贝 `TimerTickTask` 映射到运行中 `Impl`
-     * 弱引用（有界 128 槽、全程 0 堆分配）。
+     * @brief 进程级定长路由注册表：将 16B 平凡任务体映射到运行中 `Impl` 弱引用（0 堆分配）。
      */
     struct TimerRegistry {
         static constexpr std::size_t kMaxEntries = 128U;
@@ -1074,8 +1131,7 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     };
 
     /**
-     * @brief 16 字节平凡可拷贝周期定时器回调体（全平台落入 `std::function` SBO，每 tick 0
-     * 堆分配）。
+     * @brief 16B 平凡可拷贝周期定时器回调体（全平台落入 `std::function` SBO，每 tick 0 堆）。
      */
     struct TimerTickTask {
         std::uint64_t sd_instance_id{0U};
@@ -1098,6 +1154,27 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
                   "TimerTickTask 必须落入 16B std::function SBO 缓冲，确保周期定时器 0 堆分配");
     static_assert(std::is_trivially_copyable_v<TimerTickTask>,
                   "TimerTickTask 必须平凡可拷贝，满足 GCC libstdc++ SBO 零堆分配条件");
+
+    /**
+     * @brief 16B 平凡可拷贝初始快照投递任务体（全平台落入 `EventLoop::Task` SBO，0 堆分配）。
+     */
+    struct InitialSnapshotTask {
+        std::uint64_t sd_instance_id{0U};
+        std::uint64_t find_handle_value{0U};
+
+        void operator()() const noexcept {
+            std::shared_ptr<Impl> impl = TimerRegistry::Instance().Find(sd_instance_id);
+            if (impl == nullptr) {
+                return;
+            }
+            impl->DeliverInitialSnapshot(FindHandle{find_handle_value});
+        }
+    };
+
+    static_assert(sizeof(InitialSnapshotTask) <= sizeof(void*) * 2U,
+                  "InitialSnapshotTask 必须落入 16B std::function SBO 缓冲，确保零堆投递");
+    static_assert(std::is_trivially_copyable_v<InitialSnapshotTask>,
+                  "InitialSnapshotTask 必须平凡可拷贝，满足跨平台 SBO 零堆分配条件");
 };
 
 ServiceDiscovery::ServiceDiscovery() noexcept = default;
@@ -1119,7 +1196,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
     if (loop == nullptr) {
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
-
     {
         axon::osal::LockGuard lock(impl_mutex_);
         if (impl_ != nullptr || stopping_impl_ != nullptr) {
@@ -1127,7 +1203,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
                 MakeSoaError(axon::core::StatusCode::kAlreadyExists));
         }
     }
-
     std::shared_ptr<Impl> state{};
     axon::comm::QosPolicy sd_qos{};
 #if defined(__cpp_exceptions)
@@ -1140,10 +1215,8 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         state->event_loop = loop;
         state->remote_table.resize(config.max_remote_instances);
         state->local_offers.reserve(config.max_local_offers);
-        state->listeners.reserve(config.max_listeners);
-        state->draining_listeners.reserve(config.max_listeners);
+        state->listener_table.resize(config.max_listeners);
         state->running = true;
-
         sd_qos.transport_name = config.sd_transport_name;
         sd_qos.codec = axon::serde::CodecConfig::CompactBinary();
         sd_qos.dispatch_mode = axon::comm::DispatchMode::kEventLoop;
@@ -1152,11 +1225,9 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
-
     if (!Impl::TimerRegistry::Instance().Register(state->sd_instance_id, state)) {
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
-
     auto rollback_start = [&state, &loop](const axon::io::TimerHandle& timer) noexcept {
         Impl::TimerRegistry::Instance().Unregister(state->sd_instance_id);
         {
@@ -1164,28 +1235,25 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
             state->running = false;
         }
         if (timer.Valid()) {
-            static_cast<void>(loop->CancelTimer(timer));
+            CancelTimerChecked(*loop, timer);
         }
         state->query_sub.Stop();
         state->announce_sub.Stop();
         state->query_pub.Stop();
         state->announce_pub.Stop();
     };
-
     auto announce_pub_res = runtime.CreatePublisher(detail::kSdAnnounceTopic, sd_qos);
     if (!announce_pub_res.HasValue()) {
         rollback_start({});
         return axon::core::Result<void>::Err(announce_pub_res.Error());
     }
     state->announce_pub = std::move(announce_pub_res.Value());
-
     auto query_pub_res = runtime.CreatePublisher(detail::kSdQueryTopic, sd_qos);
     if (!query_pub_res.HasValue()) {
         rollback_start({});
         return axon::core::Result<void>::Err(query_pub_res.Error());
     }
     state->query_pub = std::move(query_pub_res.Value());
-
     axon::comm::MessageCallback announce_cb{};
     axon::comm::MessageCallback query_cb{};
 #if defined(__cpp_exceptions)
@@ -1208,7 +1276,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
-
     auto announce_sub_res =
         runtime.CreateSubscriber(detail::kSdAnnounceTopic, std::move(announce_cb), sd_qos);
     if (!announce_sub_res.HasValue()) {
@@ -1216,7 +1283,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         return axon::core::Result<void>::Err(announce_sub_res.Error());
     }
     state->announce_sub = std::move(announce_sub_res.Value());
-
     auto query_sub_res =
         runtime.CreateSubscriber(detail::kSdQueryTopic, std::move(query_cb), sd_qos);
     if (!query_sub_res.HasValue()) {
@@ -1224,7 +1290,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         return axon::core::Result<void>::Err(query_sub_res.Error());
     }
     state->query_sub = std::move(query_sub_res.Value());
-
     auto timer_res = loop->SchedulePeriodic(axon::osal::Milliseconds(config.ttl_check_interval_ms),
                                             Impl::TimerTickTask{state->sd_instance_id, 0U});
     if (!timer_res.HasValue()) {
@@ -1235,7 +1300,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         axon::osal::LockGuard lock(state->mutex);
         state->ttl_timer = timer_res.Value();
     }
-
     bool committed = false;
     {
         axon::osal::LockGuard lock(impl_mutex_);
@@ -1248,7 +1312,6 @@ axon::core::Result<void> ServiceDiscovery::Start(axon::comm::CommRuntime& runtim
         rollback_start(timer_res.Value());
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kAlreadyExists));
     }
-
     return axon::core::Result<void>::Ok();
 }
 
@@ -1270,7 +1333,7 @@ void ServiceDiscovery::Stop() noexcept {
     Impl::TimerRegistry::Instance().Unregister(state->sd_instance_id);
     std::shared_ptr<axon::io::EventLoop> loop = state->event_loop.lock();
 
-    // 阶段 1：置停止标志、将所有监听者移入 draining_listeners（零分配 swap），并取消 TTL 定时器
+    // 阶段 1：置停止标志、将全部活跃监听槽位转入 kDraining 或直接回收，并取消 TTL 定时器
     axon::io::TimerHandle ttl_timer{};
     {
         axon::osal::LockGuard lock(state->mutex);
@@ -1278,38 +1341,25 @@ void ServiceDiscovery::Stop() noexcept {
         ttl_timer = state->ttl_timer;
         state->ttl_timer = {};
 
-        for (std::shared_ptr<ListenerEntry>& listener : state->listeners) {
-            if (listener != nullptr) {
-                listener->active = false;
-            }
-        }
-        if (state->draining_listeners.empty()) {
-            state->draining_listeners.swap(state->listeners);
-        } else {
-            // StartFindService() 严格约束 listeners.size() + draining_listeners.size() <=
-            // max_listeners， 且 draining_listeners 在 Start() 预留 max_listeners
-            // 容量，此处零扩容且绝不抛 bad_alloc
-            for (std::shared_ptr<ListenerEntry>& listener : state->listeners) {
-                if (listener != nullptr) {
-                    AXON_ASSERT(state->draining_listeners.size() <
-                                state->draining_listeners.capacity());
-                    state->draining_listeners.push_back(std::move(listener));
+        for (ListenerSlot& slot : state->listener_table) {
+            if (slot.state == ListenerSlotState::kActive) {
+                if (slot.inflight > 0U) {
+                    slot.state = ListenerSlotState::kDraining;
+                } else {
+                    ResetListenerSlotLocked(slot);
                 }
             }
-            state->listeners.clear();
         }
     }
     if (loop != nullptr && ttl_timer.Valid()) {
-        static_cast<void>(loop->CancelTimer(ttl_timer));
+        CancelTimerChecked(*loop, ttl_timer);
     }
 
-    // 阶段 2：用栈上 StaticVector 分批弹出全部 local_offers，保序发 kStopOffer 并取消定时器（0
-    // 堆分配、OOM 不漏发）
+    // 阶段 2：用栈上 StaticVector 分批弹出全部 local_offers，保序发 kStopOffer 并取消定时器
     for (;;) {
         axon::core::StaticVector<axon::io::TimerHandle, kSdFrameStackBatchSize> offer_timers{};
         axon::core::StaticVector<EncodedSdFrame, kSdFrameStackBatchSize> stop_frames{};
         bool has_more = false;
-
         {
             axon::osal::LockGuard tx_lock(state->announce_tx_mutex);
             {
@@ -1319,18 +1369,17 @@ void ServiceDiscovery::Stop() noexcept {
                     LocalOfferEntry offer = state->local_offers.back();
                     state->local_offers.pop_back();
                     if (offer.timer.Valid()) {
-                        static_cast<void>(offer_timers.PushBack(offer.timer));
+                        AppendChecked(offer_timers, offer.timer);
                     }
                     if (offer.ready) {
                         EncodedSdFrame stop_pkt{};
                         if (BuildStopOfferFrame(offer, stop_pkt)) {
-                            static_cast<void>(stop_frames.PushBack(stop_pkt));
+                            AppendChecked(stop_frames, stop_pkt);
                         }
                     }
                 }
                 has_more = !state->local_offers.empty();
             }
-
             for (std::size_t i = 0U; i < stop_frames.Size(); ++i) {
                 const EncodedSdFrame& frame = stop_frames[i];
                 if (state->announce_pub
@@ -1340,10 +1389,9 @@ void ServiceDiscovery::Stop() noexcept {
                 }
             }
         }
-
         if (loop != nullptr) {
             for (std::size_t i = 0U; i < offer_timers.Size(); ++i) {
-                static_cast<void>(loop->CancelTimer(offer_timers[i]));
+                CancelTimerChecked(*loop, offer_timers[i]);
             }
         }
         if (!has_more) {
@@ -1351,20 +1399,19 @@ void ServiceDiscovery::Stop() noexcept {
         }
     }
 
-    // 阶段 3：停底层收发端点并同步排空全部非当前线程在途 FindServiceCallback
+    // 阶段 3：停底层收发端点并同步排空全部非当前线程在途回调
     state->query_sub.Stop();
     state->announce_sub.Stop();
     state->query_pub.Stop();
     state->announce_pub.Stop();
-
     {
         axon::osal::UniqueLock lock(state->mutex);
         state->drain_cv.Wait(lock, [&state]() noexcept {
-            for (const std::shared_ptr<ListenerEntry>& listener : state->draining_listeners) {
-                if (listener == nullptr) {
+            for (const ListenerSlot& slot : state->listener_table) {
+                if (slot.state != ListenerSlotState::kDraining) {
                     continue;
                 }
-                if (listener->inflight > CountSelfInflight(listener.get())) {
+                if (slot.inflight > CountSelfInflight(state.get(), slot.handle)) {
                     return false;
                 }
             }
@@ -1376,7 +1423,6 @@ void ServiceDiscovery::Stop() noexcept {
         }
         state->active_remote_count = 0U;
     }
-
     {
         axon::osal::LockGuard lock(impl_mutex_);
         stopping_impl_.reset();
@@ -1511,7 +1557,7 @@ axon::core::Result<OfferHandle> ServiceDiscovery::OfferService(
     }
 
     if (!attached) {
-        static_cast<void>(loop->CancelTimer(timer_res.Value()));
+        CancelTimerChecked(*loop, timer_res.Value());
         return axon::core::Result<OfferHandle>::Err(
             MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
@@ -1579,7 +1625,7 @@ axon::core::Result<void> ServiceDiscovery::StopOfferService(OfferHandle handle) 
 
     if (timer_to_cancel.Valid()) {
         if (std::shared_ptr<axon::io::EventLoop> loop = state->event_loop.lock()) {
-            static_cast<void>(loop->CancelTimer(timer_to_cancel));
+            CancelTimerChecked(*loop, timer_to_cancel);
         }
     }
 
@@ -1671,11 +1717,11 @@ axon::core::Result<void> ServiceDiscovery::ResetOfferInterval(
     }
 
     if (!committed) {
-        static_cast<void>(loop->CancelTimer(timer_res.Value()));
+        CancelTimerChecked(*loop, timer_res.Value());
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
     if (old_timer.Valid()) {
-        static_cast<void>(loop->CancelTimer(old_timer));
+        CancelTimerChecked(*loop, old_timer);
     }
 
     return axon::core::Result<void>::Ok();
@@ -1683,7 +1729,7 @@ axon::core::Result<void> ServiceDiscovery::ResetOfferInterval(
 
 axon::core::Result<FindHandle> ServiceDiscovery::StartFindService(
     const ServiceFilter& filter, FindServiceCallback callback) noexcept {
-    if (!IsValidServiceFilter(filter) || !callback) {
+    if (!IsValidServiceFilter(filter) || !callback.IsValid()) {
         return axon::core::Result<FindHandle>::Err(
             MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
@@ -1704,66 +1750,51 @@ axon::core::Result<FindHandle> ServiceDiscovery::StartFindService(
             MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
 
-    std::shared_ptr<ListenerEntry> entry{};
-    axon::io::Task snapshot_task{};
-#if defined(__cpp_exceptions)
-    try {
-#endif
-        entry = std::make_shared<ListenerEntry>();
-        entry->filter = MakeFixedFilter(filter);
-        entry->callback = std::move(callback);
-        entry->active = true;
-        entry->initial_snapshot_done = false;
-
-        std::weak_ptr<Impl> weak_state = state;
-        snapshot_task = [weak_state, entry]() noexcept {
-            if (std::shared_ptr<Impl> locked = weak_state.lock()) {
-                locked->DeliverInitialSnapshot(entry);
-            }
-        };
-#if defined(__cpp_exceptions)
-    } catch (const std::bad_alloc&) {
-        return axon::core::Result<FindHandle>::Err(
-            MakeSoaError(axon::core::StatusCode::kInternalError));
-    }
-#endif
-
+    const FixedServiceFilter fixed_filter = MakeFixedFilter(filter);
     FindHandle handle{};
+    std::size_t slot_index = 0U;
     {
         axon::osal::LockGuard lock(state->mutex);
-        // 将活跃与排空监听者合计纳入 max_listeners 预算，确保 draining_listeners 永不突破预留容量
-        if (!state->running || (state->listeners.size() + state->draining_listeners.size()) >=
-                                   state->config.max_listeners) {
+        if (!state->running) {
+            return axon::core::Result<FindHandle>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        // kDraining 槽位与 kActive 共同占用预分配表预算，排空归零前不可突破 max_listeners
+        slot_index = state->FindFreeListenerIndexLocked();
+        if (slot_index >= state->listener_table.size()) {
             return axon::core::Result<FindHandle>::Err(
                 MakeSoaError(axon::core::StatusCode::kUnavailable));
         }
         handle.value = state->next_find_handle++;
-        entry->handle = handle;
-        AXON_ASSERT(state->listeners.size() < state->listeners.capacity());
-        state->listeners.push_back(entry);
+        ListenerSlot& slot = state->listener_table[slot_index];
+        slot.state = ListenerSlotState::kActive;
+        slot.handle = handle;
+        slot.filter = fixed_filter;
+        slot.callback = callback;
+        slot.initial_snapshot_done = false;
+        slot.inflight = 0U;
     }
 
-    auto post_res = loop->Post(std::move(snapshot_task));
+    auto post_res = loop->Post(Impl::InitialSnapshotTask{state->sd_instance_id, handle.value});
     if (!post_res.HasValue()) {
         axon::osal::LockGuard lock(state->mutex);
-        entry->active = false;
-        for (std::size_t i = 0U; i < state->listeners.size(); ++i) {
-            if (state->listeners[i] == entry) {
-                state->listeners.erase(state->listeners.begin() + static_cast<std::ptrdiff_t>(i));
-                break;
-            }
+        ListenerSlot& slot = state->listener_table[slot_index];
+        if (slot.handle == handle && slot.inflight == 0U) {
+            ResetListenerSlotLocked(slot);
         }
         return axon::core::Result<FindHandle>::Err(post_res.Error());
     }
 
     detail::SdPacketView find_pkt{};
     find_pkt.kind = static_cast<std::uint8_t>(detail::SdMessageKind::kFind);
-    find_pkt.wire_codec = static_cast<std::uint8_t>(filter.expected_wire_format);
+    find_pkt.wire_codec = filter.enforce_wire_format
+                              ? static_cast<std::uint8_t>(filter.expected_wire_format)
+                              : static_cast<std::uint8_t>(axon::serde::WireFormat::kCompactBinary);
     find_pkt.instance_id = filter.instance_id;
     find_pkt.major_version = filter.min_major;
     find_pkt.minor_version = filter.min_minor;
     find_pkt.provider_pid = axon::osal::CurrentPid();
-    find_pkt.service_name = filter.service_name;
+    find_pkt.service_name = fixed_filter.service_name.View();
     find_pkt.transport_name = state->normalized_sd_transport.View();
 
     EncodedSdFrame wire{};
@@ -1794,40 +1825,33 @@ axon::core::Result<void> ServiceDiscovery::StopFindService(FindHandle handle) no
         return axon::core::Result<void>::Ok();
     }
 
-    std::shared_ptr<ListenerEntry> target{};
     {
         axon::osal::UniqueLock lock(state->mutex);
-        for (std::size_t i = 0U; i < state->listeners.size(); ++i) {
-            if (state->listeners[i] != nullptr && state->listeners[i]->handle == handle) {
-                target = state->listeners[i];
-                target->active = false;
-                state->listeners.erase(state->listeners.begin() + static_cast<std::ptrdiff_t>(i));
-                if (target->inflight > 0U) {
-                    AXON_ASSERT(state->draining_listeners.size() <
-                                state->draining_listeners.capacity());
-                    state->draining_listeners.push_back(target);
-                }
-                break;
-            }
-        }
-        if (target == nullptr) {
-            for (const std::shared_ptr<ListenerEntry>& draining : state->draining_listeners) {
-                if (draining != nullptr && draining->handle == handle) {
-                    target = draining;
-                    break;
-                }
-            }
-        }
-        if (target == nullptr) {
+        const std::size_t slot_index = state->FindListenerIndexLocked(handle);
+        if (slot_index >= state->listener_table.size()) {
             return axon::core::Result<void>::Ok();
         }
+        ListenerSlot& slot = state->listener_table[slot_index];
+        if (slot.state == ListenerSlotState::kActive) {
+            if (slot.inflight == 0U) {
+                ResetListenerSlotLocked(slot);
+                return axon::core::Result<void>::Ok();
+            }
+            slot.state = ListenerSlotState::kDraining;
+        }
 
-        const std::size_t self_count = CountSelfInflight(target.get());
-        state->drain_cv.Wait(
-            lock, [&target, self_count]() noexcept { return target->inflight <= self_count; });
+        const std::size_t self_count = CountSelfInflight(state.get(), handle);
+        // 校验 handle == slot.handle 免疫槽位回收后被新监听复用的 ABA 竞态
+        state->drain_cv.Wait(lock, [&state, slot_index, handle, self_count]() noexcept {
+            const ListenerSlot& cur = state->listener_table[slot_index];
+            return cur.state == ListenerSlotState::kFree || cur.handle != handle ||
+                   cur.inflight <= self_count;
+        });
 
-        if (target->inflight == 0U) {
-            state->EraseDrainingListenerIfIdleLocked(target.get());
+        ListenerSlot& after = state->listener_table[slot_index];
+        if (after.state == ListenerSlotState::kDraining && after.handle == handle &&
+            after.inflight == 0U) {
+            ResetListenerSlotLocked(after);
         }
     }
 
@@ -1872,7 +1896,7 @@ axon::core::Result<std::vector<DiscoveredService>> ServiceDiscovery::QueryAvaila
                 continue;
             }
             DiscoveredService snap{};
-            if (!FillSnapshot(slot, ServiceAvailability::kAvailable, snap)) {
+            if (!FillOwnedSnapshot(slot, ServiceAvailability::kAvailable, snap)) {
                 return axon::core::Result<std::vector<DiscoveredService>>::Err(
                     MakeSoaError(axon::core::StatusCode::kInternalError));
             }

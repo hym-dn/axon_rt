@@ -1,15 +1,15 @@
 /**
  * @file sd_protocol.h
- * @brief `axon::soa` 内部服务发现控制面二进制协议（零堆 `SdPacketView` 编解码、原地回写与代次生成）。
+ * @brief `axon::soa` 内部服务发现控制面二进制协议（零堆编解码、原地回写与代次生成）。
  *
  * @details **热路径全尺寸零堆分配设计**：
- *          - SD 控制面固定采用小端定宽线格式（42B 固定头 + 两个 `[uint32 len][bytes]` 字符串字段，
- *            最大单帧 `178B <= 256B`），与 `axon::serde::CodecConfig::CompactBinary()` 字节级完全一致；
+ *          - SD 控制面固定采用小端定宽线格式（42B 固定头 + 两个 `[uint32 len][bytes]` 字符串，
+ *            最大单帧 `178B <= 256B`），与 `axon::serde::CodecConfig::CompactBinary()` 兼容；
  *          - **收包热路径零堆分配**：`DecodeAndValidateSdPacket()` 直接解析入站 `wire` 缓冲，
- *            输出 `SdPacketView` 中的 `service_name` / `transport_name` 为零拷贝 `std::string_view`，
+ *            输出 `SdPacketView` 中的 `service_name` / `transport_name` 为零拷贝视图，
  *            单帧收包 **0 次 `malloc`/`new`**；
- *          - **发包心跳零堆分配**：所有定宽字段前置（编译期 `static_assert` 锁定 `offer_seq` 偏移 `22B`），
- *            上线时预编码至 256B 固定成员缓冲，500ms 周期心跳仅原地回写 4B `offer_seq`。
+ *          - **发包心跳零堆分配**：所有定宽字段前置（编译期 `static_assert` 锁定 `offer_seq` 偏移
+ *            `22B`），上线时预编码至 256B 固定成员缓冲，周期心跳仅原地回写 4B `offer_seq`。
  */
 
 #pragma once
@@ -41,14 +41,14 @@ inline constexpr std::uint8_t kSdProtocolVersion = 1U;
 /// @brief SD 固定头部总字节数（前 13 个定宽整数成员紧凑排列，无结构体填充）。
 inline constexpr std::size_t kSdFixedHeaderBytes = 42U;
 
-/// @brief 单帧 SD 报文预编码定长缓冲上限：42B 固定头 + 2 × (4B 长度前缀 + 64B 字符串) = 178B <= 256B。
+/// @brief 单帧 SD 报文定长缓冲上限：42B 固定头 + 2 × (4B 长度 + 64B 字符串) = 178B <= 256B。
 inline constexpr std::size_t kSdMaxPacketBytes = 256U;
 
 /// @brief 线格式下 `offer_seq` 字段的精确字节偏移（由下方 `static_assert` 编译期强校验）。
 inline constexpr std::size_t kSdOfferSeqWireOffset = 22U;
 
 /// @brief 有效 UTC 壁钟判定阈值（2020-01-01T00:00:00Z 毫秒时间戳）；
-///        低于该值说明板卡尚未配 RTC 或未完成 gPTP 对时，自动回退高 48 位单调时钟 + 低 16 位 PID 盐值。
+///        低于该值说明板卡尚未配 RTC 或未完成 gPTP 对时，自动回退单调时钟 + PID 盐值。
 inline constexpr std::uint64_t kValidUtcEpochThresholdMs = 1577836800000ULL;
 
 /**
@@ -57,7 +57,7 @@ inline constexpr std::uint64_t kValidUtcEpochThresholdMs = 1577836800000ULL;
 enum class SdMessageKind : std::uint8_t {
     kOffer = 1U,      ///< 服务端上线广播或周期租约续期心跳（发往 `axon/soa/sd/announce`）
     kStopOffer = 2U,  ///< 服务端显式下线通知（发往 `axon/soa/sd/announce`）
-    kFind = 3U,       ///< 客户端上线主动探测（发往 `axon/soa/sd/query`，触发在线服务端即时回播 `kOffer`）
+    kFind = 3U,       ///< 客户端上线主动探测（发往 `axon/soa/sd/query`）
 };
 
 /**
@@ -71,18 +71,18 @@ struct SdPacketView {
     std::uint32_t magic{kSdMagic};                      ///< [0..3] 协议魔数 `"AXSD"`
     std::uint8_t protocol_version{kSdProtocolVersion};  ///< [4] 协议版本号（1）
     std::uint8_t kind{0U};                              ///< [5] 消息类型（`SdMessageKind`）
-    std::uint8_t wire_codec{0U};                        ///< [6] 业务线格式（`axon::serde::WireFormat`）
-    std::uint8_t reserved{0U};                          ///< [7] 对齐保留字节（发端置 0，收端忽略）
-    std::uint16_t instance_id{0U};                      ///< [8..9] 实例号（`kFind` 允许 `kAnyInstanceId`）
-    std::uint16_t major_version{0U};                    ///< [10..11] 主版本号（`kFind` 允许 0 通配）
-    std::uint16_t minor_version{0U};                    ///< [12..13] 次版本号（`kFind` 表示最低期望版本）
-    std::uint32_t ttl_ms{0U};                           ///< [14..17] 租约有效期（ms，仅 `kOffer` > 0）
-    std::uint32_t heartbeat_hint_ms{0U};                ///< [18..21] 发布方广播周期（ms，须 `ttl >= 3*hb`）
-    std::uint32_t offer_seq{0U};                        ///< [22..25] 同实例严格自增序号（从 1 开始）
+    std::uint8_t wire_codec{0U};                        ///< [6] 业务线格式
+    std::uint8_t reserved{0U};                          ///< [7] 对齐保留字节
+    std::uint16_t instance_id{0U};                      ///< [8..9] 实例号
+    std::uint16_t major_version{0U};                    ///< [10..11] 主版本号
+    std::uint16_t minor_version{0U};                    ///< [12..13] 次版本号
+    std::uint32_t ttl_ms{0U};                           ///< [14..17] 租约有效期（ms）
+    std::uint32_t heartbeat_hint_ms{0U};                ///< [18..21] 发布方广播周期（ms）
+    std::uint32_t offer_seq{0U};                        ///< [22..25] 同实例严格自增序号
     std::uint64_t provider_pid{0U};                     ///< [26..33] 发布方进程 PID
     std::uint64_t provider_epoch{0U};                   ///< [34..41] 跨重启递增实例代次
-    std::string_view service_name{};                    ///< [42..] 服务逻辑名零拷贝视图（1..64B）
-    std::string_view transport_name{};                  ///< [变长] 业务传输名零拷贝视图（0..64B）
+    std::string_view service_name{};                    ///< [42..] 服务逻辑名零拷贝视图
+    std::string_view transport_name{};                  ///< [变长] 业务传输名零拷贝视图
 };
 
 static_assert(std::is_trivially_copyable_v<SdPacketView>,
@@ -102,14 +102,82 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
                   kSdFixedHeaderBytes,
               "SdPacketView 固定头字节总长与 kSdFixedHeaderBytes 不一致");
 
+/// @brief 显式检查返回值的 16 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+[[nodiscard]] inline bool WriteLe16(axon::core::ByteSpan out, std::size_t& pos,
+                                    std::uint16_t value) noexcept {
+    const auto res = axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), value);
+    if (!res.HasValue()) {
+        return false;
+    }
+    pos += 2U;
+    return true;
+}
+
+/// @brief 显式检查返回值的 32 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+[[nodiscard]] inline bool WriteLe32(axon::core::ByteSpan out, std::size_t& pos,
+                                    std::uint32_t value) noexcept {
+    const auto res = axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), value);
+    if (!res.HasValue()) {
+        return false;
+    }
+    pos += 4U;
+    return true;
+}
+
+/// @brief 显式检查返回值的 64 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+[[nodiscard]] inline bool WriteLe64(axon::core::ByteSpan out, std::size_t& pos,
+                                    std::uint64_t value) noexcept {
+    const auto res = axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), value);
+    if (!res.HasValue()) {
+        return false;
+    }
+    pos += 8U;
+    return true;
+}
+
+/// @brief 显式检查返回值的 16 位小端读取辅助函数。
+[[nodiscard]] inline bool ReadLe16(axon::core::ConstByteSpan wire, std::size_t& pos,
+                                   std::uint16_t& out_value) noexcept {
+    const auto res = axon::core::ReadLittleEndian16(wire.Subspan(pos, 2U));
+    if (!res.HasValue()) {
+        return false;
+    }
+    out_value = res.Value();
+    pos += 2U;
+    return true;
+}
+
+/// @brief 显式检查返回值的 32 位小端读取辅助函数。
+[[nodiscard]] inline bool ReadLe32(axon::core::ConstByteSpan wire, std::size_t& pos,
+                                   std::uint32_t& out_value) noexcept {
+    const auto res = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U));
+    if (!res.HasValue()) {
+        return false;
+    }
+    out_value = res.Value();
+    pos += 4U;
+    return true;
+}
+
+/// @brief 显式检查返回值的 64 位小端读取辅助函数。
+[[nodiscard]] inline bool ReadLe64(axon::core::ConstByteSpan wire, std::size_t& pos,
+                                   std::uint64_t& out_value) noexcept {
+    const auto res = axon::core::ReadLittleEndian64(wire.Subspan(pos, 8U));
+    if (!res.HasValue()) {
+        return false;
+    }
+    out_value = res.Value();
+    pos += 8U;
+    return true;
+}
+
 /**
- * @brief 将 `SdPacketView` 零堆序列化到调用方预分配定长缓冲区（小端定宽，兼容 CompactBinary）。
+ * @brief 将 `SdPacketView` 零堆序列化到调用方预分配定长缓冲区（小端定宽）。
  *
  * @param pkt 待编码的 SD 报文视图。
  * @param out 目标可写字节视图（建议容量 `kSdMaxPacketBytes = 256U`）。
- * @return 成功返回编码后的实际字节长度；缓冲不足返回 `kBufferTooSmall`。
- * @note 入口已前置校验 `out.Size() >= total_size`，因此后续全部定长 `Subspan` 与
- *       `WriteLittleEndianXX` 必然成功，`static_cast<void>` 显式忽略返回值安全可靠。
+ * @return 成功返回编码后的实际字节长度；缓冲不足返回 `kBufferTooSmall`，名称超长返回
+ *         `kInvalidArgument`。
  */
 [[nodiscard]] inline axon::core::Result<std::size_t> EncodeSdPacket(
     const SdPacketView& pkt, axon::core::ByteSpan out) noexcept {
@@ -126,40 +194,37 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     }
 
     std::size_t pos = 0U;
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.magic));
-    pos += 4U;
+    if (!WriteLe32(out, pos, pkt.magic)) {
+        return axon::core::Result<std::size_t>::Err(
+            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+    }
     out[pos++] = pkt.protocol_version;
     out[pos++] = pkt.kind;
     out[pos++] = pkt.wire_codec;
     out[pos++] = pkt.reserved;
-    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.instance_id));
-    pos += 2U;
-    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.major_version));
-    pos += 2U;
-    static_cast<void>(axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), pkt.minor_version));
-    pos += 2U;
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.ttl_ms));
-    pos += 4U;
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.heartbeat_hint_ms));
-    pos += 4U;
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), pkt.offer_seq));
-    pos += 4U;
-    static_cast<void>(axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_pid));
-    pos += 8U;
-    static_cast<void>(axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), pkt.provider_epoch));
-    pos += 8U;
+    if (!WriteLe16(out, pos, pkt.instance_id) || !WriteLe16(out, pos, pkt.major_version) ||
+        !WriteLe16(out, pos, pkt.minor_version) || !WriteLe32(out, pos, pkt.ttl_ms) ||
+        !WriteLe32(out, pos, pkt.heartbeat_hint_ms) || !WriteLe32(out, pos, pkt.offer_seq) ||
+        !WriteLe64(out, pos, pkt.provider_pid) || !WriteLe64(out, pos, pkt.provider_epoch)) {
+        return axon::core::Result<std::size_t>::Err(
+            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+    }
 
     const auto svc_len = static_cast<std::uint32_t>(pkt.service_name.size());
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), svc_len));
-    pos += 4U;
+    if (!WriteLe32(out, pos, svc_len)) {
+        return axon::core::Result<std::size_t>::Err(
+            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+    }
     if (svc_len > 0U) {
         std::memcpy(out.Data() + pos, pkt.service_name.data(), svc_len);
         pos += svc_len;
     }
 
     const auto tr_len = static_cast<std::uint32_t>(pkt.transport_name.size());
-    static_cast<void>(axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), tr_len));
-    pos += 4U;
+    if (!WriteLe32(out, pos, tr_len)) {
+        return axon::core::Result<std::size_t>::Err(
+            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+    }
     if (tr_len > 0U) {
         std::memcpy(out.Data() + pos, pkt.transport_name.data(), tr_len);
         pos += tr_len;
@@ -169,7 +234,7 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
 }
 
 /**
- * @brief 在已预编码的 SD 字节缓冲中原地更新 4 字节小端 `offer_seq`（心跳热路径零堆、零重编码）。
+ * @brief 在已预编码的 SD 字节缓冲中原地更新 4 字节小端 `offer_seq`（心跳热路径零堆）。
  *
  * @param encoded_pkt 此前由 `EncodeSdPacket()` 生成的完整报文缓冲。
  * @param new_seq 递增后的新报文序号（须 `> 0`）。
@@ -188,13 +253,11 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
  * @brief 零堆零拷贝解码并严格校验入站 SD 报文（收包主路径 0 次堆分配）。
  *
  * @details 输出的 `out.service_name` / `out.transport_name` 直接指向 `wire` 原始字节视图，
- *          收包回调仅在需要写入远端发现表新槽位时才拷贝保存，续租/丢弃路径全程零堆分配。
+ *          收包回调仅在写入定长 `RemoteSlot` 时拷贝至栈内字符槽，全程零堆分配。
  * @param wire 入站原始只读字节流。
  * @param out 零拷贝解码视图输出（入口自动清零）。
  * @return 全部安全校验通过返回 `Result<void>::Ok()`；截断返回 `kSerializationFailed`，
  *         魔数/版本/字段/约束违规返回 `kInvalidArgument`。
- * @note 入口及变长字段解析前均已严格校验剩余字节长度，因此所有 `ReadLittleEndianXX(...).Value()`
- *       均在长度充足前提下调用，不会触发空值解包。
  */
 [[nodiscard]] inline axon::core::Result<void> DecodeAndValidateSdPacket(
     axon::core::ConstByteSpan wire, SdPacketView& out) noexcept {
@@ -205,31 +268,25 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     }
 
     std::size_t pos = 0U;
-    out.magic = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
+    if (!ReadLe32(wire, pos, out.magic)) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kSerializationFailed));
+    }
     out.protocol_version = wire[pos++];
     out.kind = wire[pos++];
     out.wire_codec = wire[pos++];
     out.reserved = wire[pos++];
-    out.instance_id = axon::core::ReadLittleEndian16(wire.Subspan(pos, 2U)).Value();
-    pos += 2U;
-    out.major_version = axon::core::ReadLittleEndian16(wire.Subspan(pos, 2U)).Value();
-    pos += 2U;
-    out.minor_version = axon::core::ReadLittleEndian16(wire.Subspan(pos, 2U)).Value();
-    pos += 2U;
-    out.ttl_ms = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
-    out.heartbeat_hint_ms = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
-    out.offer_seq = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
-    out.provider_pid = axon::core::ReadLittleEndian64(wire.Subspan(pos, 8U)).Value();
-    pos += 8U;
-    out.provider_epoch = axon::core::ReadLittleEndian64(wire.Subspan(pos, 8U)).Value();
-    pos += 8U;
+    if (!ReadLe16(wire, pos, out.instance_id) || !ReadLe16(wire, pos, out.major_version) ||
+        !ReadLe16(wire, pos, out.minor_version) || !ReadLe32(wire, pos, out.ttl_ms) ||
+        !ReadLe32(wire, pos, out.heartbeat_hint_ms) || !ReadLe32(wire, pos, out.offer_seq) ||
+        !ReadLe64(wire, pos, out.provider_pid) || !ReadLe64(wire, pos, out.provider_epoch)) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kSerializationFailed));
+    }
 
     if (out.magic != kSdMagic || out.protocol_version != kSdProtocolVersion) {
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
 
     const bool valid_kind = (out.kind == static_cast<std::uint8_t>(SdMessageKind::kOffer)) ||
@@ -237,7 +294,8 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
                             (out.kind == static_cast<std::uint8_t>(SdMessageKind::kFind));
     if (!valid_kind ||
         out.wire_codec > static_cast<std::uint8_t>(axon::serde::WireFormat::kSomeIpTlv)) {
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
 
     // 零拷贝解析 service_name（先校验剩余字节，防截断与越界指针）
@@ -245,9 +303,8 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
         return axon::core::Result<void>::Err(
             MakeSoaError(axon::core::StatusCode::kSerializationFailed));
     }
-    const std::uint32_t svc_len = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
-    if (svc_len > wire.Size() - pos) {
+    std::uint32_t svc_len = 0U;
+    if (!ReadLe32(wire, pos, svc_len) || svc_len > wire.Size() - pos) {
         return axon::core::Result<void>::Err(
             MakeSoaError(axon::core::StatusCode::kSerializationFailed));
     }
@@ -262,9 +319,8 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
         return axon::core::Result<void>::Err(
             MakeSoaError(axon::core::StatusCode::kSerializationFailed));
     }
-    const std::uint32_t tr_len = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U)).Value();
-    pos += 4U;
-    if (tr_len > wire.Size() - pos) {
+    std::uint32_t tr_len = 0U;
+    if (!ReadLe32(wire, pos, tr_len) || tr_len > wire.Size() - pos) {
         return axon::core::Result<void>::Err(
             MakeSoaError(axon::core::StatusCode::kSerializationFailed));
     }
@@ -282,7 +338,8 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
 
     if (!IsValidUserSymbol(out.service_name, kMaxIdentifierLen) ||
         !IsValidTransportName(out.transport_name)) {
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
 
     const auto kind = static_cast<SdMessageKind>(out.kind);
@@ -327,9 +384,7 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
  *
  * @details **双路径生成策略**：
  *          - 有有效壁钟（`>= 2020-01-01`）：`高 42 位 UTC 毫秒 | 低 22 位 (PID ^ 单调时钟混洗)`；
- *          - 无有效壁钟回退路径：`高 48 位单调时钟微秒 (mono_ns >> 10) | 低 16 位 (PID ^ mono_ns 盐值)`——
- *            既保持同机进程重启在时间维度上严格递增（高 48 位不被 PID 异或破坏单调性），
- *            又消除双进程同微秒冷启的碰撞风险；
+ *          - 无有效壁钟回退路径：`高 48 位单调时钟微秒 (mono_ns >> 10) | 低 16 位 PID 盐值`；
  *          - 同进程连续多次调用经原子 CAS 比较 `high_water` 保证严格递增且永不为 `0`。
  * @param high_water 进程内原子高水位记录引用。
  * @return 非零 64 位单调实例代次。
@@ -346,7 +401,7 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
         const std::uint64_t salt = ((pid * 2654435761ULL) ^ (mono_ns >> 8U)) & 0x3FFFFFULL;
         candidate = ((utc_ms & 0x3FFFFFFFFFFULL) << 22U) | salt;
     } else {
-        // 无壁钟回退：高 48 位单调时间 (~1us 粒度，保重启动单调) | 低 16 位 PID 混洗盐 (防多进程同拍冷启碰撞)
+        // 无壁钟回退：高 48 位单调时间 (~1us 粒度) | 低 16 位 PID 混洗盐 (防多进程同拍冷启碰撞)
         const std::uint64_t mono_tick = (mono_ns >> 10U) & 0x0000FFFFFFFFFFFFULL;
         const std::uint64_t pid_salt = ((pid * 2654435761ULL) ^ (mono_ns & 0xFFFFULL)) & 0xFFFFULL;
         candidate = (mono_tick << 16U) | pid_salt;

@@ -4,7 +4,7 @@
 > **CMake Target**：`axon::soa`（共享/静态库名 `axon_soa`）  
 > **C++ 命名空间**：`axon::soa`  
 > **所属阶段**：Phase 3（SOA 服务框架层）  
-> **文档状态**：设计修订版 v2（已按量产评审收口，待实现验收）
+> **文档状态**：设计修订版 v2.1（Batch 1+2 `ServiceDiscovery` + `E2EStateMachine` 已落地；Batch 3/4 待实现，其配套公开类型按零空壳红线暂缓合入）
 
 ---
 
@@ -46,30 +46,35 @@
 
 ## 2. 目录结构与底层最小增量依赖
 
-### 2.1 `modules/soa` 目录结构
+### 2.1 `modules/soa` 目录结构与分批交付状态
+
+> **当前交付范围说明（严守“禁止空壳配置与死字段”红线）**：
+> - **已落地（Batch 1 + Batch 2）**：`types.h`（服务身份、`ServiceAvailability`、`DiscoveryConfig`、零拷贝 `DiscoveredServiceView`、`DiscoveredService`、`DiscoveryDiagnostics`、`E2ESmState`/`E2ESmConfig`/`E2EStateMachine`）、`service_discovery.h` / `service_discovery.cpp`、`e2e_state_machine.cpp`、`routing.h`、`sd_protocol.h`、`validation.h`。
+> - **规划待实现（Batch 3，暂缓合入对应公开类型）**：`access_control.h`（`AuthDecision`/`CallContext`/`AccessRequest`/`IServiceAccessController`）、`skeleton.h` / `skeleton.cpp`、`proxy.h` / `proxy.cpp`（及配套 `SubscriptionState`、`ServiceOpStatus`、`SkeletonOptions`、`FieldValue<T>`、`Sample<T>`）。
+> - **规划待实现（Batch 4，暂缓合入对应公开类型）**：`framework.h` / `framework.cpp`、`application.h` / `application.cpp`（及配套 `AppIdentity`、`SoaConfig`）。
 
 ```text
 modules/soa/
 ├── CMakeLists.txt
 ├── include/axon/soa/
-│   ├── types.h                 # ServiceVersion、ServiceInstanceId、ServiceAvailability、SubscriptionState、
-│   │                           # ServiceOpStatus、FieldValue、E2ESmConfig/State、Sample<T>、SoaConfig、
-│   │                           # SkeletonOptions、DiscoveryDiagnostics、MakeSoaError
-│   ├── access_control.h        # CallContext、IServiceAccessController（认证方法判定与方法级授权插件接口）
-│   ├── service_discovery.h     # ServiceDiscovery（Offer / StopOffer / Find / TTL / 心跳调频 / 诊断快照）
-│   ├── skeleton.h              # ServiceSkeleton、EventPublisher<T>、FieldSkeleton<T>、E2EErrorInfo
-│   ├── proxy.h                 # ServiceProxy、EventSubscription、FieldProxy<T>、E2EStateMachine
-│   ├── framework.h             # ServiceFramework（同进程共享总装上下文，创建 Skeleton / Proxy）
-│   └── application.h           # Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
+│   ├── types.h                 # [已落地] 服务身份、DiscoveryConfig、DiscoveredServiceView/DiscoveredService、
+│   │                           #          DiscoveryDiagnostics、E2EStateMachine；Batch 3/4 类型随对应实现合入
+│   ├── service_discovery.h     # [已落地] ServiceDiscovery（Offer/StopOffer/Find/TTL/心跳调频/诊断，零堆回调视图与非拥有回调）
+│   ├── access_control.h        # [Batch 3 规划] CallContext、IServiceAccessController（随 Skeleton 一并合入）
+│   ├── skeleton.h              # [Batch 3 规划] ServiceSkeleton、EventPublisher<T>、FieldSkeleton<T>、E2EErrorInfo
+│   ├── proxy.h                 # [Batch 3 规划] ServiceProxy、EventSubscription、FieldProxy<T>
+│   ├── framework.h             # [Batch 4 规划] ServiceFramework（同进程共享总装上下文，创建 Skeleton / Proxy）
+│   └── application.h           # [Batch 4 规划] Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
 └── src/
-    ├── routing.h               # 内部确定性路由名格式化器（栈缓冲零分配优先）
-    ├── sd_protocol.h           # 内部 SD 控制面二进制报文定义与零堆小端定宽编解码（字节级兼容 CompactBinary）
-    ├── validation.h            # 统一名称/版本/配置校验与预留前缀规则
-    ├── service_discovery.cpp   # ServiceDiscovery 实现（Offer 周期广播、Find 探测、TTL 巡检、epoch 收敛、CallbackGate）
-    ├── skeleton.cpp            # ServiceSkeleton 核心实现（Method 派发、授权短路、OneWay 接收、Offer 协同）
-    ├── proxy.cpp               # ServiceProxy 核心实现（Sync/Async/OneWay、E2EStateMachine、服务状态跟踪）
-    ├── framework.cpp           # ServiceFramework 生命周期与对象工厂实现
-    └── application.cpp         # Application 状态机与退出事件循环实现
+    ├── e2e_state_machine.cpp   # [已落地] E2EStateMachine 定长环形滑动窗口实现
+    ├── routing.h               # [已落地] 内部确定性路由名格式化器（栈缓冲零分配优先）
+    ├── sd_protocol.h           # [已落地] 内部 SD 控制面二进制报文定义与零堆小端定宽编解码
+    ├── validation.h            # [已落地] 统一名称/版本/配置校验与预留前缀规则
+    ├── service_discovery.cpp   # [已落地] ServiceDiscovery 实现（零堆预分配槽位表、心跳、TTL 巡检、CallbackGate）
+    ├── skeleton.cpp            # [Batch 3 规划] ServiceSkeleton 核心实现
+    ├── proxy.cpp               # [Batch 3 规划] ServiceProxy 核心实现
+    ├── framework.cpp           # [Batch 4 规划] ServiceFramework 生命周期与对象工厂实现
+    └── application.cpp         # [Batch 4 规划] Application 状态机与退出事件循环实现
 ```
 
 ### 2.2 对底层模块的 5 处最小增量补齐（均已落地并通过单元测试与 21 进程跨进程验收）
@@ -281,8 +286,17 @@ sequenceDiagram
 ### 4.4 `ServiceDiscovery` 公开查询与监听接口（`service_discovery.h`）
 
 ```cpp
-using FindServiceCallback = std::function<void(ServiceAvailability availability,
-                                                const DiscoveredService& info)>;
+/// @brief 非拥有服务可用性变更回调函数指针（热路径零堆分配；info 视图仅在回调期间有效）
+using FindServiceCallbackFn = void (*)(void* user_data, ServiceAvailability availability,
+                                       const DiscoveredServiceView& info);
+
+/// @brief 非拥有回调描述符（平凡可拷贝，监听表预分配槽位完全零动态成员、零堆分配）
+struct FindServiceCallback {
+    FindServiceCallbackFn fn{nullptr};
+    void* user_data{nullptr};
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return fn != nullptr; }
+};
+static_assert(std::is_trivially_copyable_v<FindServiceCallback>);
 
 struct FindHandle {
     std::uint64_t value{0U};  ///< 0 表示无效句柄
@@ -293,16 +307,41 @@ struct OfferHandle {
 };
 
 struct ServiceFilter {
-    std::string service_name{};               ///< 目标服务名（必须精确匹配）
-    std::uint16_t instance_id{kAnyInstanceId};///< 实例号，kAnyInstanceId 表示任意实例
-    std::uint16_t min_major{0U};              ///< 0 表示任意主版本；非 0 要求 major 精确相等
-    std::uint16_t min_minor{0U};              ///< 客户端要求的最低次版本（服务端 minor >= 该值）
+    std::string service_name{};                ///< 目标服务名（必须精确匹配）
+    std::uint16_t instance_id{kAnyInstanceId}; ///< 实例号，kAnyInstanceId 表示任意实例
+    std::uint16_t min_major{0U};               ///< 0 表示任意主版本；非 0 要求 major 精确相等
+    std::uint16_t min_minor{0U};               ///< 客户端要求的最低次版本（服务端 minor >= 该值）
+    bool enforce_wire_format{false};           ///< 是否强校验远端业务线格式
+    axon::serde::WireFormat expected_wire_format{
+        axon::serde::WireFormat::kCompactBinary};  ///< 开启强校验时要求的远端线格式
 };
-// 由 ServiceProxy 内部构造 filter 时：service_name=id.service_name，instance_id=id.instance_id，
-// min_major=id.version.major（major 必须严格匹配），min_minor=id.version.minor。
 
-class ServiceDiscovery : private axon::core::NonCopyable {
+struct OfferRequest {
+    ServiceInstanceId id{};                    ///< 具体服务身份四元组（instance_id 1..0xFFFE，major>=1）
+    std::string transport_name{};              ///< 业务通道传输名（空串或 "default" 表示默认传输）
+    axon::serde::WireFormat wire_format{
+        axon::serde::WireFormat::kCompactBinary};  ///< 本服务使用的业务线格式
+};
+
+class ServiceDiscovery : private axon::core::NonMovable {
 public:
+    /// @brief 绑定运行中的 CommRuntime 并启动 SD 控制面（创建收发端点与 TTL 定时器）
+    [[nodiscard]] axon::core::Result<void> Start(
+        axon::comm::CommRuntime& runtime, const DiscoveryConfig& config = {}) noexcept;
+
+    /// @brief 停止服务发现引擎（幂等）：取消定时器、发布 kStopOffer、停订阅并排空回调
+    void Stop() noexcept;
+
+    /// @brief 查询引擎是否处于运行态
+    [[nodiscard]] bool IsRunning() const noexcept;
+
+    /// @brief 在本地登记并对外广播一个服务实例，同时启动周期续租心跳定时器
+    [[nodiscard]] axon::core::Result<OfferHandle> OfferService(
+        const OfferRequest& request) noexcept;
+
+    /// @brief 停止指定本地服务广播并立即发布一次 kStopOffer 通知对端摘除
+    [[nodiscard]] axon::core::Result<void> StopOfferService(OfferHandle handle) noexcept;
+
     /// @brief 注册发现监听；若缓存已有匹配服务，异步投递一次初始 kAvailable（不持锁同步回调）
     [[nodiscard]] axon::core::Result<FindHandle> StartFindService(
         const ServiceFilter& filter, FindServiceCallback callback) noexcept;
@@ -396,7 +435,21 @@ struct FieldValue {
     std::uint64_t version{0U};     ///< Skeleton 实例内单调递增版本号（从 1 开始，重启后重置）
 };
 
-/// @brief 发现到的远端服务实例快照
+/// @brief 回调分派交付的远端服务只读零拷贝视图（平凡可拷贝，全尺寸零堆分配；生命周期限于同步回调期）
+struct DiscoveredServiceView {
+    std::string_view service_name{};
+    std::uint16_t instance_id{0U};
+    ServiceVersion version{};
+    std::string_view transport_name{};
+    std::uint64_t provider_pid{0U};
+    std::uint64_t provider_epoch{0U};
+    std::uint32_t heartbeat_hint_ms{0U};
+    axon::serde::WireFormat wire_format{axon::serde::WireFormat::kCompactBinary};
+    ServiceAvailability availability{ServiceAvailability::kUnavailable};
+};
+static_assert(std::is_trivially_copyable_v<DiscoveredServiceView>);
+
+/// @brief 同步快照查询返回的远端在线服务持有型“名片”（仅用于非热路径 QueryAvailableServices）
 struct DiscoveredService {
     ServiceInstanceId id{};
     std::string transport_name{};

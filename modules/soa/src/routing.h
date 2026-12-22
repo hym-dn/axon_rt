@@ -1,16 +1,15 @@
 /**
  * @file routing.h
- * @brief `axon::soa` 内部确定性路由名格式化器：将 SOA 服务/方法/事件/字段映射为底层 `axon::comm`
- * 主题与服务名。
+ * @brief `axon::soa` 内部确定性路由名格式化器：将 SOA 服务/方法/事件/字段映射为 `axon::comm`
+ *        主题与服务名。
  *
  * @details **核心工程约束**：
- *          1. **热路径零堆分配**：全部路由在调用方栈上的 256B `RouteStackBuf` 内拼装（最长 SOA 路由
- * `<= 160B`）；
- *          2. **双端格式确定性**：`<instance>` 与 `<major>` 一律按无 `locale`
- * 依赖的无符号十进制无前导零输出 （如 `1`、`65534`，杜绝 `01`
- * 或十六进制导致客户端与服务端路由不匹配）；
- *          3. **前置安全拦截**：所有格式化函数均先调用 `validation.h` 校验入参，非法时统一返回空
- * `std::string_view`。
+ *          1. **热路径零堆分配**：全部路由在调用方栈上的 256B `RouteStackBuf` 内拼装
+ *             （最长 SOA 路由 `<= 160B`）；
+ *          2. **双端格式确定性**：`<instance>` 与 `<major>` 一律按无 `locale` 依赖的无符号
+ *             十进制无前导零输出（如 `1`、`65534`），杜绝双端路由不匹配；
+ *          3. **前置安全拦截**：所有格式化函数均先调用 `validation.h` 校验入参，非法时统一
+ *             返回空 `std::string_view`。
  */
 
 #pragma once
@@ -68,7 +67,7 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 }
 
 /**
- * @brief 将字符串视图安全拷贝追加到定长缓冲区（先判 `pos > cap` 再用减法判余量，杜绝溢出与下溢）。
+ * @brief 将字符串视图安全拷贝追加到定长缓冲区（先判 `pos > cap` 再判余量，杜绝溢出与下溢）。
  */
 [[nodiscard]] inline bool AppendView(char* buf, std::size_t cap, std::size_t& pos,
                                      std::string_view sv) noexcept {
@@ -85,8 +84,7 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 /**
  * @brief 格式化服务级 RPC 服务名：`soa/<service>/<instance>/v<major>`。
  *
- * @details 示例：`{"BrakeSvc", 1, {2, 0}}` → `"soa/BrakeSvc/1/v2"`（供 `RpcServer`/`RpcClient`
- * 绑定）。
+ * @details 示例：`{"BrakeSvc", 1, {2, 0}}` -> `"soa/BrakeSvc/1/v2"`。
  * @param id 具体服务身份四元组。
  * @param buf 调用方栈缓冲（返回的 `string_view` 指向此缓冲）。
  * @return 成功返回格式化结果视图；入参非法返回空视图。
@@ -134,8 +132,8 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 }
 
 /**
- * @brief 格式化单向（OneWay）Method 底层 Pub/Sub
- * 主题：`soa/<service>/<instance>/v<major>/ow/<method>`。
+ * @brief 格式化单向（OneWay）Method 底层 Pub/Sub 主题：
+ *        `soa/<service>/<instance>/v<major>/ow/<method>`。
  */
 [[nodiscard]] inline std::string_view FormatOneWayTopic(const ServiceInstanceId& id,
                                                         std::string_view method_name,
@@ -153,7 +151,8 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 }
 
 /**
- * @brief 格式化 Field Notifier 底层 Pub/Sub 主题：`soa/<service>/<instance>/v<major>/fld/<field>`。
+ * @brief 格式化 Field Notifier 底层 Pub/Sub 主题：
+ *        `soa/<service>/<instance>/v<major>/fld/<field>`。
  */
 [[nodiscard]] inline std::string_view FormatFieldNotifierTopic(const ServiceInstanceId& id,
                                                                std::string_view field_name,

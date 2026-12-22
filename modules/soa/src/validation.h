@@ -2,9 +2,8 @@
  * @file validation.h
  * @brief `axon::soa` 内部唯一标识符、服务身份、配置参数与 E2E 边界的统一校验工具。
  *
- * @details **为什么收口在唯一文件**：
- *          `ServiceDiscovery`、`ServiceSkeleton`、`ServiceProxy`、`ServiceFramework` 及 SD
- * 报文解码端 共享完全一致的命名与参数规则，防止“注册时放行、路由/发现时拒收”的双端口径不一致。
+ * @details 收口在唯一文件供 `ServiceDiscovery`、路由格式化与 SD 报文解码端共享一致的校验规则，
+ *          防止注册侧与解码侧口径不一致。
  */
 
 #pragma once
@@ -28,7 +27,7 @@ inline constexpr std::size_t kMaxFieldNameLen = 58U;
 /// @brief 周期 Offer 广播间隔硬下限（50ms），防止误配高频广播引发 SD 控制面风暴。
 inline constexpr std::uint32_t kMinOfferIntervalMs = 50U;
 
-/// @brief 周期 Offer 广播间隔硬上限（`UINT32_MAX / 3`），确保发端 `3 * interval` 与收端 64 位校验对称不溢出。
+/// @brief 周期 Offer 广播间隔硬上限（`UINT32_MAX / 3`），确保 `3 * interval` 计算不溢出。
 inline constexpr std::uint32_t kMaxOfferIntervalMs =
     (std::numeric_limits<std::uint32_t>::max)() / 3U;
 
@@ -46,7 +45,7 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 }
 
 /**
- * @brief 校验任意标识符是否非空、长度不超过 `max_len`、不以 `.` / `-` 开头、不含 `..` 且全部字符合法。
+ * @brief 校验标识符非空、长度不超过 `max_len`、不以 `.`/`-` 开头、不含 `..` 且字符合法。
  *
  * @param name 待校验字符串视图。
  * @param max_len 允许的最大字节数（默认 `64B`）。
@@ -84,8 +83,7 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
  * @brief 校验用户自定义服务名、方法名、事件名或字段名（合法字符集且禁止 `__` 保留前缀）。
  *
  * @param name 用户传入的符号名。
- * @param max_len 允许的最大长度（字段名传 `kMaxFieldNameLen = 58U`，其余传 `kMaxIdentifierLen =
- * 64U`）。
+ * @param max_len 允许的最大长度（字段名传 `kMaxFieldNameLen = 58U`，其余传 `64U`）。
  * @return 合法返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] constexpr bool IsValidUserSymbol(std::string_view name,
@@ -94,17 +92,16 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 }
 
 /**
- * @brief 校验传输后端逻辑名（允许空串表示使用 `CommRuntime` 默认后端，非空时须满足标识符规则）。
+ * @brief 校验传输后端逻辑名（允许空串表示使用 `CommRuntime` 默认后端，非空须满足标识符规则）。
  */
 [[nodiscard]] constexpr bool IsValidTransportName(std::string_view name) noexcept {
     return name.empty() || IsValidIdentifier(name, kMaxIdentifierLen);
 }
 
 /**
- * @brief 校验具体服务实例身份（用于 `CreateSkeleton` / `CreateProxy` / `OfferService`）。
+ * @brief 校验具体服务实例身份（用于 `OfferService` 等发布入口）。
  *
- * @details 强制禁止：`instance_id == 0`（无效实例）、`instance_id == kAnyInstanceId`（仅允许 Find
- * 通配） 以及 `version.major == 0`（`0` 保留给 `ServiceFilter::min_major` 表示任意主版本）。
+ * @details 强制禁止：`instance_id == 0`、`instance_id == kAnyInstanceId` 以及 `major == 0`。
  */
 [[nodiscard]] inline bool IsValidConcreteServiceId(const ServiceInstanceId& id) noexcept {
     return IsValidUserSymbol(id.service_name, kMaxIdentifierLen) && id.instance_id != 0U &&
@@ -124,14 +121,15 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 }
 
 /**
- * @brief 校验 `DiscoveryConfig` 启动配置合法性（不合法时 `Start()` 立即返回 `kInvalidArgument`）。
+ * @brief 校验 `DiscoveryConfig` 启动配置合法性（不合法时 `Start()` 返回 `kInvalidArgument`）。
  */
 [[nodiscard]] inline bool IsValidDiscoveryConfig(const DiscoveryConfig& cfg) noexcept {
     return IsValidTransportName(cfg.sd_transport_name) &&
            cfg.offer_interval_ms >= kMinOfferIntervalMs &&
            cfg.offer_interval_ms <= kMaxOfferIntervalMs &&
-           cfg.ttl_check_interval_ms >= kMinTtlCheckIntervalMs && cfg.max_remote_instances >= 1U &&
-           cfg.max_local_offers >= 1U && cfg.max_listeners >= 1U;
+           cfg.ttl_check_interval_ms >= kMinTtlCheckIntervalMs &&
+           cfg.max_remote_instances >= 1U && cfg.max_local_offers >= 1U &&
+           cfg.max_listeners >= 1U;
 }
 
 /**

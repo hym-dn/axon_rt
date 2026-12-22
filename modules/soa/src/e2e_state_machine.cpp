@@ -77,7 +77,7 @@ E2ESmState E2EStateMachine::OnCheck(axon::comm::E2ECheckStatus status) noexcept 
     switch (state_) {
         case E2ESmState::kNoData:
             if (!ok) {
-                // 尚未收到任何有效帧前遇到损坏帧：保持 kNoData，且不写入窗口，避免污染后续初始化观察期
+                // 尚未收到有效帧前遇损坏帧：保持 kNoData，且不写入窗口，防污染初始化观察期
                 return state_;
             }
             PushWindow(true);
