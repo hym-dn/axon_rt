@@ -4,7 +4,7 @@
 > **CMake Target**：`axon::soa`（共享/静态库名 `axon_soa`）  
 > **C++ 命名空间**：`axon::soa`  
 > **所属阶段**：Phase 3（SOA 服务框架层）  
-> **文档状态**：设计修订版 v2.1（Batch 1+2 `ServiceDiscovery` + `E2EStateMachine` 已落地；Batch 3/4 待实现，其配套公开类型按零空壳红线暂缓合入）
+> **文档状态**：设计修订版 v2.2（Batch 1+2 `ServiceDiscovery` + `E2EStateMachine` 已落地；Batch 3A `IServiceAccessController` + `ServiceSkeleton` 核心落地中；Batch 3B/3C/4A/4B 按半小时评审量分批推进，未落地批次公开类型按零空壳红线暂缓合入）
 
 ---
 
@@ -48,33 +48,37 @@
 
 ### 2.1 `modules/soa` 目录结构与分批交付状态
 
-> **当前交付范围说明（严守“禁止空壳配置与死字段”红线）**：
+> **当前交付范围说明（严守“禁止空壳配置与死字段”与半小时评审量红线）**：
 > - **已落地（Batch 1 + Batch 2）**：`types.h`（服务身份、`ServiceAvailability`、`DiscoveryConfig`、零拷贝 `DiscoveredServiceView`、`DiscoveredService`、`DiscoveryDiagnostics`、`E2ESmState`/`E2ESmConfig`/`E2EStateMachine`）、`service_discovery.h` / `service_discovery.cpp`、`e2e_state_machine.cpp`、`routing.h`、`sd_protocol.h`、`validation.h`。
-> - **规划待实现（Batch 3，暂缓合入对应公开类型）**：`access_control.h`（`AuthDecision`/`CallContext`/`AccessRequest`/`IServiceAccessController`）、`skeleton.h` / `skeleton.cpp`、`proxy.h` / `proxy.cpp`（及配套 `SubscriptionState`、`ServiceOpStatus`、`SkeletonOptions`、`FieldValue<T>`、`Sample<T>`）。
-> - **规划待实现（Batch 4，暂缓合入对应公开类型）**：`framework.h` / `framework.cpp`、`application.h` / `application.cpp`（及配套 `AppIdentity`、`SoaConfig`）。
+> - **已落地（Batch 3A）**：`access_control.h`（`AuthDecision`/`CallContext`/`AccessRequest`/`IServiceAccessController`）、`skeleton.h` / `skeleton.cpp` 核心（`E2EErrorView`/`E2EErrorCallback`、`ServiceSkeleton` 静态工厂 `Create`、Method Sync/Raw/OneWay、IAM 401/403 授权闭环、Offer/StopOffer/ResetOfferInterval、入站 E2E 上报与停机闭嘴排空）及配套 `ServiceOpStatus`/`SkeletonOptions`；底层 `axon::comm::RpcContext` 同步补齐 `LoanReplyBuffer`/`CommitReply` 两阶段零拷贝应答原语。
+> - **规划待实现（Batch 3B）**：`EventPublisher<T>`、`proxy.h` / `proxy.cpp` 核心（`ServiceProxy`、`EventSubscription`、`SubscriptionState`、`Sample<T>`，发现绑定、Method Sync/Async/OneWay、Event 订阅与 E2E 状态机联动）。
+> - **规划待实现（Batch 3C）**：`FieldValue<T>`、`FieldSkeleton<T>`、`FieldProxy<T>`（带单调版本号的 Field 全双工闭环）。
+> - **规划待实现（Batch 4A + 4B）**：`framework.h` / `framework.cpp`、`application.h` / `application.cpp`（及 `AppIdentity`、`SoaConfig`）与 `tests/integration/soa/test_soa_cross_process.cpp` 跨进程 SHM v6 验收。
 
 ```text
 modules/soa/
 ├── CMakeLists.txt
 ├── include/axon/soa/
-│   ├── types.h                 # [已落地] 服务身份、DiscoveryConfig、DiscoveredServiceView/DiscoveredService、
-│   │                           #          DiscoveryDiagnostics、E2EStateMachine；Batch 3/4 类型随对应实现合入
-│   ├── service_discovery.h     # [已落地] ServiceDiscovery（Offer/StopOffer/Find/TTL/心跳调频/诊断，零堆回调视图与非拥有回调）
-│   ├── access_control.h        # [Batch 3 规划] CallContext、IServiceAccessController（随 Skeleton 一并合入）
-│   ├── skeleton.h              # [Batch 3 规划] ServiceSkeleton、EventPublisher<T>、FieldSkeleton<T>、E2EErrorInfo
-│   ├── proxy.h                 # [Batch 3 规划] ServiceProxy、EventSubscription、FieldProxy<T>
-│   ├── framework.h             # [Batch 4 规划] ServiceFramework（同进程共享总装上下文，创建 Skeleton / Proxy）
-│   └── application.h           # [Batch 4 规划] Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
+│   ├── types.h                 # [Batch 1+2+3A 已落地] 服务身份、DiscoveryConfig、DiscoveredServiceView/DiscoveredService、
+│   │                           #          DiscoveryDiagnostics、E2EStateMachine、ServiceOpStatus、SkeletonOptions；
+│   │                           #          Batch 3B/3C/4A 类型随对应实现合入
+│   ├── service_discovery.h     # [Batch 2 已落地] ServiceDiscovery（Offer/StopOffer/Find/TTL/心跳调频/诊断，零堆回调视图与非拥有回调）
+│   ├── access_control.h        # [Batch 3A 已落地] AuthDecision、CallContext、AccessRequest、IServiceAccessController（平凡零堆视图）
+│   ├── skeleton.h              # [Batch 3A 核心已落地] E2EErrorView、E2EErrorCallback、ServiceSkeleton（Method/OneWay/Offer/IAM）；
+│   │                           #          EventPublisher<T> 随 Batch 3B 合入，FieldSkeleton<T> 随 Batch 3C 合入
+│   ├── proxy.h                 # [Batch 3B/3C 规划] ServiceProxy、EventSubscription（3B）、FieldProxy<T>（3C）
+│   ├── framework.h             # [Batch 4A 规划] ServiceFramework（同进程共享总装上下文，创建 Skeleton / Proxy）
+│   └── application.h           # [Batch 4A 规划] Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
 └── src/
-    ├── e2e_state_machine.cpp   # [已落地] E2EStateMachine 定长环形滑动窗口实现
-    ├── routing.h               # [已落地] 内部确定性路由名格式化器（栈缓冲零分配优先）
-    ├── sd_protocol.h           # [已落地] 内部 SD 控制面二进制报文定义与零堆小端定宽编解码
-    ├── validation.h            # [已落地] 统一名称/版本/配置校验与预留前缀规则
-    ├── service_discovery.cpp   # [已落地] ServiceDiscovery 实现（零堆预分配槽位表、心跳、TTL 巡检、CallbackGate）
-    ├── skeleton.cpp            # [Batch 3 规划] ServiceSkeleton 核心实现
-    ├── proxy.cpp               # [Batch 3 规划] ServiceProxy 核心实现
-    ├── framework.cpp           # [Batch 4 规划] ServiceFramework 生命周期与对象工厂实现
-    └── application.cpp         # [Batch 4 规划] Application 状态机与退出事件循环实现
+    ├── e2e_state_machine.cpp   # [Batch 1 已落地] E2EStateMachine 定长环形滑动窗口实现
+    ├── routing.h               # [Batch 1 已落地] 内部确定性路由名格式化器（栈缓冲零分配优先）
+    ├── sd_protocol.h           # [Batch 1 已落地] 内部 SD 控制面二进制报文定义与零堆小端定宽编解码
+    ├── validation.h            # [Batch 1 已落地] 统一名称/版本/配置校验与预留前缀规则
+    ├── service_discovery.cpp   # [Batch 2 已落地] ServiceDiscovery 实现（零堆预分配槽位表、心跳、TTL 巡检、CallbackGate）
+    ├── skeleton.cpp            # [Batch 3A 已落地] ServiceSkeleton 核心实现（IAM 门控、零拷贝应答、OneWay/E2E 上报、CallbackGate）
+    ├── proxy.cpp               # [Batch 3B/3C 规划] ServiceProxy 核心实现
+    ├── framework.cpp           # [Batch 4A 规划] ServiceFramework 生命周期与对象工厂实现
+    └── application.cpp         # [Batch 4A 规划] Application 状态机与退出事件循环实现
 ```
 
 ### 2.2 对底层模块的 5 处最小增量补齐（均已落地并通过单元测试与 21 进程跨进程验收）
@@ -579,13 +583,21 @@ public:
 ### 5.4 `ServiceSkeleton`、`EventPublisher<T>`、`FieldSkeleton<T>`（`skeleton.h`）
 
 ```cpp
-struct E2EErrorInfo {
-    std::string topic_or_event{};   ///< 发生 E2E 异常的事件/字段主题名
+struct E2EErrorView {
+    std::string_view topic_or_event{};   ///< 发生 E2E 异常的事件/字段/OneWay 主题只读视图（生命周期限于同步回调期）
     std::uint32_t data_id{0U};
     std::uint64_t sequence{0U};
     axon::comm::E2ECheckStatus status{axon::comm::E2ECheckStatus::kOk};
 };
-using E2EErrorCallback = std::function<void(const E2EErrorInfo&)>;
+static_assert(std::is_trivially_copyable_v<E2EErrorView>);
+
+using E2EErrorCallbackFn = void (*)(void* user_data, const E2EErrorView& error);
+struct E2EErrorCallback {
+    E2EErrorCallbackFn fn{nullptr};
+    void* user_data{nullptr};
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return fn != nullptr; }
+};
+static_assert(std::is_trivially_copyable_v<E2EErrorCallback>);
 
 class ServiceSkeleton : private axon::core::NonCopyable {
 public:
@@ -593,6 +605,14 @@ public:
     ServiceSkeleton(ServiceSkeleton&&) noexcept;
     ServiceSkeleton& operator=(ServiceSkeleton&&) noexcept;
     ~ServiceSkeleton() noexcept;
+
+    /// @brief 静态工厂：绑定运行中的 CommRuntime 与 ServiceDiscovery 创建服务骨架（Batch 4A ServiceFramework 直接复用）
+    [[nodiscard]] static axon::core::Result<ServiceSkeleton> Create(
+        axon::comm::CommRuntime& runtime,
+        ServiceDiscovery& discovery,
+        const ServiceInstanceId& id,
+        std::shared_ptr<IServiceAccessController> access_controller = nullptr,
+        const SkeletonOptions& options = {}) noexcept;
 
     /// @brief 注册强类型同步/应答 Method（必须在 OfferService 前注册；Handler 默认在 ThreadPool 执行）
     template <typename Req, typename Resp>
@@ -636,7 +656,7 @@ public:
     /// @brief 幂等下线服务：广播 StopOffer 并保持可再次 Offer 或随后 Stop()；未 Offer 时返回 kNotOffered
     [[nodiscard]] axon::core::Result<ServiceOpStatus> StopOfferService() noexcept;
 
-    /// @brief 运行期调整 Offer 广播周期（毫秒，下限 50ms；未 Offer 返回 kNotOffered，非法值返回 kInvalidArgument）
+    /// @brief 运行期调整 Offer 广播周期（毫秒，下限 50ms；未 Offer 返回 kUnavailable，非法值返回 kInvalidArgument）
     [[nodiscard]] axon::core::Result<void> ResetOfferInterval(
         axon::osal::Milliseconds interval) noexcept;
 
@@ -689,7 +709,7 @@ public:
 
 ```cpp
 using AvailabilityCallback = std::function<void(ServiceAvailability availability,
-                                                const DiscoveredService& info)>;
+                                                const DiscoveredServiceView& info)>;
 using SubscriptionStateCallback = std::function<void(SubscriptionState state)>;
 
 class EventSubscription : private axon::core::NonCopyable {

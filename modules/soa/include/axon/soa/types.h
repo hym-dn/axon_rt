@@ -2,16 +2,17 @@
  * @file types.h
  * @brief `axon::soa` 公共类型定义：服务身份、可用性状态、发现配置、零拷贝视图、诊断与 E2E 状态机。
  *
- * @details 本文件为 Phase 3 Batch 1+2（`ServiceDiscovery` + `E2EStateMachine`）阶段公开类型字典，
- *          按职责分为 4 组：
+ * @details 本文件为 Phase 3 Batch 1+2+3A（`ServiceDiscovery` + `E2EStateMachine` +
+ *          `ServiceSkeleton` 核心）阶段公开类型字典，按职责分为 5 组：
  *          1. **服务身份**：`kAnyInstanceId`、`MakeSoaError`、`ServiceVersion`、
  *             `ServiceInstanceId`；
  *          2. **可用性与发现配置**：`ServiceAvailability`、`DiscoveryConfig`；
  *          3. **零拷贝发现视图与诊断**：`DiscoveredServiceView`、`DiscoveredService`、
  *             `DiscoveryDiagnostics`；
- *          4. **功能安全 E2E 状态机**：`E2ESmState`、`E2ESmConfig`、`E2EStateMachine`。
- * @note `ServiceSkeleton` / `ServiceProxy` / `ServiceFramework` / `Application` 对应配置与状态类型
- *       按“零空壳配置与死字段”红线在后续 Batch 3/4 随实现一并合入。
+ *          4. **功能安全 E2E 状态机**：`E2ESmState`、`E2ESmConfig`、`E2EStateMachine`；
+ *          5. **服务骨架状态与选项**：`ServiceOpStatus`、`SkeletonOptions`。
+ * @note `ServiceProxy` / `Field` / `ServiceFramework` / `Application` 对应配置与状态类型
+ *       按“零空壳配置与死字段”红线在后续 Batch 3B/3C/4A 随实现一并合入。
  */
 
 #pragma once
@@ -320,6 +321,34 @@ private:
     std::uint8_t filled_{0U};                    ///< 当前窗口已填充帧数（`0..cfg_.window_size`）
     std::uint8_t error_count_{0U};               ///< 当前窗口内的异常帧总数（O(1) 增量维护）
     std::uint8_t consecutive_ok_{0U};            ///< 连续正常帧计数（用于 `kInit`/`kInvalid` 晋升）
+};
+
+// =================================================================================================
+// 第 5 组：服务骨架上线操作状态与创建选项（Batch 3A）
+// =================================================================================================
+
+/**
+ * @brief 服务发布/下线操作（`OfferService` / `StopOfferService`）的细粒度业务状态枚举。
+ *
+ * @details 用于区分可忽略的幂等状态错误（无需重试）与不可恢复的底层资源故障（应上报监控）。
+ */
+enum class ServiceOpStatus : std::uint8_t {
+    kOk = 0U,              ///< 操作成功完成
+    kAlreadyOffered = 1U,  ///< 逻辑状态提示：服务已处于上线态，重复 `OfferService`（无需重试）
+    kNotOffered = 2U,      ///< 逻辑状态提示：服务未上线时调用 `StopOfferService`（无需重试）
+    kResourceFailed = 3U,  ///< 底层服务发现槽位满或通道不可用导致操作失败（应上报故障）
+};
+
+/**
+ * @brief `ServiceSkeleton` 服务骨架创建选项。
+ *
+ * @details 显式分离 RPC 端点 QoS 配置与业务 Handler 执行线程模式，默认派发至
+ *          `CommRuntime::ThreadPool` 以防止慢 Handler 阻塞同进程服务发现心跳与 TTL 定时器。
+ */
+struct SkeletonOptions {
+    axon::comm::QosPolicy rpc_qos{};  ///< RPC 端点 QoS（`codec`/`transport_name` 决定服务域契约）
+    axon::comm::DispatchMode handler_dispatch_mode{
+        axon::comm::DispatchMode::kThreadPool};  ///< Handler 派发线程（覆盖 `rpc_qos.dispatch_mode`）
 };
 
 }  // namespace axon::soa

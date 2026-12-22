@@ -2682,6 +2682,106 @@ void TestSoaPrerequisitesAndShm64Readers() {
     }
 }
 
+void TestRpcContextLoanReplyAndCommit() {
+    using namespace axon::comm;
+
+    // 1. 直连模式 RpcContext：SupportsLoanReply() == false，Loan/Commit 返回 kUnavailable
+    {
+        FrameHeader hdr{};
+        bool direct_ok_called = false;
+        RpcContext direct_ctx(
+            hdr, axon::core::ConstByteSpan{},
+            [&direct_ok_called](axon::core::ConstByteSpan) {
+                direct_ok_called = true;
+                return axon::core::Result<void>::Ok();
+            },
+            [](axon::core::ErrorCode) { return axon::core::Result<void>::Ok(); });
+        AXON_EXPECT(!direct_ctx.SupportsLoanReply());
+        auto loan_direct = direct_ctx.LoanReplyBuffer(16U);
+        AXON_EXPECT(!loan_direct.HasValue() &&
+                    loan_direct.Error().code == axon::core::StatusCode::kUnavailable);
+        LoanedBuffer empty_buf{};
+        auto commit_direct = direct_ctx.CommitReply(std::move(empty_buf));
+        AXON_EXPECT(!commit_direct.HasValue() &&
+                    commit_direct.Error().code == axon::core::StatusCode::kUnavailable);
+        AXON_EXPECT(!direct_ctx.HasReplied() && !direct_ok_called);
+    }
+
+    // 2. 通用通道模式：8 KiB 零拷贝应答、防重复提交、非法/带前缀缓冲拒绝且 HasReplied 不误置
+    CommRuntime rt{};
+    AXON_EXPECT(rt.Start().HasValue());
+
+    auto srv_res = rt.CreateRpcServer("loan_reply_svc");
+    auto cli_res = rt.CreateRpcClient();
+    AXON_EXPECT(srv_res.HasValue() && cli_res.HasValue());
+    auto srv = std::move(srv_res.Value());
+    auto cli = std::move(cli_res.Value());
+
+    static constexpr std::size_t kLargeBytes = 8192U;
+    auto reg_large = srv.RegisterMethod("large_loan", [](RpcContext& ctx) {
+        AXON_EXPECT(ctx.SupportsLoanReply());
+        auto too_big = ctx.LoanReplyBuffer(kMaxFramePayloadSize + 1U);
+        AXON_EXPECT(!too_big.HasValue() &&
+                    too_big.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+        auto loan = ctx.LoanReplyBuffer(kLargeBytes);
+        AXON_EXPECT(loan.HasValue() && loan.Value().Size() == kLargeBytes);
+        if (!loan.HasValue()) {
+            return;
+        }
+        auto buf = std::move(loan.Value());
+        for (std::size_t i = 0U; i < kLargeBytes; ++i) {
+            buf.PayloadSpan()[i] = static_cast<std::uint8_t>(i & 0xFFU);
+        }
+        AXON_EXPECT(ctx.CommitReply(std::move(buf)).HasValue());
+        AXON_EXPECT(ctx.HasReplied());
+
+        auto dup_loan = ctx.LoanReplyBuffer(8U);
+        AXON_EXPECT(!dup_loan.HasValue() &&
+                    dup_loan.Error().code == axon::core::StatusCode::kAlreadyExists);
+    });
+    AXON_EXPECT(reg_large.HasValue());
+
+    auto reg_bad = srv.RegisterMethod("bad_commit_fallback", [](RpcContext& ctx) {
+        LoanedBuffer invalid{};
+        auto bad1 = ctx.CommitReply(std::move(invalid));
+        AXON_EXPECT(!bad1.HasValue() &&
+                    bad1.Error().code == axon::core::StatusCode::kInvalidArgument);
+        AXON_EXPECT(!ctx.HasReplied());
+
+        auto loan = ctx.LoanReplyBuffer(32U);
+        AXON_EXPECT(loan.HasValue());
+        if (loan.HasValue()) {
+            auto prefixed = std::move(loan.Value());
+            prefixed.ReservePrefix(12U);
+            auto bad2 = ctx.CommitReply(std::move(prefixed));
+            AXON_EXPECT(!bad2.HasValue() &&
+                        bad2.Error().code == axon::core::StatusCode::kInvalidArgument);
+            AXON_EXPECT(!ctx.HasReplied());
+        }
+
+        auto err_res = ctx.ReplyError(MakeCommError(axon::core::StatusCode::kPermissionDenied));
+        AXON_EXPECT(err_res.HasValue() && ctx.HasReplied());
+    });
+    AXON_EXPECT(reg_bad.HasValue());
+
+    std::vector<std::uint8_t> out(kLargeBytes, 0U);
+    auto r1 = cli.Call("loan_reply_svc", "large_loan", axon::core::ConstByteSpan{},
+                       axon::core::ByteSpan(out.data(), out.size()), axon::osal::Milliseconds(500));
+    AXON_EXPECT(r1.HasValue() && r1.Value() == kLargeBytes && out[0] == 0U && out[255] == 255U &&
+                out[kLargeBytes - 1U] == static_cast<std::uint8_t>((kLargeBytes - 1U) & 0xFFU));
+
+    std::array<std::uint8_t, 16U> small_out{};
+    auto r2 = cli.Call("loan_reply_svc", "bad_commit_fallback", axon::core::ConstByteSpan{},
+                       axon::core::ByteSpan(small_out.data(), small_out.size()),
+                       axon::osal::Milliseconds(500));
+    AXON_EXPECT(!r2.HasValue() && r2.Error().code == axon::core::StatusCode::kPermissionDenied);
+
+    cli.Stop();
+    srv.Stop();
+    rt.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2706,6 +2806,7 @@ int main() {
     TestWarningsMultiRuntimeClientIdAndMonitorDrain();
     TestRuntimeStopFromAllCallbackThreadsAndWarnings();
     TestSoaPrerequisitesAndShm64Readers();
+    TestRpcContextLoanReplyAndCommit();
 
     if (g_failures == 0) {
         std::printf("[PASS] axon_comm_test all checks passed.\n");

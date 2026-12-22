@@ -3,7 +3,10 @@
 #include <axon/osal/clock.h>
 #include <axon/osal/sync.h>
 #include <axon/osal/thread.h>
+#include <axon/serde/reflect.h>
+#include <axon/soa/access_control.h>
 #include <axon/soa/service_discovery.h>
+#include <axon/soa/skeleton.h>
 #include <axon/soa/types.h>
 
 #include "routing.h"
@@ -18,6 +21,7 @@
 #include <limits>
 #include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1701,6 +1705,1121 @@ void TestHotPathZeroHeapAllocationsAndDrainingBudget() {
     runtime.Stop();
 }
 
+struct SkeletonAddReq {
+    std::int32_t lhs{0};
+    std::int32_t rhs{0};
+    AXON_SERDE_FIELDS(lhs, rhs)
+};
+
+struct SkeletonAddResp {
+    std::int32_t sum{0};
+    AXON_SERDE_FIELDS(sum)
+};
+
+struct SkeletonAuthReq {
+    std::uint32_t token{0U};
+    AXON_SERDE_FIELDS(token)
+};
+
+struct SkeletonPing {
+    std::uint32_t seq{0U};
+    std::uint32_t value{0U};
+    AXON_SERDE_FIELDS(seq, value)
+};
+
+class MockAccessController final : public axon::soa::IServiceAccessController {
+public:
+    bool IsAuthMethod(std::string_view method_name) const noexcept override {
+        return method_name == "login";
+    }
+
+    axon::soa::AuthDecision Authorize(const axon::soa::AccessRequest& req) noexcept override {
+        last_peer_id.store(req.peer_id, std::memory_order_relaxed);
+        last_request_id.store(req.request_id, std::memory_order_relaxed);
+        if (force_expired_peer.load(std::memory_order_relaxed) == req.peer_id) {
+            return axon::soa::AuthDecision::kTokenExpired;
+        }
+        if (deny_perm_peer.load(std::memory_order_relaxed) == req.peer_id) {
+            return axon::soa::AuthDecision::kNoPermission;
+        }
+        if (authorized_peer.load(std::memory_order_acquire) == req.peer_id && req.peer_id != 0U) {
+            return axon::soa::AuthDecision::kAllow;
+        }
+        return axon::soa::AuthDecision::kIllegalToken;
+    }
+
+    void BindPeer(std::uint64_t peer_id) noexcept {
+        authorized_peer.store(peer_id, std::memory_order_release);
+    }
+
+    std::atomic<std::uint64_t> authorized_peer{0U};
+    std::atomic<std::uint64_t> force_expired_peer{0U};
+    std::atomic<std::uint64_t> deny_perm_peer{0U};
+    std::atomic<std::uint64_t> last_peer_id{0U};
+    std::atomic<std::uint64_t> last_request_id{0U};
+};
+
+void TestSkeletonLifecycleMethodsAndThreadPoolDispatch() {
+    using namespace axon::soa;
+
+    // 1. 空骨架句柄防御行为
+    ServiceSkeleton empty{};
+    AXON_EXPECT(!empty.IsOffered());
+    AXON_EXPECT(empty.Id().service_name.empty());
+    auto empty_offer = empty.OfferService();
+    AXON_EXPECT(!empty_offer.HasValue() &&
+                empty_offer.Error().code == axon::core::StatusCode::kUnavailable);
+    auto empty_stop_offer = empty.StopOfferService();
+    AXON_EXPECT(!empty_stop_offer.HasValue() &&
+                empty_stop_offer.Error().code == axon::core::StatusCode::kUnavailable);
+    auto empty_reset = empty.ResetOfferInterval(axon::osal::Milliseconds(100));
+    AXON_EXPECT(!empty_reset.HasValue() &&
+                empty_reset.Error().code == axon::core::StatusCode::kUnavailable);
+    empty.Stop();
+
+    axon::comm::CommRuntime runtime{};
+    ServiceDiscovery sd{};
+    const ServiceInstanceId svc_id{"BrakeCtrlSvc", 2U, {1U, 3U}};
+
+    // 2. 未启动 runtime/sd 时 Create 返回 kUnavailable
+    auto uninit_res = ServiceSkeleton::Create(runtime, sd, svc_id);
+    AXON_EXPECT(!uninit_res.HasValue() &&
+                uninit_res.Error().code == axon::core::StatusCode::kUnavailable);
+
+    axon::comm::CommConfig comm_cfg{};
+    comm_cfg.io.worker_threads = 2U;
+    AXON_EXPECT(runtime.Start(comm_cfg).HasValue());
+
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    sd_cfg.max_local_offers = 1U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    // 非法身份与非法传输名被拒绝
+    AXON_EXPECT(!ServiceSkeleton::Create(runtime, sd, ServiceInstanceId{"__bad", 1U, {1U, 0U}})
+                     .HasValue());
+    SkeletonOptions bad_opt{};
+    bad_opt.rpc_qos.transport_name = "bad/transport";
+    AXON_EXPECT(!ServiceSkeleton::Create(runtime, sd, svc_id, nullptr, bad_opt).HasValue());
+
+    auto skel_res = ServiceSkeleton::Create(runtime, sd, svc_id);
+    AXON_EXPECT(skel_res.HasValue());
+    ServiceSkeleton skel = std::move(skel_res.Value());
+    AXON_EXPECT(skel.Id() == svc_id);
+    AXON_EXPECT(!skel.IsOffered());
+
+    // 非法方法名与空回调拦截
+    const auto bad_m_res = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "__get_speed", [](const CallContext&, const SkeletonAddReq&) {
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{0});
+        });
+    AXON_EXPECT(!bad_m_res.HasValue());
+    AXON_EXPECT(!skel.RegisterRawMethod("raw_empty", nullptr).HasValue());
+    AXON_EXPECT(!skel.RegisterOneWayMethod<SkeletonPing>("ow_empty", nullptr).HasValue());
+
+    std::atomic<std::uint64_t> captured_peer{0U};
+    std::atomic<std::uint64_t> captured_req_id{0U};
+    std::atomic<bool> ctx_meta_ok{false};
+
+    auto reg_add = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "add", [&](const CallContext& ctx, const SkeletonAddReq& req) {
+            captured_peer.store(ctx.peer_id, std::memory_order_relaxed);
+            captured_req_id.store(ctx.request_id, std::memory_order_relaxed);
+            const bool ok = (ctx.service_name == "BrakeCtrlSvc" && ctx.instance_id == 2U &&
+                             ctx.version == ServiceVersion{1U, 3U} && ctx.method_name == "add");
+            ctx_meta_ok.store(ok, std::memory_order_relaxed);
+            if (req.lhs < 0) {
+                return axon::core::Result<SkeletonAddResp>::Err(
+                    MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+            }
+            if (req.rhs < 0) {
+                throw std::runtime_error("unexpected handler exception");
+            }
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_add.HasValue());
+    // 重复注册返回 kAlreadyExists
+    auto dup_add = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "add", [](const CallContext&, const SkeletonAddReq&) {
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{0});
+        });
+    AXON_EXPECT(!dup_add.HasValue() &&
+                dup_add.Error().code == axon::core::StatusCode::kAlreadyExists);
+
+    // Raw Method（正常与抛异常隔离）
+    AXON_EXPECT(skel.RegisterRawMethod("raw_echo", [](axon::comm::RpcContext& ctx) {
+                        if (ctx.RequestPayload().Empty()) {
+                            throw std::runtime_error("raw boom");
+                        }
+                        AXON_EXPECT(ctx.Reply(ctx.RequestPayload()).HasValue());
+                    })
+                    .HasValue());
+
+    // 慢 Handler 验证默认 ThreadPool 派发不阻塞 EventLoop 上的 SD
+    axon::osal::Mutex slow_mtx{};
+    axon::osal::ConditionVariable slow_cv{};
+    bool slow_entered = false;
+    bool slow_release = false;
+    const auto reg_slow = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "slow_op", [&](const CallContext&, const SkeletonAddReq& req) {
+            {
+                axon::osal::UniqueLock lock(slow_mtx);
+                slow_entered = true;
+                slow_cv.NotifyAll();
+                slow_cv.Wait(lock, [&slow_release]() noexcept { return slow_release; });
+            }
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_slow.HasValue());
+
+    // OneWay Method
+    std::atomic<std::uint32_t> oneway_sum{0U};
+    std::atomic<std::uint32_t> oneway_count{0U};
+    AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                        "fire_ping",
+                        [&](const SkeletonPing& p) {
+                            oneway_sum.fetch_add(p.value, std::memory_order_relaxed);
+                            oneway_count.fetch_add(1U, std::memory_order_release);
+                        })
+                    .HasValue());
+
+    detail::RouteStackBuf rpc_buf{};
+    const std::string rpc_svc(detail::FormatRpcServiceName(svc_id, rpc_buf));
+    detail::RouteStackBuf ow_buf{};
+    const std::string ow_topic(detail::FormatOneWayTopic(svc_id, "fire_ping", ow_buf));
+
+    auto cli_res = runtime.CreateRpcClient();
+    auto ow_pub_res = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic);
+    AXON_EXPECT(cli_res.HasValue() && ow_pub_res.HasValue());
+    auto cli = std::move(cli_res.Value());
+    auto ow_pub = std::move(ow_pub_res.Value());
+
+    // 未 Offer 前：StopOffer 返回 kNotOffered，RPC 返回 kUnavailable，OneWay 丢弃
+    auto not_off = skel.StopOfferService();
+    AXON_EXPECT(not_off.HasValue() && not_off.Value() == ServiceOpStatus::kNotOffered);
+    auto pre_rpc = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!pre_rpc.HasValue() &&
+                pre_rpc.Error().code == axon::core::StatusCode::kUnavailable);
+    AXON_EXPECT(ow_pub.Publish(SkeletonPing{1U, 77U}).HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(25));
+    AXON_EXPECT(oneway_count.load(std::memory_order_acquire) == 0U);
+
+    // 上线后：重复 Offer 返回 kAlreadyOffered，上线后再注册方法返回 kInvalidArgument
+    auto off1 = skel.OfferService();
+    AXON_EXPECT(off1.HasValue() && off1.Value() == ServiceOpStatus::kOk);
+    AXON_EXPECT(skel.IsOffered());
+    auto off2 = skel.OfferService();
+    AXON_EXPECT(off2.HasValue() && off2.Value() == ServiceOpStatus::kAlreadyOffered);
+    AXON_EXPECT(!skel.RegisterRawMethod("late_method", [](axon::comm::RpcContext&) {}).HasValue());
+
+    // SD 槽位已满（max_local_offers=1）时，第二个骨架 Offer 返回 ServiceOpStatus::kResourceFailed
+    auto skel2_res =
+        ServiceSkeleton::Create(runtime, sd, ServiceInstanceId{"OverflowSvc", 1U, {1U, 0U}});
+    AXON_EXPECT(skel2_res.HasValue());
+    auto overflow_offer = skel2_res.Value().OfferService();
+    AXON_EXPECT(overflow_offer.HasValue() &&
+                overflow_offer.Value() == ServiceOpStatus::kResourceFailed);
+    skel2_res.Value().Stop();
+
+    // 正常 Typed RPC + 业务错误透传 + 异常隔离 + Raw Method + OneWay
+    auto ok_rpc = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{19, 23}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(ok_rpc.HasValue() && ok_rpc.Value().sum == 42);
+    AXON_EXPECT(captured_peer.load(std::memory_order_relaxed) != 0U);
+    AXON_EXPECT(captured_req_id.load(std::memory_order_relaxed) != 0U);
+    AXON_EXPECT(ctx_meta_ok.load(std::memory_order_relaxed));
+
+    auto biz_err = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{-1, 5}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!biz_err.HasValue() &&
+                biz_err.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    auto exc_err = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{1, -5}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!exc_err.HasValue() &&
+                exc_err.Error().code == axon::core::StatusCode::kInternalError);
+
+    const std::array<std::uint8_t, 4U> raw_in{0x11U, 0x22U, 0x33U, 0x44U};
+    std::array<std::uint8_t, 8U> raw_out{};
+    auto raw_ok = cli.Call(rpc_svc, "raw_echo", axon::core::ConstByteSpan(raw_in.data(), 4U),
+                           axon::core::ByteSpan(raw_out.data(), raw_out.size()),
+                           axon::osal::Milliseconds(500));
+    AXON_EXPECT(raw_ok.HasValue() && raw_ok.Value() == 4U && raw_out[0] == 0x11U &&
+                raw_out[3] == 0x44U);
+    auto raw_exc = cli.Call(rpc_svc, "raw_echo", axon::core::ConstByteSpan{},
+                            axon::core::ByteSpan(raw_out.data(), raw_out.size()),
+                            axon::osal::Milliseconds(500));
+    AXON_EXPECT(!raw_exc.HasValue() &&
+                raw_exc.Error().code == axon::core::StatusCode::kInternalError);
+
+    AXON_EXPECT(ow_pub.Publish(SkeletonPing{2U, 99U}).HasValue());
+    for (std::uint32_t i = 0U; i < 50U && oneway_count.load(std::memory_order_acquire) == 0U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(oneway_count.load(std::memory_order_acquire) == 1U &&
+                oneway_sum.load(std::memory_order_relaxed) == 99U);
+
+    // 慢 Handler 在 ThreadPool 阻塞期间，EventLoop 上的 ServiceDiscovery 仍可毫秒级发现服务
+    std::atomic<bool> slow_done{false};
+    const auto slow_async = cli.TypedAsyncCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "slow_op", SkeletonAddReq{3, 4}, axon::osal::Milliseconds(1000),
+        [&slow_done](axon::core::Result<SkeletonAddResp> r) {
+            if (r.HasValue() && r.Value().sum == 7) {
+                slow_done.store(true, std::memory_order_release);
+            }
+        });
+    AXON_EXPECT(slow_async.HasValue());
+    {
+        axon::osal::UniqueLock lock(slow_mtx);
+        AXON_EXPECT(slow_cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                    [&slow_entered]() noexcept { return slow_entered; }));
+    }
+
+    std::atomic<bool> found_while_slow{false};
+    auto find_cb = [&](ServiceAvailability avail, const DiscoveredServiceView& info) {
+        if (avail == ServiceAvailability::kAvailable && info.service_name == "BrakeCtrlSvc") {
+            found_while_slow.store(true, std::memory_order_release);
+        }
+    };
+    ServiceFilter flt{};
+    flt.service_name = "BrakeCtrlSvc";
+    flt.instance_id = 2U;
+    auto fh = sd.StartFindService(flt, WrapFindCallback(find_cb));
+    AXON_EXPECT(fh.HasValue());
+    for (std::uint32_t i = 0U; i < 40U && !found_while_slow.load(std::memory_order_acquire); ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(found_while_slow.load(std::memory_order_acquire));
+    AXON_EXPECT(sd.StopFindService(fh.Value()).HasValue());
+
+    {
+        axon::osal::LockGuard lock(slow_mtx);
+        slow_release = true;
+    }
+    slow_cv.NotifyAll();
+    for (std::uint32_t i = 0U; i < 50U && !slow_done.load(std::memory_order_acquire); ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(slow_done.load(std::memory_order_acquire));
+
+    // ResetOfferInterval 边界与正常调整
+    AXON_EXPECT(!skel.ResetOfferInterval(axon::osal::Milliseconds(10)).HasValue());
+    AXON_EXPECT(skel.ResetOfferInterval(axon::osal::Milliseconds(120)).HasValue());
+
+    // StopOfferService 下线后拒绝 RPC，重新 Offer 后恢复
+    auto stop_off = skel.StopOfferService();
+    AXON_EXPECT(stop_off.HasValue() && stop_off.Value() == ServiceOpStatus::kOk);
+    AXON_EXPECT(!skel.IsOffered());
+    auto mid_rpc = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{1, 1}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!mid_rpc.HasValue() &&
+                mid_rpc.Error().code == axon::core::StatusCode::kUnavailable);
+    AXON_EXPECT(skel.OfferService().HasValue());
+    auto after_reoffer = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "add", SkeletonAddReq{10, 20}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(after_reoffer.HasValue() && after_reoffer.Value().sum == 30);
+
+    skel.Stop();
+    cli.Stop();
+    ow_pub.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestSkeletonAccessControlAuthFlow() {
+    using namespace axon::soa;
+
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start().HasValue());
+    ServiceDiscovery sd{};
+    AXON_EXPECT(sd.Start(runtime).HasValue());
+
+    auto acl = std::make_shared<MockAccessController>();
+    const ServiceInstanceId svc_id{"AuthProtectedSvc", 1U, {1U, 0U}};
+    auto skel_res = ServiceSkeleton::Create(runtime, sd, svc_id, acl);
+    AXON_EXPECT(skel_res.HasValue());
+    ServiceSkeleton skel = std::move(skel_res.Value());
+
+    std::atomic<std::uint32_t> secret_calls{0U};
+    std::atomic<std::uint32_t> raw_calls{0U};
+
+    const auto reg_login = skel.RegisterMethod<SkeletonAuthReq, SkeletonAddResp>(
+        "login", [acl](const CallContext& ctx, const SkeletonAuthReq& req) {
+            if (req.token != 0xA5A5U) {
+                return axon::core::Result<SkeletonAddResp>::Err(
+                    MakeSoaError(axon::core::StatusCode::kUnauthorized));
+            }
+            acl->BindPeer(ctx.peer_id);
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{1});
+        });
+    AXON_EXPECT(reg_login.HasValue());
+    const auto reg_secret = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "secret", [&secret_calls](const CallContext&, const SkeletonAddReq& req) {
+            secret_calls.fetch_add(1U, std::memory_order_relaxed);
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_secret.HasValue());
+    AXON_EXPECT(skel.RegisterRawMethod("raw_secret", [&raw_calls](axon::comm::RpcContext& ctx) {
+                        raw_calls.fetch_add(1U, std::memory_order_relaxed);
+                        AXON_EXPECT(ctx.Reply(ctx.RequestPayload()).HasValue());
+                    })
+                    .HasValue());
+    AXON_EXPECT(skel.OfferService().HasValue());
+
+    detail::RouteStackBuf rpc_buf{};
+    const std::string rpc_svc(detail::FormatRpcServiceName(svc_id, rpc_buf));
+
+    auto cli1_res = runtime.CreateRpcClient();
+    auto cli2_res = runtime.CreateRpcClient();
+    AXON_EXPECT(cli1_res.HasValue() && cli2_res.HasValue());
+    auto cli1 = std::move(cli1_res.Value());
+    auto cli2 = std::move(cli2_res.Value());
+
+    // 1. 未认证调用 secret -> kIllegalToken -> 短路返回 kUnauthorized（401），业务 Handler 0 执行
+    auto r_illegal = cli1.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "secret", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!r_illegal.HasValue() &&
+                r_illegal.Error().code == axon::core::StatusCode::kUnauthorized);
+    AXON_EXPECT(secret_calls.load(std::memory_order_relaxed) == 0U);
+    const std::uint64_t cli1_peer = acl->last_peer_id.load(std::memory_order_relaxed);
+    AXON_EXPECT(cli1_peer != 0U);
+
+    // 2. 令牌过期 -> kTokenExpired -> 短路返回 kUnauthorized（401）
+    acl->force_expired_peer.store(cli1_peer, std::memory_order_relaxed);
+    auto r_expired = cli1.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "secret", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!r_expired.HasValue() &&
+                r_expired.Error().code == axon::core::StatusCode::kUnauthorized);
+    AXON_EXPECT(secret_calls.load(std::memory_order_relaxed) == 0U);
+    acl->force_expired_peer.store(0U, std::memory_order_relaxed);
+
+    // 3. 无权限 -> kNoPermission -> 短路返回 kPermissionDenied（403）
+    acl->deny_perm_peer.store(cli1_peer, std::memory_order_relaxed);
+    auto r_denied = cli1.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "secret", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!r_denied.HasValue() &&
+                r_denied.Error().code == axon::core::StatusCode::kPermissionDenied);
+    AXON_EXPECT(secret_calls.load(std::memory_order_relaxed) == 0U);
+    acl->deny_perm_peer.store(0U, std::memory_order_relaxed);
+
+    // 4. 认证方法 login 跳过前置 Authorize 并按 peer_id 绑定会话
+    auto r_login = cli1.TypedCall<SkeletonAuthReq, SkeletonAddResp>(
+        rpc_svc, "login", SkeletonAuthReq{0xA5A5U}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(r_login.HasValue() && r_login.Value().sum == 1);
+
+    // 5. 认证后的 cli1 调用 secret 与 raw_secret 均放行；未认证的 cli2 仍被 401 拒绝
+    auto r_ok = cli1.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "secret", SkeletonAddReq{7, 8}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(r_ok.HasValue() && r_ok.Value().sum == 15);
+    AXON_EXPECT(secret_calls.load(std::memory_order_relaxed) == 1U);
+
+    const std::uint8_t byte_in = 0x5AU;
+    std::uint8_t byte_out = 0U;
+    auto r_raw_ok = cli1.Call(rpc_svc, "raw_secret", axon::core::ConstByteSpan(&byte_in, 1U),
+                              axon::core::ByteSpan(&byte_out, 1U), axon::osal::Milliseconds(500));
+    AXON_EXPECT(r_raw_ok.HasValue() && r_raw_ok.Value() == 1U && byte_out == 0x5AU);
+    AXON_EXPECT(raw_calls.load(std::memory_order_relaxed) == 1U);
+
+    auto r_cli2 = cli2.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "secret", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!r_cli2.HasValue() && r_cli2.Error().code == axon::core::StatusCode::kUnauthorized);
+    AXON_EXPECT(secret_calls.load(std::memory_order_relaxed) == 1U);
+
+    skel.Stop();
+    cli1.Stop();
+    cli2.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestSkeletonOneWayE2EAndStopDrain() {
+    using namespace axon::soa;
+
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start().HasValue());
+    ServiceDiscovery sd{};
+    AXON_EXPECT(sd.Start(runtime).HasValue());
+
+    const ServiceInstanceId svc_id{"SafetyBrakeSvc", 1U, {1U, 0U}};
+    auto skel_res = ServiceSkeleton::Create(runtime, sd, svc_id);
+    AXON_EXPECT(skel_res.HasValue());
+    ServiceSkeleton skel = std::move(skel_res.Value());
+
+    // 1. OneWay 入站 E2E 正常与异常上报
+    axon::comm::QosPolicy e2e_qos{};
+    e2e_qos.e2e.enabled = true;
+    e2e_qos.e2e.data_id = 0x4242U;
+    e2e_qos.e2e.max_delta_counter = 1U;
+
+    std::atomic<std::uint32_t> good_count{0U};
+    std::atomic<std::uint32_t> err_count{0U};
+    std::atomic<std::uint32_t> err_data_id{0U};
+    std::atomic<std::uint8_t> err_status{0U};
+    std::atomic<bool> err_topic_ok{false};
+
+    struct E2ECapture {
+        std::atomic<std::uint32_t>* count{nullptr};
+        std::atomic<std::uint32_t>* data_id{nullptr};
+        std::atomic<std::uint8_t>* status{nullptr};
+        std::atomic<bool>* topic_ok{nullptr};
+        std::string expected_topic{};
+    };
+
+    detail::RouteStackBuf ow_buf{};
+    const std::string ow_topic(detail::FormatOneWayTopic(svc_id, "brake_cmd", ow_buf));
+
+    E2ECapture cap{&err_count, &err_data_id, &err_status, &err_topic_ok, ow_topic};
+    E2EErrorCallback e2e_cb{};
+    e2e_cb.fn = [](void* ud, const E2EErrorView& view) {
+        auto* c = static_cast<E2ECapture*>(ud);
+        c->data_id->store(view.data_id, std::memory_order_relaxed);
+        c->status->store(static_cast<std::uint8_t>(view.status), std::memory_order_relaxed);
+        c->topic_ok->store(view.topic_or_event == c->expected_topic, std::memory_order_relaxed);
+        c->count->fetch_add(1U, std::memory_order_release);
+    };
+    e2e_cb.user_data = &cap;
+    skel.SetE2EErrorHandler(e2e_cb);
+
+    AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                        "brake_cmd",
+                        [&good_count](const SkeletonPing&) {
+                            good_count.fetch_add(1U, std::memory_order_release);
+                        },
+                        e2e_qos)
+                    .HasValue());
+
+    // 2. 外部 Stop() 同步排空在途 Handler，及回调内自重入 Stop() 不死锁
+    axon::osal::Mutex gate_mtx{};
+    axon::osal::ConditionVariable gate_cv{};
+    bool handler_entered = false;
+    bool release_handler = false;
+    std::atomic<bool> handler_finished{false};
+
+    const auto reg_block = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "blocking_drain", [&](const CallContext&, const SkeletonAddReq& req) {
+            {
+                axon::osal::UniqueLock lock(gate_mtx);
+                handler_entered = true;
+                gate_cv.NotifyAll();
+                gate_cv.Wait(lock, [&release_handler]() noexcept { return release_handler; });
+            }
+            handler_finished.store(true, std::memory_order_release);
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_block.HasValue());
+    AXON_EXPECT(skel.OfferService().HasValue());
+
+    auto valid_pub = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic, e2e_qos);
+    axon::comm::QosPolicy bad_e2e_qos{};
+    bad_e2e_qos.e2e.enabled = true;
+    bad_e2e_qos.e2e.data_id = 0x9999U;  // 错误 DataID 触发 E2E kError
+    auto bad_pub = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic, bad_e2e_qos);
+    AXON_EXPECT(valid_pub.HasValue() && bad_pub.HasValue());
+
+    AXON_EXPECT(valid_pub.Value().Publish(SkeletonPing{1U, 10U}).HasValue());
+    for (std::uint32_t i = 0U; i < 40U && good_count.load(std::memory_order_acquire) == 0U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(good_count.load(std::memory_order_acquire) == 1U);
+    AXON_EXPECT(err_count.load(std::memory_order_acquire) == 0U);
+
+    AXON_EXPECT(bad_pub.Value().Publish(SkeletonPing{2U, 20U}).HasValue());
+    for (std::uint32_t i = 0U; i < 40U && err_count.load(std::memory_order_acquire) == 0U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(err_count.load(std::memory_order_acquire) == 1U);
+    AXON_EXPECT(good_count.load(std::memory_order_acquire) == 1U);
+    AXON_EXPECT(err_data_id.load(std::memory_order_relaxed) == 0x4242U);
+    AXON_EXPECT(err_status.load(std::memory_order_relaxed) ==
+                static_cast<std::uint8_t>(axon::comm::E2ECheckStatus::kError));
+    AXON_EXPECT(err_topic_ok.load(std::memory_order_relaxed));
+
+    // 外部 Stop() 必须等待在途 blocking_drain Handler 完成才返回
+    detail::RouteStackBuf rpc_buf{};
+    const std::string rpc_svc(detail::FormatRpcServiceName(svc_id, rpc_buf));
+    auto cli = runtime.CreateRpcClient().Value();
+    const auto async_blk = cli.TypedAsyncCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, "blocking_drain", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(1000),
+        [](axon::core::Result<SkeletonAddResp>) {});
+    AXON_EXPECT(async_blk.HasValue());
+    {
+        axon::osal::UniqueLock lock(gate_mtx);
+        AXON_EXPECT(gate_cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                    [&handler_entered]() noexcept { return handler_entered; }));
+    }
+
+    std::atomic<bool> stop_returned{false};
+    axon::osal::Thread stopper{};
+    axon::osal::ThreadConfig tcfg{};
+    tcfg.name = "skel_stop";
+    AXON_EXPECT(stopper
+                    .Start(tcfg,
+                           [&skel, &stop_returned]() noexcept {
+                               skel.Stop();
+                               stop_returned.store(true, std::memory_order_release);
+                           })
+                    .HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(30));
+    AXON_EXPECT(!stop_returned.load(std::memory_order_acquire));
+
+    {
+        axon::osal::LockGuard lock(gate_mtx);
+        release_handler = true;
+    }
+    gate_cv.NotifyAll();
+    stopper.Join();
+    AXON_EXPECT(stop_returned.load(std::memory_order_acquire));
+    AXON_EXPECT(handler_finished.load(std::memory_order_acquire));
+
+    // 3. 回调内自重入调用 Stop() 不死锁
+    const ServiceInstanceId self_id{"SelfStopSvc", 1U, {1U, 0U}};
+    auto self_skel_res = ServiceSkeleton::Create(runtime, sd, self_id);
+    AXON_EXPECT(self_skel_res.HasValue());
+    ServiceSkeleton self_skel = std::move(self_skel_res.Value());
+    std::atomic<bool> self_stopped{false};
+    const auto reg_self = self_skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "suicide", [&self_skel, &self_stopped](const CallContext&, const SkeletonAddReq&) {
+            self_skel.Stop();
+            self_stopped.store(true, std::memory_order_release);
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{9});
+        });
+    AXON_EXPECT(reg_self.HasValue());
+    AXON_EXPECT(self_skel.OfferService().HasValue());
+    detail::RouteStackBuf self_buf{};
+    const std::string self_rpc_svc(detail::FormatRpcServiceName(self_id, self_buf));
+    auto r_self = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        self_rpc_svc, "suicide", SkeletonAddReq{1, 1}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(r_self.HasValue() && r_self.Value().sum == 9);
+    AXON_EXPECT(self_stopped.load(std::memory_order_acquire));
+    AXON_EXPECT(!self_skel.IsOffered());
+
+    cli.Stop();
+    valid_pub.Value().Stop();
+    bad_pub.Value().Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestSkeletonHotPathZeroHeapGuard() {
+    using namespace axon::soa;
+
+    // 所有服务名/方法名/OneWay 名均 > 32B，彻底绕过全平台 SSO
+    const std::string long_svc = "LongZeroHeapAutomotiveSkeletonService_1234567890";
+    const std::string long_method = "LongZeroHeapComputeTorqueMethod_1234567890";
+    const std::string long_oneway = "LongZeroHeapBrakeAlertOneWay_1234567890";
+    AXON_EXPECT(long_svc.size() > 32U && long_method.size() > 32U && long_oneway.size() > 32U);
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 5000U;
+    sd_cfg.offer_ttl_ms = 20000U;
+    sd_cfg.ttl_check_interval_ms = 5000U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    auto acl = std::make_shared<MockAccessController>();
+    const ServiceInstanceId svc_id{long_svc, 1U, {1U, 0U}};
+    SkeletonOptions opt{};
+    opt.handler_dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto skel_res = ServiceSkeleton::Create(runtime, sd, svc_id, acl, opt);
+    AXON_EXPECT(skel_res.HasValue());
+    ServiceSkeleton skel = std::move(skel_res.Value());
+
+    const auto reg_long = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        long_method, [](const CallContext&, const SkeletonAddReq& req) {
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_long.HasValue());
+
+    axon::comm::QosPolicy e2e_qos{};
+    e2e_qos.e2e.enabled = true;
+    e2e_qos.e2e.data_id = 0x7777U;
+    e2e_qos.e2e.max_delta_counter = 1U;
+    std::atomic<std::uint32_t> ow_ok_cnt{0U};
+    std::atomic<std::uint32_t> ow_err_cnt{0U};
+    E2EErrorCallback e2e_cb{
+        [](void* ud, const E2EErrorView&) {
+            static_cast<std::atomic<std::uint32_t>*>(ud)->fetch_add(1U, std::memory_order_release);
+        },
+        &ow_err_cnt};
+    skel.SetE2EErrorHandler(e2e_cb);
+    AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                        long_oneway,
+                        [&ow_ok_cnt](const SkeletonPing&) {
+                            ow_ok_cnt.fetch_add(1U, std::memory_order_release);
+                        },
+                        e2e_qos)
+                    .HasValue());
+    AXON_EXPECT(skel.OfferService().HasValue());
+
+    detail::RouteStackBuf rpc_buf{};
+    const std::string rpc_svc(detail::FormatRpcServiceName(svc_id, rpc_buf));
+    detail::RouteStackBuf ow_buf{};
+    const std::string ow_topic(detail::FormatOneWayTopic(svc_id, long_oneway, ow_buf));
+
+    auto cli = runtime.CreateRpcClient().Value();
+    auto ok_pub = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic, e2e_qos).Value();
+    axon::comm::QosPolicy bad_qos = e2e_qos;
+    bad_qos.e2e.data_id = 0x8888U;
+    auto bad_pub = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic, bad_qos).Value();
+
+    // 预热一次（完成首次探测与 peer_id 获取）
+    auto warm = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, long_method, SkeletonAddReq{1, 2}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(!warm.HasValue() && warm.Error().code == axon::core::StatusCode::kUnauthorized);
+    const std::uint64_t peer_id = acl->last_peer_id.load(std::memory_order_relaxed);
+    AXON_EXPECT(peer_id != 0U);
+    acl->BindPeer(peer_id);
+    auto warm_ok = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+        rpc_svc, long_method, SkeletonAddReq{2, 3}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(warm_ok.HasValue() && warm_ok.Value().sum == 5);
+    AXON_EXPECT(ok_pub.Publish(SkeletonPing{1U, 1U}).HasValue());
+    for (std::uint32_t i = 0U; i < 40U && ow_ok_cnt.load(std::memory_order_acquire) == 0U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+
+    // 开启全局 operator new 零堆守卫：覆盖正常 RPC、401/403 短路、OneWay 正常与 E2E 异常上报
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+
+    for (std::uint32_t i = 0U; i < 10U; ++i) {
+        auto r = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+            rpc_svc, long_method, SkeletonAddReq{static_cast<std::int32_t>(i), 10},
+            axon::osal::Milliseconds(500));
+        AXON_EXPECT(r.HasValue() && r.Value().sum == static_cast<std::int32_t>(i) + 10);
+    }
+
+    acl->deny_perm_peer.store(peer_id, std::memory_order_relaxed);
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+        auto r = cli.TypedCall<SkeletonAddReq, SkeletonAddResp>(
+            rpc_svc, long_method, SkeletonAddReq{1, 1}, axon::osal::Milliseconds(500));
+        AXON_EXPECT(!r.HasValue() && r.Error().code == axon::core::StatusCode::kPermissionDenied);
+    }
+    acl->deny_perm_peer.store(0U, std::memory_order_relaxed);
+
+    const std::uint32_t target_ok = ow_ok_cnt.load(std::memory_order_acquire) + 5U;
+    const std::uint32_t target_err = ow_err_cnt.load(std::memory_order_acquire) + 5U;
+    for (std::uint32_t i = 0U; i < 5U; ++i) {
+        AXON_EXPECT(ok_pub.Publish(SkeletonPing{i + 10U, i}).HasValue());
+        AXON_EXPECT(bad_pub.Publish(SkeletonPing{i + 20U, i}).HasValue());
+    }
+    for (std::uint32_t i = 0U;
+         i < 80U && (ow_ok_cnt.load(std::memory_order_acquire) < target_ok ||
+                     ow_err_cnt.load(std::memory_order_acquire) < target_err);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+
+    g_track_global_allocs.store(false, std::memory_order_release);
+    const std::uint64_t hot_allocs = g_global_alloc_count.load(std::memory_order_acquire);
+    AXON_EXPECT(ow_ok_cnt.load(std::memory_order_acquire) >= target_ok);
+    AXON_EXPECT(ow_err_cnt.load(std::memory_order_acquire) >= target_err);
+    AXON_EXPECT(hot_allocs == 0U);
+
+    skel.Stop();
+    cli.Stop();
+    ok_pub.Stop();
+    bad_pub.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+struct LargeZeroHeapResp {
+    std::uint32_t tag{0U};
+    std::array<std::uint8_t, 8192U> payload{};
+    AXON_SERDE_FIELDS(tag, payload)
+};
+
+void TestSkeletonLargePayloadZeroHeapAndEdgeCases() {
+    using namespace axon::soa;
+
+    // 1. >4KB 大载荷两阶段零拷贝（LoanReplyBuffer -> CommitReply）全尺寸零堆守卫 + SomeIp
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+    AXON_EXPECT(runtime.AddTransport("domain_b", axon::comm::TransportKind::kInProc).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 5000U;
+    sd_cfg.offer_ttl_ms = 20000U;
+    sd_cfg.ttl_check_interval_ms = 5000U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    const ServiceInstanceId svc_id{"SomeIpLargeFrameService_12345678901234567890", 1U, {1U, 0U}};
+    SkeletonOptions opt{};
+    opt.rpc_qos.codec = axon::serde::CodecConfig::SomeIp();
+    opt.handler_dispatch_mode = axon::comm::DispatchMode::kThreadPool;
+    auto skel_res = ServiceSkeleton::Create(runtime, sd, svc_id, nullptr, opt);
+    AXON_EXPECT(skel_res.HasValue());
+    ServiceSkeleton skel = std::move(skel_res.Value());
+
+    const auto reg_big = skel.RegisterMethod<SkeletonAddReq, LargeZeroHeapResp>(
+        "fetch_large_frame_12345678901234567890",
+        [](const CallContext&, const SkeletonAddReq& req) {
+            LargeZeroHeapResp resp{};
+            resp.tag = static_cast<std::uint32_t>(req.lhs + req.rhs);
+            resp.payload[0] = 0xAAU;
+            resp.payload[8191U] = 0x55U;
+            return axon::core::Result<LargeZeroHeapResp>::Ok(resp);
+        });
+    AXON_EXPECT(reg_big.HasValue());
+
+    // OneWay 边界校验：非法保留前缀、传输域失配、重复注册、畸形帧静默丢弃
+    AXON_EXPECT(!skel.RegisterOneWayMethod<SkeletonPing>("__bad_ow", [](const SkeletonPing&) {})
+                     .HasValue());
+    axon::comm::QosPolicy mismatch_qos{};
+    mismatch_qos.transport_name = "domain_b";
+    auto ow_mismatch = skel.RegisterOneWayMethod<SkeletonPing>(
+        "ow_bad_domain", [](const SkeletonPing&) {}, mismatch_qos);
+    AXON_EXPECT(!ow_mismatch.HasValue() &&
+                ow_mismatch.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    std::atomic<std::uint32_t> ow_valid_cnt{0U};
+    auto ow_ok = skel.RegisterOneWayMethod<SkeletonPing>(
+        "ow_someip",
+        [&ow_valid_cnt](const SkeletonPing&) {
+            ow_valid_cnt.fetch_add(1U, std::memory_order_release);
+        });
+    AXON_EXPECT(ow_ok.HasValue());
+    auto ow_dup = skel.RegisterOneWayMethod<SkeletonPing>("ow_someip", [](const SkeletonPing&) {});
+    AXON_EXPECT(!ow_dup.HasValue() &&
+                ow_dup.Error().code == axon::core::StatusCode::kAlreadyExists);
+
+    // 未 Offer 前 ResetOfferInterval 返回 kUnavailable；超大间隔溢出返回 kInvalidArgument
+    auto reset_pre = skel.ResetOfferInterval(axon::osal::Milliseconds(100));
+    AXON_EXPECT(!reset_pre.HasValue() &&
+                reset_pre.Error().code == axon::core::StatusCode::kUnavailable);
+    const std::int64_t overflow_ms =
+        static_cast<std::int64_t>(detail::kMaxOfferIntervalMs) + 10;
+    auto reset_over = skel.ResetOfferInterval(axon::osal::Milliseconds(overflow_ms));
+    AXON_EXPECT(!reset_over.HasValue() &&
+                reset_over.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    AXON_EXPECT(skel.OfferService().HasValue());
+    // 上线后注册 OneWay 返回 kInvalidArgument
+    AXON_EXPECT(!skel.RegisterOneWayMethod<SkeletonPing>("ow_late", [](const SkeletonPing&) {})
+                     .HasValue());
+
+    // 跨传输域骨架 OfferService 返回 Err(kInvalidArgument)
+    SkeletonOptions domain_b_opt{};
+    domain_b_opt.rpc_qos.transport_name = "domain_b";
+    auto domain_b_skel = ServiceSkeleton::Create(
+        runtime, sd, ServiceInstanceId{"WrongDomainSvc", 1U, {1U, 0U}}, nullptr, domain_b_opt);
+    AXON_EXPECT(domain_b_skel.HasValue());
+    auto bad_domain_offer = domain_b_skel.Value().OfferService();
+    AXON_EXPECT(!bad_domain_offer.HasValue() &&
+                bad_domain_offer.Error().code == axon::core::StatusCode::kInvalidArgument);
+    domain_b_skel.Value().Stop();
+
+    detail::RouteStackBuf rpc_buf{};
+    const std::string rpc_svc(detail::FormatRpcServiceName(svc_id, rpc_buf));
+    axon::comm::QosPolicy cli_qos{};
+    cli_qos.codec = axon::serde::CodecConfig::SomeIp();
+    auto cli = runtime.CreateRpcClient(cli_qos).Value();
+
+    // 畸形截断 RPC 载荷返回反序列化错误，畸形 OneWay 载荷静默丢弃
+    const std::array<std::uint8_t, 2U> trunc_bytes{0x01U, 0x02U};
+    std::array<std::uint8_t, 16U> err_out{};
+    auto bad_rpc = cli.Call(rpc_svc, "fetch_large_frame_12345678901234567890",
+                            axon::core::ConstByteSpan(trunc_bytes.data(), trunc_bytes.size()),
+                            axon::core::ByteSpan(err_out.data(), err_out.size()),
+                            axon::osal::Milliseconds(500));
+    AXON_EXPECT(!bad_rpc.HasValue() &&
+                (bad_rpc.Error().code == axon::core::StatusCode::kBufferTooSmall ||
+                 bad_rpc.Error().code == axon::core::StatusCode::kSerializationFailed));
+
+    detail::RouteStackBuf ow_buf{};
+    const std::string ow_topic(detail::FormatOneWayTopic(svc_id, "ow_someip", ow_buf));
+    auto raw_ow_pub = runtime.CreatePublisher(ow_topic).Value();
+    AXON_EXPECT(raw_ow_pub.Publish(axon::core::ConstByteSpan(trunc_bytes.data(), 2U)).HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(25));
+    AXON_EXPECT(ow_valid_cnt.load(std::memory_order_acquire) == 0U);
+
+    // 预热一次 8KB 大响应
+    auto warm_big = cli.TypedCall<SkeletonAddReq, LargeZeroHeapResp>(
+        rpc_svc, "fetch_large_frame_12345678901234567890", SkeletonAddReq{5, 6},
+        axon::osal::Milliseconds(500));
+    AXON_EXPECT(warm_big.HasValue() && warm_big.Value().tag == 11U &&
+                warm_big.Value().payload[0] == 0xAAU && warm_big.Value().payload[8191U] == 0x55U);
+
+    // >4KB 大响应热路径零堆守卫
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+    for (std::uint32_t i = 0U; i < 6U; ++i) {
+        auto r = cli.TypedCall<SkeletonAddReq, LargeZeroHeapResp>(
+            rpc_svc, "fetch_large_frame_12345678901234567890",
+            SkeletonAddReq{static_cast<std::int32_t>(i), 100}, axon::osal::Milliseconds(500));
+        AXON_EXPECT(r.HasValue() && r.Value().tag == 100U + i && r.Value().payload[8191U] == 0x55U);
+    }
+    g_track_global_allocs.store(false, std::memory_order_release);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+
+    // 移动赋值自动停止原有已上线骨架
+    auto replacement_res =
+        ServiceSkeleton::Create(runtime, sd, ServiceInstanceId{"ReplaceTargetSvc", 1U, {1U, 0U}});
+    AXON_EXPECT(replacement_res.HasValue());
+    skel = std::move(replacement_res.Value());
+    AXON_EXPECT(!skel.IsOffered());
+    AXON_EXPECT(skel.Id().service_name == "ReplaceTargetSvc");
+
+    skel.Stop();
+    raw_ow_pub.Stop();
+    cli.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestSkeletonRedTeamConcurrencyAndDrainHardening() {
+    using namespace axon::soa;
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    auto cli = runtime.CreateRpcClient().Value();
+
+    // 1. P0-1 回归：回调内自重入 Stop() + 外部并发 Stop()，外部必须等回调真正退出后才返回（0 UAF）
+    {
+        const ServiceInstanceId id{"ReentrantDrainSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+
+        axon::osal::Mutex mtx{};
+        axon::osal::ConditionVariable cv{};
+        bool after_self_stop = false;
+        bool release_cb = false;
+        std::atomic<bool> cb_exited{false};
+
+        const auto reg = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+            "self_stop_then_hold", [&](const CallContext&, const SkeletonAddReq&) {
+                skel.Stop();
+                {
+                    axon::osal::UniqueLock lock(mtx);
+                    after_self_stop = true;
+                    cv.NotifyAll();
+                    cv.Wait(lock, [&release_cb]() noexcept { return release_cb; });
+                }
+                cb_exited.store(true, std::memory_order_release);
+                return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{7});
+            });
+        AXON_EXPECT(reg.HasValue());
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        detail::RouteStackBuf buf{};
+        const std::string rpc_svc(detail::FormatRpcServiceName(id, buf));
+        const auto async_res = cli.TypedAsyncCall<SkeletonAddReq, SkeletonAddResp>(
+            rpc_svc, "self_stop_then_hold", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(1000),
+            [](axon::core::Result<SkeletonAddResp>) {});
+        AXON_EXPECT(async_res.HasValue());
+
+        {
+            axon::osal::UniqueLock lock(mtx);
+            AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                   [&after_self_stop]() noexcept { return after_self_stop; }));
+        }
+
+        std::atomic<bool> ext_stop_done{false};
+        axon::osal::Thread ext_stopper{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "ext_stop";
+        AXON_EXPECT(ext_stopper
+                        .Start(tcfg,
+                               [&skel, &ext_stop_done]() noexcept {
+                                   skel.Stop();
+                                   ext_stop_done.store(true, std::memory_order_release);
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(35));
+        // 自重入 Stop() 已返回，但回调尚未退出，外部 Stop() 绝不能提前返回！
+        AXON_EXPECT(!ext_stop_done.load(std::memory_order_acquire));
+
+        {
+            axon::osal::LockGuard lock(mtx);
+            release_cb = true;
+        }
+        cv.NotifyAll();
+        ext_stopper.Join();
+        AXON_EXPECT(ext_stop_done.load(std::memory_order_acquire));
+        AXON_EXPECT(cb_exited.load(std::memory_order_acquire));
+    }
+
+    // 2. P0-2 回归：SetE2EErrorHandler({}) 同步排空在途 E2E 回调 + 回调抛异常隔离 + 回调内自重入 Stop
+    {
+        const ServiceInstanceId id{"E2EDrainSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        axon::comm::QosPolicy e2e_qos{};
+        e2e_qos.e2e.enabled = true;
+        e2e_qos.e2e.data_id = 0x1111U;
+        e2e_qos.e2e.max_delta_counter = 1U;
+
+        AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                            "cmd", [](const SkeletonPing&) {}, e2e_qos)
+                        .HasValue());
+
+        struct E2EBlockCtx {
+            axon::osal::Mutex mtx{};
+            axon::osal::ConditionVariable cv{};
+            bool entered{false};
+            bool release{false};
+            std::atomic<std::uint32_t> calls{0U};
+        } block_ctx{};
+
+        E2EErrorCallback blocking_cb{
+            [](void* ud, const E2EErrorView&) {
+                auto* ctx = static_cast<E2EBlockCtx*>(ud);
+                ctx->calls.fetch_add(1U, std::memory_order_release);
+                axon::osal::UniqueLock lock(ctx->mtx);
+                ctx->entered = true;
+                ctx->cv.NotifyAll();
+                ctx->cv.Wait(lock, [ctx]() noexcept { return ctx->release; });
+                throw std::runtime_error("e2e cb exception must be isolated");
+            },
+            &block_ctx};
+        skel.SetE2EErrorHandler(blocking_cb);
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        detail::RouteStackBuf ow_buf{};
+        const std::string ow_topic(detail::FormatOneWayTopic(id, "cmd", ow_buf));
+        axon::comm::QosPolicy bad_qos = e2e_qos;
+        bad_qos.e2e.data_id = 0x2222U;
+        auto bad_pub = runtime.CreateTypedPublisher<SkeletonPing>(ow_topic, bad_qos).Value();
+        AXON_EXPECT(bad_pub.Publish(SkeletonPing{1U, 1U}).HasValue());
+
+        {
+            axon::osal::UniqueLock lock(block_ctx.mtx);
+            AXON_EXPECT(block_ctx.cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                             [&block_ctx]() noexcept {
+                                                 return block_ctx.entered;
+                                             }));
+        }
+
+        std::atomic<bool> clear_done{false};
+        axon::osal::Thread clearer{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "e2e_clear";
+        AXON_EXPECT(clearer
+                        .Start(tcfg,
+                               [&skel, &clear_done]() noexcept {
+                                   skel.SetE2EErrorHandler({});
+                                   clear_done.store(true, std::memory_order_release);
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(30));
+        AXON_EXPECT(!clear_done.load(std::memory_order_acquire));
+
+        {
+            axon::osal::LockGuard lock(block_ctx.mtx);
+            block_ctx.release = true;
+        }
+        block_ctx.cv.NotifyAll();
+        clearer.Join();
+        AXON_EXPECT(clear_done.load(std::memory_order_acquire));
+
+        // 清除后再发异常帧，旧回调不再进入
+        AXON_EXPECT(bad_pub.Publish(SkeletonPing{2U, 2U}).HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        AXON_EXPECT(block_ctx.calls.load(std::memory_order_acquire) == 1U);
+
+        // E2E 回调内自重入 Stop() 不死锁
+        E2EErrorCallback self_stop_e2e{
+            [](void* ud, const E2EErrorView&) { static_cast<ServiceSkeleton*>(ud)->Stop(); },
+            &skel};
+        skel.SetE2EErrorHandler(self_stop_e2e);
+        AXON_EXPECT(bad_pub.Publish(SkeletonPing{3U, 3U}).HasValue());
+        for (std::uint32_t i = 0U; i < 40U && skel.IsOffered(); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(!skel.IsOffered());
+        skel.Stop();
+        bad_pub.Stop();
+    }
+
+    // 3. P1-1 & P1-3 回归：OfferService 广播首跳即刻接单 + StopOffer/ResetOfferInterval 并发无竞态
+    {
+        const ServiceInstanceId id{"RaceHardeningSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        const auto reg = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+            "echo_sum", [](const CallContext&, const SkeletonAddReq& req) {
+                return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+            });
+        AXON_EXPECT(reg.HasValue());
+
+        detail::RouteStackBuf buf{};
+        const std::string rpc_svc(detail::FormatRpcServiceName(id, buf));
+        std::atomic<bool> early_rpc_ok{false};
+        std::atomic<bool> early_rpc_done{false};
+        auto find_cb = [&](ServiceAvailability avail, const DiscoveredServiceView&) {
+            if (avail == ServiceAvailability::kAvailable && !early_rpc_done.exchange(true)) {
+                const auto ares = cli.TypedAsyncCall<SkeletonAddReq, SkeletonAddResp>(
+                    rpc_svc, "echo_sum", SkeletonAddReq{11, 22}, axon::osal::Milliseconds(500),
+                    [&early_rpc_ok](axon::core::Result<SkeletonAddResp> r) {
+                        if (r.HasValue() && r.Value().sum == 33) {
+                            early_rpc_ok.store(true, std::memory_order_release);
+                        }
+                    });
+                AXON_EXPECT(ares.HasValue());
+            }
+        };
+        ServiceFilter flt{};
+        flt.service_name = id.service_name;
+        flt.instance_id = id.instance_id;
+        auto fh = sd.StartFindService(flt, WrapFindCallback(find_cb));
+        AXON_EXPECT(fh.HasValue());
+
+        AXON_EXPECT(skel.OfferService().HasValue());
+        for (std::uint32_t i = 0U; i < 60U && !early_rpc_ok.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(early_rpc_ok.load(std::memory_order_acquire));
+        AXON_EXPECT(sd.StopFindService(fh.Value()).HasValue());
+
+        // 并发 ResetOfferInterval 与 StopOfferService/OfferService 循环压力测试
+        std::atomic<bool> stop_flag{false};
+        axon::osal::Thread resetter{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "reset_race";
+        AXON_EXPECT(resetter
+                        .Start(tcfg,
+                               [&skel, &stop_flag]() noexcept {
+                                   while (!stop_flag.load(std::memory_order_acquire)) {
+                                       const auto r =
+                                           skel.ResetOfferInterval(axon::osal::Milliseconds(80));
+                                       AXON_EXPECT(
+                                           r.HasValue() ||
+                                           r.Error().code == axon::core::StatusCode::kUnavailable);
+                                   }
+                               })
+                        .HasValue());
+        for (std::uint32_t i = 0U; i < 12U; ++i) {
+            AXON_EXPECT(skel.StopOfferService().HasValue());
+            AXON_EXPECT(skel.OfferService().HasValue());
+        }
+        stop_flag.store(true, std::memory_order_release);
+        resetter.Join();
+        skel.Stop();
+    }
+
+    cli.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1715,10 +2834,16 @@ int main() {
     TestSdCallbackGateDrainAndSelfReentrantStop();
     TestSdRedTeamHardeningConcurrentStopAndNoGhostUnavailable();
     TestHotPathZeroHeapAllocationsAndDrainingBudget();
+    TestSkeletonLifecycleMethodsAndThreadPoolDispatch();
+    TestSkeletonAccessControlAuthFlow();
+    TestSkeletonOneWayE2EAndStopDrain();
+    TestSkeletonHotPathZeroHeapGuard();
+    TestSkeletonLargePayloadZeroHeapAndEdgeCases();
+    TestSkeletonRedTeamConcurrencyAndDrainHardening();
 
     if (g_failures == 0) {
         std::printf(
-            "[PASS] axon_soa_test (Batch 1 + Batch 2 ServiceDiscovery) all checks passed.\n");
+            "[PASS] axon_soa_test (Batch 1 + 2 + 3A ServiceSkeleton) all checks passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] axon_soa_test failed with %d error(s).\n", g_failures);

@@ -149,6 +149,71 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
     return transport->Publish(reply_topic, resp_header, response_payload);
 }
 
+axon::core::Result<LoanedBuffer> RpcContext::LoanReplyBuffer(std::size_t payload_size) noexcept {
+    if (replied_) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kAlreadyExists));
+    }
+    if (payload_size > kMaxFramePayloadSize) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+    if (direct_reply_ok_ || direct_reply_err_) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+
+    auto transport = transport_.lock();
+    const std::string_view reply_topic = ReplyTopicView();
+    if (transport == nullptr || reply_topic.empty()) {
+        return axon::core::Result<LoanedBuffer>::Err(
+            MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    return transport->LoanSendBuffer(payload_size);
+}
+
+axon::core::Result<void> RpcContext::CommitReply(LoanedBuffer&& buffer) noexcept {
+    if (replied_) {
+        buffer.Abort();
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kAlreadyExists));
+    }
+    if (direct_reply_ok_ || direct_reply_err_) {
+        buffer.Abort();
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+    if (!buffer.Valid() || buffer.PrefixBytes() != 0U || buffer.Size() > kMaxFramePayloadSize) {
+        buffer.Abort();
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    auto transport = transport_.lock();
+    const std::string_view reply_topic = ReplyTopicView();
+    if (transport == nullptr || reply_topic.empty()) {
+        buffer.Abort();
+        return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
+    }
+
+    FrameHeader resp_header{};
+    resp_header.magic = kFrameMagic;
+    resp_header.version = kFrameVersion;
+    resp_header.type = FrameType::kRpcResponse;
+    resp_header.flags = 0U;
+    resp_header.endpoint_hash = ComputeEndpointHash(reply_topic);
+    resp_header.correlation_id = header_.correlation_id;
+    resp_header.timestamp_ns = axon::osal::MonotonicNowNs();
+    resp_header.payload_size = static_cast<std::uint32_t>(buffer.Size());
+    resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
+
+    replied_ = true;
+    const auto commit_res =
+        transport->CommitSendBuffer(reply_topic, resp_header, std::move(buffer));
+    if (!commit_res.HasValue()) {
+        replied_ = false;
+    }
+    return commit_res;
+}
+
 axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noexcept {
     if (replied_) {
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kAlreadyExists));

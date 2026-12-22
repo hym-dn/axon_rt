@@ -3,9 +3,12 @@ axon_add_library(
     SOURCES
         src/e2e_state_machine.cpp
         src/service_discovery.cpp
+        src/skeleton.cpp
     HEADERS
         include/axon/soa/types.h
         include/axon/soa/service_discovery.h
+        include/axon/soa/access_control.h
+        include/axon/soa/skeleton.h
     PUBLIC_DEPS
         axon::base
         axon::osal

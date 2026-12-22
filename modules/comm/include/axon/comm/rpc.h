@@ -91,6 +91,35 @@ public:
         axon::core::ConstByteSpan response_payload) noexcept;
 
     /**
+     * @brief 查询当前 RPC 上下文是否支持两阶段零拷贝应答借用（通用通道模式返回 `true`）。
+     *
+     * @return 支持 `LoanReplyBuffer()` / `CommitReply()` 返回 `true`；直连模式返回 `false`。
+     */
+    [[nodiscard]] bool SupportsLoanReply() const noexcept {
+        return !direct_reply_ok_ && !direct_reply_err_;
+    }
+
+    /**
+     * @brief 两阶段零拷贝应答第一阶段：向底层传输后端借用指定长度的可写响应缓冲。
+     *
+     * @param payload_size 期望写入的响应载荷字节数。
+     * @return 成功返回 `LoanedBuffer`；重复应答返回 `kAlreadyExists`，载荷超限返回
+     *         `kInvalidArgument`，直连模式或通道不可用返回 `kUnavailable`。
+     * @note 通用通道模式（InProc / SHM）下全尺寸走预分配 Slab 池，热路径零堆分配与零额外拷贝。
+     */
+    [[nodiscard]] axon::core::Result<LoanedBuffer> LoanReplyBuffer(
+        std::size_t payload_size) noexcept;
+
+    /**
+     * @brief 两阶段零拷贝应答第二阶段：提交已填充响应载荷的 `LoanedBuffer`。
+     *
+     * @param buffer 此前由 `LoanReplyBuffer()` 借用并填充完毕的缓冲句柄。
+     * @return 成功返回 `Result<void>::Ok()`；重复回传返回 `kAlreadyExists`，缓冲无效或载荷超限返回
+     *         `kInvalidArgument`，通道不可用返回 `kUnavailable`。
+     */
+    [[nodiscard]] axon::core::Result<void> CommitReply(LoanedBuffer&& buffer) noexcept;
+
+    /**
      * @brief 回传 RPC 错误响应（将 `ErrorCode` 序列化后发回调用方）。
      *
      * @param error 业务或框架错误码。
