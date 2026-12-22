@@ -27,10 +27,12 @@ param(
     [ValidateSet("Release", "Debug", "RelWithDebInfo", "MinSizeRel")]
     [string]$Config = "Release",
 
+    [string[]]$RedlineTarget = @(),
     [switch]$Clean,
     [switch]$InstallDeps,
     [switch]$SkipTests,
-    [switch]$SkipCleanroom
+    [switch]$SkipCleanroom,
+    [switch]$SkipRedlines
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +41,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $RepoRoot "build"
 $ToolchainFile = Join-Path $BuildDir "generators\conan_toolchain.cmake"
 $CleanroomScript = Join-Path $RepoRoot ".agents\skills\verifying-axon-quality\scripts\check_cleanroom.py"
+$RedlineScript = Join-Path $RepoRoot ".agents\skills\verifying-axon-quality\scripts\check_coding_redlines.py"
 
 function Invoke-Step {
     param(
@@ -68,6 +71,16 @@ try {
             }
         } else {
             Write-Host "[WARN] 未检测到 python 或扫描脚本，已跳过洁净室扫描。" -ForegroundColor Yellow
+        }
+    }
+
+    if (-not $SkipRedlines -and $RedlineTarget.Count -gt 0) {
+        if ((Get-Command python -ErrorAction SilentlyContinue) -and (Test-Path $RedlineScript)) {
+            Invoke-Step "车载编码红线机械门禁 ($($RedlineTarget -join ', '))" {
+                python $RedlineScript @RedlineTarget
+            }
+        } else {
+            Write-Host "[WARN] 未检测到 python 或红线扫描脚本，已跳过红线扫描。" -ForegroundColor Yellow
         }
     }
 

@@ -1,20 +1,22 @@
 ---
 name: verifying-axon-quality
 description: >-
-  通过自动化洁净室标识符扫描、Conan 2 + CMake 构建以及 CTest 单元测试，
-  全面验证 AxonRT 的代码合规性与可编译性。当新增或修改模块后、准备提交
-  代码前，或用户要求构建、测试、审计、校验 axon_rt 时使用本技能。
+  通过自动化洁净室标识符扫描、车载编码红线机械扫描（100列宽/空白/禁丢弃Result/
+  公开头文件Doxygen @return完整性/热路径平凡类型/零死公开类型）、Conan 2 + CMake 构建
+  以及 CTest 单元测试，全面验证 AxonRT 的代码合规性与可编译性。当新增或修改模块后、
+  准备提交代码前，或用户要求构建、测试、审计、校验 axon_rt 时使用本技能。
 compatibility: Requires python3, conan (>=2.0), cmake (>=3.20), and ctest; optional clang-format and clang-tidy.
 ---
 
-# AxonRT 构建与洁净室质量验证
+# AxonRT 构建与车载红线质量验证
 
 ## 快速开始
 
-在 `axon_rt/` 根目录下执行洁净室扫描与 **Conan 2 + CMake** 构建测试流程：
+在 `axon_rt/` 根目录下依次执行**洁净室扫描、编码红线机械门禁、Conan 2 + CMake 构建与 CTest 验收**：
 
 ```bash
 python .agents/skills/verifying-axon-quality/scripts/check_cleanroom.py .
+python .agents/skills/verifying-axon-quality/scripts/check_coding_redlines.py modules/<target_module> tests/unit/<target_module>
 conan install . --build=missing -s compiler.cppstd=17
 conan build . -s compiler.cppstd=17
 ctest --test-dir build --output-on-failure -C Release
@@ -22,19 +24,26 @@ ctest --test-dir build --output-on-failure -C Release
 
 ## 执行步骤
 
-1. **洁净室合规扫描**：运行 [scripts/check_cleanroom.py](scripts/check_cleanroom.py) 扫描 `axon_rt/`，确保源码、头文件、CMake、`conanfile.py` 与文档中 0 违规。
-2. **Conan 依赖与工具链生成**：执行 `conan install . --build=missing -s compiler.cppstd=17`（交叉编译目标板时附带 `-pr:h <qnx_profile>`），生成 `CMakeToolchain`、`CMakeDeps` 与 `compile_commands.json`。
-3. **CMake 配置与编译**：执行 `conan build . -s compiler.cppstd=17`（或使用生成的 CMake Preset），确认所有已启用目标在高严格告警下顺利编译通过。
-4. **代码格式与静态分析（车载规范门禁）**：若环境安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对 `modules/` 源码执行检查，确保符合 MISRA C++:2023 / AUTOSAR C++14 核心安全子集。
-5. **运行单元测试（含热路径零堆验证）**：在 `build` 目录执行 `ctest --output-on-failure`（必要时加 `--repeat until-fail:5` 防并发偶发），并核对涉及编解码/收发/心跳/巡检的模块单测已包含 `operator new` 计数守卫的零堆断言（覆盖 `> 32B` 字符串绕过 SSO）。
-6. **输出验证报告**：清晰汇总洁净室扫描结果、Conan Profile 信息、静态检查状态、热路径零堆断言覆盖情况、已构建目标及测试通过率。
+1. **洁净室合规扫描**：运行 [scripts/check_cleanroom.py](scripts/check_cleanroom.py) 扫描 `axon_rt/`，确保源码、头文件、CMake、`conanfile.py` 与文档中 0 原厂标识违规。
+2. **车载编码红线机械扫描（强制，不依赖本机安装 `clang-format`）**：
+   - 对本次新增或修改的目标模块与测试运行 [scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)（或传入 `--changed` 扫描 Git 变更文件），机械拦截以下 5 类高频逃逸缺陷（任一违规返回非 0 退出码，必须清零）：
+     1. **格式与列宽**：`.hpp` 禁用、头文件缺 `#pragma once` 或含 `using namespace`、Tab 字符、行尾空白、超 `100` 列宽、Doxygen 块内 `*` 缩进错位；
+     2. **`Result` 返回值丢弃**：`modules/` 与 `runtime/` 中出现 `static_cast<void>(...)` 或 `(void)...` 强转丢弃返回值；
+     3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*Frame` / `*Task` 等热路径结构体混入 `std::string` / `std::vector` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
+     4. **空壳公开类型拦截**：`include/axon/**` 中定义的公开 `struct` / `class` / `enum` 在 `modules/**/src/` 与 `runtime/**` 生产实现中 0 引用（仅单测引用将被直接揪出）；
+     5. **公开头文件 Doxygen `@return` 完整性**：`include/axon/**` 中所有非 `void` 公开函数、单行 `constexpr` 内联方法及 `operator==`/`!=`/`<` 缺失 `@brief`、`@param` 或 `@return`。
+3. **代码格式与静态分析（可选增强）**：若本机额外安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对目标模块执行二次校验。
+4. **Conan + CMake 高严格告警编译**：执行 `conan install` 与 `cmake --build`（或 `tools/build_win.ps1 -RedlineTarget modules/<target_module>`），确认目标模块 0 Error、0 Warning。
+5. **运行单元测试（核查全路径零堆守卫）**：执行 `ctest --output-on-failure`（并发模块建议加 `--repeat until-fail:5`），并核对单测中的 `operator new` 计数守卫已同时使用 `> 32B` 长字符串覆盖：**编解码/路由 + 稳态心跳/续租/巡检 + 查询回播 + 初始快照回调 + 状态跃迁回调**。
+6. **输出验证报告**：汇总洁净室扫描结果、`check_coding_redlines.py` 5 项红线检查结果、编译告警数、零堆单测覆盖矩阵及 CTest 通过率。
 
 ## 红线与约束
 
-- **禁止**忽略或绕过生产代码目录（`modules/`、`runtime/`、`tests/`、`cmake/`、`conanfile.py`）中的任何洁净室违规告警。
-- 若当前主机缺少工具链（如 `conan`、`cmake`、编译器或 QNX SDP），应如实报告缺失项，禁止伪造构建通过结果。
-- 验证过程中不得修改 `axon_rt/` 以外的任何文件。
+- **禁止**在未通过 `check_cleanroom.py` 与 `check_coding_redlines.py`（目标模块 0 违规）的情况下宣告模块完成或交付人工评审。
+- **禁止**因主机未安装 `clang-format` 而跳过 100 列宽、行尾空白与 Doxygen 格式校验（必须由 `check_coding_redlines.py` 兜底）。
+- 若当前主机缺少特定交叉工具链（如 QNX SDP），应如实报告缺失项，禁止伪造构建结果。
 
 ## 参考资料
 
 - 自动化洁净室扫描脚本：[scripts/check_cleanroom.py](scripts/check_cleanroom.py)
+- 车载编码红线机械门禁脚本：[scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)

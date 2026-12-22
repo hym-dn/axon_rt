@@ -1,34 +1,35 @@
 # AxonRT 车载中间件 Code Review 专项清单
 
-评审时逐类核查，并按 **Blocker / Warning / Suggestion** 标注严重级别。
+评审时逐条核查，并按 **Blocker / Warning / Suggestion** 标注严重级别。
 
-## 1. 架构与分层合规（Blocker 级）
-- [ ] 是否严格遵守单向依赖（`soa -> platform/comm -> serde -> io -> osal -> base`）？
-- [ ] 是否存在直接包含传输后端或 OS 原生头文件的越界行为？
-- [ ] 是否触发洁净室红线（原厂标识、专有宏/枚举/配置名）？
+## 1. 架构、分层与零空壳符号合规（Blocker 级）
+- [ ] 是否严格遵守单向依赖（`soa -> platform/comm -> serde -> io -> osal -> base`），无跨层包含具体传输后端或 OS 原生头文件？
+- [ ] 是否零洁净室违规（无原厂标识、专有宏/枚举/配置名）？
+- [ ] **公开符号生产消费矩阵（强制逐项盘点）**：列出 `include/axon/<module>/**` 中每一个公开 `struct`、`class`、`enum` 及配置结构体字段，核实其在 `src/` 生产代码中均具备真实读写消费路径（**仅在 `tests/` 构造不算消费**；分批交付未消费类型必须暂缓合入）。
+- [ ] `docs/modules/<module>.md` 中的目录树、分批落地状态说明与公开 API 签名是否与当前代码 100% 一致（无不存在的幽灵头文件承诺）？
 
 ## 2. 错误处理与异常安全（Blocker 级）
-- [ ] 核心库公开 API 是否全部无异常并返回 `[[nodiscard]] axon::core::Result<T, ErrorCode>`？
-- [ ] 调用方是否显式处理了每个 `Result` / 系统调用返回值？
-- [ ] 第三方适配器边界是否拦截了所有可能抛出的异常并转换为 `ErrorCode`？
+- [ ] 核心库公开 API 是否全部标记 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T, ErrorCode>`？
+- [ ] **零 `Result` 丢弃核查**：全模块 `src/` 与头文件中是否 **0 处**用 `static_cast<void>(...)` 或 `(void)...` 丢弃 `Result` / `ErrorCode` 返回值？（前置必成功调用须用 `AXON_ASSERT(res.HasValue())` 或带预期状态码断言的 `*Checked` 封装）。
+- [ ] `noexcept` 边界与外部用户回调调用点是否完整隔离了 `std::bad_alloc` 及意外异常？
 
-## 3. 内存与实时确定性（Blocker / Warning）
+## 3. 内存与热路径全尺寸零堆确定性（Blocker 级）
 - [ ] 是否完全避免裸 `new`/`delete`、`malloc`/`free`？
-- [ ] **类型成员表审计（强制）**：逐一列出本次新增/修改的 `struct`/`class` 及其调用路径归属（控制面 vs 热路径/协议/收发/定时）；协议视图、内部槽位、定时器任务体是否**完全不含** `std::string`/`std::vector`/`std::map`/`std::function`，且附 `static_assert(std::is_trivially_copyable_v<T>)`？
-- [ ] 通信收发、编解码、心跳/巡检、回调分发等热路径是否存在隐式堆分配（如临时 `std::string`、`std::vector` 扩容、`std::function` 大捕获对象、或寄望 15B SSO）？单测是否用 `operator new` 计数守卫 + `> 32B` 字符串验证 0 堆分配？
-- [ ] 缓冲区读写是否全部具备显式长度与边界校验？
+- [ ] **类型成员表审计（强制）**：逐一列出所有协议视图、**回调交付视图（`*View`）**、收发帧、**预分配表槽位（`*Slot`/`*Entry`）**、定时器与异步投递任务体，确认其**完全不含** `std::string`、`std::vector`、`std::map`、**`std::function`**、`std::shared_ptr`，且紧跟 `static_assert(std::is_trivially_copyable_v<T>)`（**严禁接受代码注释自行豁免 `std::function` 等动态成员**）。
+- [ ] **回调分派零堆核查**：初始快照交付与状态迁移回调是否通过只读 `*View`（指向栈/定长槽）传递，完全无 `std::string::assign` 或临时持有型对象拷贝？
+- [ ] **零堆单测无盲区核查**：`operator new` 守卫是否对**全部变长字段**（服务名、传输名等）同时使用 `> 32B` 长字符串绕过 SSO，并完整包裹了**稳态心跳/续租/巡检 + 查询回播 + 初始快照回调 + 全部状态跃迁回调（上线/重启/StopOffer/TTL 过期）**？
 
-## 4. 并发与生命周期安全（Blocker 级）
-- [ ] 是否存在 `std::thread::detach()`？析构前是否保证 `Stop()` 并 `join()`？
-- [ ] 是否存在持锁状态下执行外部回调（可能引发死锁或优先级反转）？
-- [ ] 多把锁的获取顺序是否全局一致？共享状态原子操作内存序是否正确？
+## 4. 并发、ABA 与生命周期安全（Blocker 级）
+- [ ] 是否禁止 `std::thread::detach()` 与 `SleepFor` 空闲轮询？析构前是否确定性 `Stop()` 并排空在途回调？
+- [ ] 是否严格在**释放内部锁之后**才执行外部用户回调、`Publish()` 与 `CancelTimer()`？多级锁序是否严格有向无环？
+- [ ] 定长预分配槽位表在注销后复用时，是否通过 `(slot_index, monotonic_handle)` 双键免疫 ABA？栈分批游标在 `batch.Full()` 截断续批时，是否避免了跳过槽位、重复通知或**重复累加诊断计数器**？
+- [ ] 是否支持在回调内部自重入调用 `Stop*()` 而不自死锁，且并发 `Stop()` + `Stop*()` 均同步阻塞至在途慢回调退出（零 UAF）？
 
-## 5. 类型安全与 MISRA C++/C 核心规则（Warning / Blocker）
-- [ ] 协议与跨进程结构体是否统一使用定宽整数（`std::uint32_t` 等）？
-- [ ] 是否存在 C 风格强转、有符号/无符号混算或隐式窄化转换？
-- [ ] 变量/成员是否全部初始化？`switch` 是否有 `default:`？C 边界是否禁用 `strcpy`/`sprintf`？
+## 5. 类型安全、格式与 MISRA 核心规则（Warning / Blocker）
+- [ ] 协议、内部状态与循环计数器是否统一使用 `<cstdint>` / `std::size_t` 定宽类型（无裸 `int` 混用、无有符号/无符号隐式混算、无 C 风格强转）？
+- [ ] `reinterpret_cast` 是否附带中文对齐与别名安全性注释？所有分支是否带 `{}`，`switch` 是否含 `default:`？
+- [ ] 所有文件是否严格满足 `.clang-format`：**行宽 `<= 100` 列**、4 空格无 Tab、**0 行尾空白**、Doxygen 多行段落 ` * ` 对齐？
 
-## 6. 测试与可维护性（Warning / Suggestion）
-- [ ] 是否补充了覆盖正常路径、超时/错误路径及并发启停的单元测试？
-- [ ] 公开头文件（`include/axon/**`）是否全部包含规范的**中文 Doxygen 注释**（`@file`、`@brief`、`@tparam`/`@param`/`@return` 及线程安全/所有权 `@note`）？
-- [ ] 若变更涉及目录或公共接口，是否同步更新了 `docs/` 架构或模块文档？
+## 6. Doxygen 文档严格完整性与测试质量（Warning）
+- [ ] 公开头文件（`include/axon/**`）中**每一个**有返回值的公开函数/方法（**特别核查单行 `constexpr` 内联方法如 `IsValid()` 与比较运算符 `operator==`/`!=`/`<`**）是否都具备 `@brief`、`@param`（如有入参）与 `@return`？
+- [ ] 非拥有回调描述符与 `*View` 只读视图是否在头文件 `@warning` 中清晰声明了 `user_data` 存活契约与视图同步生命周期边界？
