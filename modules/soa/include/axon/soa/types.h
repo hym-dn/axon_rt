@@ -177,13 +177,13 @@ enum class ServiceAvailability : std::uint8_t {
  *          （默认 200ms）巡检清理崩溃僵尸实例。
  */
 struct DiscoveryConfig {
-    std::string sd_transport_name{};           ///< SD 控制面绑定的命名传输（空串走默认后端）
-    std::uint32_t offer_interval_ms{500U};     ///< 周期广播 `kOffer` 间隔（ms，下限 50ms）
-    std::uint32_t offer_ttl_ms{2000U};         ///< 租约 TTL（ms，运行时夹紧 `>= 3 * interval`）
-    std::uint32_t ttl_check_interval_ms{200U}; ///< 消费端 TTL 过期巡检周期（ms，下限 10ms）
-    std::uint32_t max_remote_instances{256U};  ///< 远端发现表容量上限（有界内存，须 >= 1）
-    std::uint32_t max_local_offers{64U};       ///< 本地 Offer 表容量上限（`Start()` 预留，须 >= 1）
-    std::uint32_t max_listeners{128U};         ///< 发现监听表容量上限（`Start()` 预分配，须 >= 1）
+    std::string sd_transport_name{};            ///< SD 控制面绑定的命名传输（空串走默认后端）
+    std::uint32_t offer_interval_ms{500U};      ///< 周期广播 `kOffer` 间隔（ms，下限 50ms）
+    std::uint32_t offer_ttl_ms{2000U};          ///< 租约 TTL（ms，运行时夹紧 `>= 3 * interval`）
+    std::uint32_t ttl_check_interval_ms{200U};  ///< 消费端 TTL 过期巡检周期（ms，下限 10ms）
+    std::uint32_t max_remote_instances{256U};   ///< 远端发现表容量上限（有界内存，须 >= 1）
+    std::uint32_t max_local_offers{64U};  ///< 本地 Offer 表容量上限（`Start()` 预留，须 >= 1）
+    std::uint32_t max_listeners{128U};    ///< 发现监听表容量上限（`Start()` 预分配，须 >= 1）
 };
 
 // =================================================================================================
@@ -348,7 +348,8 @@ enum class ServiceOpStatus : std::uint8_t {
 struct SkeletonOptions {
     axon::comm::QosPolicy rpc_qos{};  ///< RPC 端点 QoS（`codec`/`transport_name` 决定服务域契约）
     axon::comm::DispatchMode handler_dispatch_mode{
-        axon::comm::DispatchMode::kThreadPool};  ///< Handler 派发线程（覆盖 `rpc_qos.dispatch_mode`）
+        axon::comm::DispatchMode::kThreadPool};  ///< Handler 派发线程（覆盖
+                                                 ///< `rpc_qos.dispatch_mode`）
 };
 
 }  // namespace axon::soa

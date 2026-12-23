@@ -58,7 +58,6 @@ enum class SkeletonState : std::uint8_t {
 struct FixedSymbolName {
     std::array<char, detail::kMaxIdentifierLen> data{};
     std::uint8_t len{0U};
-
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -66,12 +65,10 @@ struct FixedSymbolName {
         }
         len = static_cast<std::uint8_t>(n);
     }
-
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
 };
-
 static_assert(std::is_trivially_copyable_v<FixedSymbolName>,
               "FixedSymbolName 必须保持平凡可拷贝，确保热路径视图零堆分配");
 
@@ -79,7 +76,6 @@ static_assert(std::is_trivially_copyable_v<FixedSymbolName>,
 struct FixedTopicName {
     std::array<char, detail::kRouteStackBufSize> data{};
     std::uint16_t len{0U};
-
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -87,12 +83,10 @@ struct FixedTopicName {
         }
         len = static_cast<std::uint16_t>(n);
     }
-
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
 };
-
 static_assert(std::is_trivially_copyable_v<FixedTopicName>,
               "FixedTopicName 必须保持平凡可拷贝，确保 OneWay E2E 异常视图零堆分配");
 
@@ -101,7 +95,6 @@ struct ActiveSkeletonCallbackFrame {
     const void* impl_ptr{nullptr};
     ActiveSkeletonCallbackFrame* prev{nullptr};
 };
-
 thread_local ActiveSkeletonCallbackFrame* g_active_skeleton_cb = nullptr;
 thread_local ActiveSkeletonCallbackFrame* g_active_e2e_cb = nullptr;
 
@@ -215,7 +208,6 @@ struct ServiceSkeleton::Impl {
             }
             AXON_ASSERT(g_active_skeleton_cb == &frame_);
             g_active_skeleton_cb = frame_.prev;
-
             bool should_notify = false;
             {
                 axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
@@ -325,7 +317,9 @@ ServiceSkeleton& ServiceSkeleton::operator=(ServiceSkeleton&& other) noexcept {
     return *this;
 }
 
-ServiceSkeleton::~ServiceSkeleton() noexcept { Stop(); }
+ServiceSkeleton::~ServiceSkeleton() noexcept {
+    Stop();
+}
 
 axon::core::Result<ServiceSkeleton> ServiceSkeleton::Create(
     axon::comm::CommRuntime& runtime, ServiceDiscovery& discovery, const ServiceInstanceId& id,
@@ -390,8 +384,7 @@ axon::core::Result<ServiceSkeleton> ServiceSkeleton::Create(
 }
 
 const axon::serde::CodecConfig& ServiceSkeleton::ActiveCodecConfig() const noexcept {
-    static const axon::serde::CodecConfig kDefaultCodec =
-        axon::serde::CodecConfig::CompactBinary();
+    static const axon::serde::CodecConfig kDefaultCodec = axon::serde::CodecConfig::CompactBinary();
     return (impl_ != nullptr) ? impl_->rpc_qos.codec : kDefaultCodec;
 }
 
@@ -491,11 +484,10 @@ axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(
 
                 const AuthDecision decision = impl->access_controller->Authorize(access_req);
                 if (decision != AuthDecision::kAllow) {
-                    const auto status_code =
-                        (decision == AuthDecision::kTokenExpired ||
-                         decision == AuthDecision::kIllegalToken)
-                            ? axon::core::StatusCode::kUnauthorized
-                            : axon::core::StatusCode::kPermissionDenied;
+                    const auto status_code = (decision == AuthDecision::kTokenExpired ||
+                                              decision == AuthDecision::kIllegalToken)
+                                                 ? axon::core::StatusCode::kUnauthorized
+                                                 : axon::core::StatusCode::kPermissionDenied;
                     ReplyErrorFor(weak_impl, ctx, MakeSoaError(status_code));
                     return;
                 }
@@ -964,8 +956,8 @@ void ServiceSkeleton::Stop() noexcept {
         if (impl->state == SkeletonState::kStopped) {
             // 即便自重入 Stop() 已置 kStopped，外部线程仍须等待在途回调归零以杜绝 UAF
             if (self_callbacks == 0U) {
-                impl->drain_cv.Wait(
-                    lock, [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
+                impl->drain_cv.Wait(lock,
+                                    [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
             }
             return;
         }
@@ -987,8 +979,8 @@ void ServiceSkeleton::Stop() noexcept {
 
         if (impl->state == SkeletonState::kStopped) {
             if (self_callbacks == 0U) {
-                impl->drain_cv.Wait(
-                    lock, [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
+                impl->drain_cv.Wait(lock,
+                                    [&impl]() noexcept { return impl->inflight_callbacks == 0U; });
             }
             return;
         }

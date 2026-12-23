@@ -125,7 +125,11 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
 
     if (direct_reply_ok_) {
         replied_ = true;
-        return direct_reply_ok_(response_payload);
+        const auto res = direct_reply_ok_(response_payload);
+        if (!res.HasValue()) {
+            replied_ = false;
+        }
+        return res;
     }
 
     auto transport = transport_.lock();
@@ -146,7 +150,11 @@ axon::core::Result<void> RpcContext::Reply(axon::core::ConstByteSpan response_pa
     resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
 
     replied_ = true;
-    return transport->Publish(reply_topic, resp_header, response_payload);
+    const auto res = transport->Publish(reply_topic, resp_header, response_payload);
+    if (!res.HasValue()) {
+        replied_ = false;
+    }
+    return res;
 }
 
 axon::core::Result<LoanedBuffer> RpcContext::LoanReplyBuffer(std::size_t payload_size) noexcept {
@@ -221,7 +229,11 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
 
     if (direct_reply_err_) {
         replied_ = true;
-        return direct_reply_err_(error);
+        const auto res = direct_reply_err_(error);
+        if (!res.HasValue()) {
+            replied_ = false;
+        }
+        return res;
     }
 
     auto transport = transport_.lock();
@@ -249,8 +261,12 @@ axon::core::Result<void> RpcContext::ReplyError(axon::core::ErrorCode error) noe
     resp_header.header_crc32 = ComputeHeaderCrc32(resp_header);
 
     replied_ = true;
-    return transport->Publish(reply_topic, resp_header,
-                              axon::core::ConstByteSpan(err_bytes.data(), err_bytes.size()));
+    const auto res = transport->Publish(
+        reply_topic, resp_header, axon::core::ConstByteSpan(err_bytes.data(), err_bytes.size()));
+    if (!res.HasValue()) {
+        replied_ = false;
+    }
+    return res;
 }
 
 // --- RpcServer ---
@@ -458,7 +474,8 @@ void RpcServer::Stop() noexcept {
 
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
-        // 不调用 impl_->transport.reset()，保持 weak_ptr 构造后只读，消除与并发 RegisterMethod/UnregisterMethod 的数据竞争
+        // 不调用 impl_->transport.reset()，保持 weak_ptr 构造后只读，消除与并发
+        // RegisterMethod/UnregisterMethod 的数据竞争
         impl_->state = EndpointState::kStopped;
     }
 }
@@ -773,9 +790,8 @@ axon::core::Result<void> RpcClient::AsyncCallLoaned(std::string_view service,
         loaned.Abort();
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
-    if (service.empty() || method.empty() || timeout.count() <= 0 || !callback ||
-        !loaned.Valid() || loaned.Size() < payload_offset ||
-        loaned.Size() > kMaxFramePayloadSize) {
+    if (service.empty() || method.empty() || timeout.count() <= 0 || !callback || !loaned.Valid() ||
+        loaned.Size() < payload_offset || loaned.Size() > kMaxFramePayloadSize) {
         loaned.Abort();
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
@@ -793,9 +809,9 @@ axon::core::Result<void> RpcClient::AsyncCallLoaned(std::string_view service,
         if (impl_->metrics != nullptr) {
             impl_->metrics->rpc_requests.fetch_add(1U, std::memory_order_relaxed);
         }
-        auto res = direct->AsyncCall(service, method,
-                                     loaned.ConstPayloadSpan().Subspan(payload_offset), timeout,
-                                     std::move(callback));
+        auto res =
+            direct->AsyncCall(service, method, loaned.ConstPayloadSpan().Subspan(payload_offset),
+                              timeout, std::move(callback));
         loaned.Abort();
         return res;
     }
@@ -884,13 +900,12 @@ axon::core::Result<void> RpcClient::AsyncCallLoaned(std::string_view service,
         axon::core::Result<axon::io::TimerHandle>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
     try {
-        timer_res = loop->ScheduleOnce(
-            std::chrono::duration_cast<axon::osal::Nanoseconds>(timeout),
-            [weak_impl, correlation_id]() noexcept {
-                if (auto locked = weak_impl.lock()) {
-                    locked->OnTimeout(correlation_id);
-                }
-            });
+        timer_res = loop->ScheduleOnce(std::chrono::duration_cast<axon::osal::Nanoseconds>(timeout),
+                                       [weak_impl, correlation_id]() noexcept {
+                                           if (auto locked = weak_impl.lock()) {
+                                               locked->OnTimeout(correlation_id);
+                                           }
+                                       });
     } catch (const std::bad_alloc&) {
         timer_res = axon::core::Result<axon::io::TimerHandle>::Err(
             MakeCommError(axon::core::StatusCode::kBufferTooSmall));
@@ -1048,8 +1063,7 @@ void RpcClient::Stop() noexcept {
             // 回调线程内重入时直接返回并尽快退出自身回调，防止多个并发回调同时调用 Stop() 互锁。
             if (!in_own_cb) {
                 impl->drain_cv.Wait(lock, [&impl]() noexcept {
-                    return impl->state == EndpointState::kStopped &&
-                           impl->inflight_callbacks == 0U;
+                    return impl->state == EndpointState::kStopped && impl->inflight_callbacks == 0U;
                 });
             }
             return;
@@ -1092,11 +1106,10 @@ void RpcClient::Stop() noexcept {
         if (loop != nullptr && call.timer_handle.Valid()) {
             (void)loop->CancelTimer(call.timer_handle);
         }
-        impl->InvokeCallbackGuarded(
-            call.callback,
-            axon::core::Result<axon::core::ConstByteSpan>::Err(
-                MakeCommError(axon::core::StatusCode::kUnavailable)),
-            false);
+        impl->InvokeCallbackGuarded(call.callback,
+                                    axon::core::Result<axon::core::ConstByteSpan>::Err(
+                                        MakeCommError(axon::core::StatusCode::kUnavailable)),
+                                    false);
     }
 
     // 同步等待所有其他线程中已进入 OnReplyFrame / OnTimeout 的在途用户回调全部执行完毕
@@ -1106,7 +1119,8 @@ void RpcClient::Stop() noexcept {
         impl->drain_cv.Wait(lock, [&impl, own_inflight]() noexcept {
             return impl->inflight_callbacks <= own_inflight;
         });
-        // 不调用 impl->transport.reset() / loop.reset()，保持 weak_ptr 构造后只读，消除并发 lock() 的数据竞争
+        // 不调用 impl->transport.reset() / loop.reset()，保持 weak_ptr 构造后只读，消除并发 lock()
+        // 的数据竞争
         impl->state = EndpointState::kStopped;
     }
     impl->drain_cv.NotifyAll();

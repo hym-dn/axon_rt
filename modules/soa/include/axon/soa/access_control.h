@@ -49,7 +49,6 @@ struct CallContext {
     ServiceVersion version{};         ///< 目标服务接口主次版本号
     std::string_view method_name{};   ///< 目标方法名只读视图（含内部 `__get_`/`__set_`）
 };
-
 static_assert(std::is_trivially_copyable_v<CallContext>,
               "CallContext 必须保持平凡可拷贝，确保 RPC 热路径零堆分配");
 
@@ -66,7 +65,6 @@ struct AccessRequest {
     ServiceVersion version{};         ///< 目标服务接口主次版本号
     std::string_view method_name{};   ///< 目标方法名只读视图
 };
-
 static_assert(std::is_trivially_copyable_v<AccessRequest>,
               "AccessRequest 必须保持平凡可拷贝，确保鉴权热路径零堆分配");
 
@@ -93,7 +91,8 @@ public:
     /**
      * @brief 对非认证握手方法执行前置访问授权裁决。
      *
-     * @param req 本次调用的只读授权请求视图（应按 `peer_id` 查询会话，禁止用 `request_id` 建会话）。
+     * @param req 本次调用的只读授权请求视图（应按 `peer_id` 查询会话，禁止用 `request_id`
+     * 建会话）。
      * @return 返回 `AuthDecision` 裁决结果；非 `kAllow` 时框架立即短路回错误码且不执行业务代码。
      */
     [[nodiscard]] virtual AuthDecision Authorize(const AccessRequest& req) noexcept = 0;

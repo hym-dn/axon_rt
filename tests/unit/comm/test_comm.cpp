@@ -2780,6 +2780,80 @@ void TestRpcContextLoanReplyAndCommit() {
     cli.Stop();
     srv.Stop();
     rt.Stop();
+
+    // 3. Reply / ReplyError / CommitReply 失败统一回滚 replied_（同时保持同步重入防重发守卫）
+    {
+        FrameHeader hdr{};
+        bool saw_replied_during_direct = false;
+        bool nested_reply_rejected = false;
+        int direct_err_attempts = 0;
+        RpcContext* self_ptr = nullptr;
+        RpcContext direct_ctx(
+            hdr, axon::core::ConstByteSpan{},
+            [&](axon::core::ConstByteSpan) {
+                saw_replied_during_direct = self_ptr->HasReplied();
+                auto nested = self_ptr->Reply(axon::core::ConstByteSpan{});
+                nested_reply_rejected =
+                    (!nested.HasValue() &&
+                     nested.Error().code == axon::core::StatusCode::kAlreadyExists);
+                return axon::core::Result<void>::Err(
+                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            },
+            [&](axon::core::ErrorCode) {
+                ++direct_err_attempts;
+                if (direct_err_attempts == 1) {
+                    return axon::core::Result<void>::Err(
+                        MakeCommError(axon::core::StatusCode::kUnavailable));
+                }
+                return axon::core::Result<void>::Ok();
+            });
+        self_ptr = &direct_ctx;
+
+        auto r_ok_fail = direct_ctx.Reply(axon::core::ConstByteSpan{});
+        AXON_EXPECT(!r_ok_fail.HasValue() &&
+                    r_ok_fail.Error().code == axon::core::StatusCode::kBufferTooSmall);
+        AXON_EXPECT(saw_replied_during_direct && nested_reply_rejected);
+        AXON_EXPECT(!direct_ctx.HasReplied());
+
+        auto r_err_fail = direct_ctx.ReplyError(MakeCommError(axon::core::StatusCode::kTimeout));
+        AXON_EXPECT(!r_err_fail.HasValue() &&
+                    r_err_fail.Error().code == axon::core::StatusCode::kUnavailable);
+        AXON_EXPECT(!direct_ctx.HasReplied());
+
+        auto r_err_ok = direct_ctx.ReplyError(MakeCommError(axon::core::StatusCode::kTimeout));
+        AXON_EXPECT(r_err_ok.HasValue() && direct_ctx.HasReplied());
+    }
+
+    {
+        TransportCreateContext tr_ctx{};
+        auto tr_res = TransportRegistry::Create(TransportKind::kInProc, tr_ctx);
+        AXON_EXPECT(tr_res.HasValue());
+        if (tr_res.HasValue()) {
+            std::shared_ptr<ITransport> tr(std::move(tr_res.Value()));
+            FrameHeader hdr{};
+            RpcContext ctx(tr, hdr, axon::core::ConstByteSpan{}, "axon/rpc/rep/999");
+
+            // 未启动的 Transport 导致 Publish 失败，Reply 与 ReplyError 均不得污染 replied_
+            auto r1_fail = ctx.Reply(axon::core::ConstByteSpan{});
+            AXON_EXPECT(!r1_fail.HasValue() &&
+                        r1_fail.Error().code == axon::core::StatusCode::kUnavailable);
+            AXON_EXPECT(!ctx.HasReplied());
+
+            auto r2_fail = ctx.ReplyError(MakeCommError(axon::core::StatusCode::kInternalError));
+            AXON_EXPECT(!r2_fail.HasValue() &&
+                        r2_fail.Error().code == axon::core::StatusCode::kUnavailable);
+            AXON_EXPECT(!ctx.HasReplied());
+
+            // 恢复启动后可正常应答，且成功后防重复
+            AXON_EXPECT(tr->Start().HasValue());
+            auto r3_ok = ctx.Reply(axon::core::ConstByteSpan{});
+            AXON_EXPECT(r3_ok.HasValue() && ctx.HasReplied());
+            auto r4_dup = ctx.ReplyError(MakeCommError(axon::core::StatusCode::kInternalError));
+            AXON_EXPECT(!r4_dup.HasValue() &&
+                        r4_dup.Error().code == axon::core::StatusCode::kAlreadyExists);
+            tr->Stop();
+        }
+    }
 }
 
 }  // namespace

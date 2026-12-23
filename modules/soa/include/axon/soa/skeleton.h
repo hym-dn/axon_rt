@@ -52,7 +52,6 @@ struct E2EErrorView {
     axon::comm::E2ECheckStatus status{
         axon::comm::E2ECheckStatus::kOk};  ///< 触发本次上报的 E2E 单帧校验状态
 };
-
 static_assert(std::is_trivially_copyable_v<E2EErrorView>,
               "E2EErrorView 必须保持平凡可拷贝，确保入站 E2E 异常上报热路径零堆分配");
 
@@ -63,7 +62,6 @@ static_assert(std::is_trivially_copyable_v<E2EErrorView>,
  * @param error 异常帧只读零拷贝视图（生命周期仅限于本次同步回调期间）。
  */
 using E2EErrorCallbackFn = void (*)(void* user_data, const E2EErrorView& error);
-
 /**
  * @brief 非拥有 E2E 异常回调描述符（函数指针 + 上下文指针，平凡可拷贝、零堆分配）。
  *
@@ -73,7 +71,6 @@ using E2EErrorCallbackFn = void (*)(void* user_data, const E2EErrorView& error);
 struct E2EErrorCallback {
     E2EErrorCallbackFn fn{nullptr};  ///< 异常上报函数指针（为空表示未注册/清除）
     void* user_data{nullptr};        ///< 透传给 `fn` 的调用方上下文指针
-
     /**
      * @brief 判断回调描述符是否有效（函数指针非空）。
      *
@@ -81,7 +78,6 @@ struct E2EErrorCallback {
      */
     [[nodiscard]] constexpr bool IsValid() const noexcept { return fn != nullptr; }
 };
-
 static_assert(std::is_trivially_copyable_v<E2EErrorCallback>,
               "E2EErrorCallback 必须保持平凡可拷贝，确保异常回调存储与派发零堆分配");
 

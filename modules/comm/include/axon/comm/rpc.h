@@ -65,11 +65,10 @@ public:
      * @param direct_reply_err 直连错误响应回调。
      * @param peer_client_id 远端客户端唯一标识（由原生协议栈填充，默认 0）。
      */
-    RpcContext(
-        const FrameHeader& header, axon::core::ConstByteSpan payload,
-        std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
-        std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err,
-        std::uint64_t peer_client_id = 0U) noexcept;
+    RpcContext(const FrameHeader& header, axon::core::ConstByteSpan payload,
+               std::function<axon::core::Result<void>(axon::core::ConstByteSpan)> direct_reply_ok,
+               std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err,
+               std::uint64_t peer_client_id = 0U) noexcept;
 
     /// @brief 获取请求帧头元数据。
     [[nodiscard]] const FrameHeader& RequestHeader() const noexcept { return header_; }
@@ -421,8 +420,8 @@ public:
         std::weak_ptr<Impl> weak_impl = impl_;
         RpcResponseCallback wrapped_cb{};
         try {
-            wrapped_cb = [cb = std::move(callback), codec, weak_impl](
-                             axon::core::Result<axon::core::ConstByteSpan> raw) noexcept {
+            wrapped_cb = [cb = std::move(callback), codec,
+                          weak_impl](axon::core::Result<axon::core::ConstByteSpan> raw) noexcept {
                 try {
                     if (!raw.HasValue()) {
                         cb(axon::core::Result<Resp>::Err(raw.Error()));
@@ -481,10 +480,12 @@ private:
     [[nodiscard]] bool IsInEventLoopThread() const noexcept;
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanRequestBuffer(
         std::size_t user_payload_size, std::size_t& out_payload_offset) noexcept;
-    [[nodiscard]] axon::core::Result<void> AsyncCallLoaned(
-        std::string_view service, std::string_view method, LoanedBuffer&& loaned,
-        std::size_t payload_offset, axon::osal::Milliseconds timeout,
-        RpcResponseCallback callback) noexcept;
+    [[nodiscard]] axon::core::Result<void> AsyncCallLoaned(std::string_view service,
+                                                           std::string_view method,
+                                                           LoanedBuffer&& loaned,
+                                                           std::size_t payload_offset,
+                                                           axon::osal::Milliseconds timeout,
+                                                           RpcResponseCallback callback) noexcept;
     static void RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcept;
 
     explicit RpcClient(std::shared_ptr<Impl> impl) noexcept;
