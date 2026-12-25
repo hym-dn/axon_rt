@@ -90,8 +90,8 @@ public:
     /**
      * @brief 显式执行反序确定性停机（幂等）：`ShutdownHook` -> `ServiceFramework::Stop()`。
      *
-     * @return 停机完成返回 `Result<void>::Ok()`；在 `CommRuntime` 受管回调线程内或
-     *         `InitHook` 内部自重入调用返回 `kInvalidArgument`（防死锁）。
+     * @return 停机完成返回 `Result<void>::Ok()`；在 `CommRuntime` 受管回调线程、`InitHook`
+     *         或 `ShutdownHook` 内部自重入调用返回 `kInvalidArgument`（防死锁）。
      */
     [[nodiscard]] axon::core::Result<void> Stop() noexcept;
 
@@ -120,6 +120,7 @@ private:
     bool start_failed_{false};
     bool run_active_{false};
     std::uint64_t init_thread_tid_{0U};
+    std::uint64_t stop_thread_tid_{0U};
     std::uint64_t run_thread_tid_{0U};
     std::atomic<bool> shutdown_requested_{false};
     std::atomic<bool> triggered_osal_shutdown_{false};

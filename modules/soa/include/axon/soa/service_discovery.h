@@ -246,6 +246,14 @@ public:
         OfferHandle handle, axon::osal::Milliseconds interval) noexcept;
 
     /**
+     * @brief 查询指定本地活跃 Offer 句柄对应的跨重启单调 `provider_epoch` 代次（零堆分配）。
+     *
+     * @param handle 由 `OfferService()` 返回的本地 Offer 句柄。
+     * @return 若引擎运行且句柄有效返回对应的非零 `provider_epoch`，否则返回 `0`。
+     */
+    [[nodiscard]] std::uint64_t QueryOfferEpoch(OfferHandle handle) const noexcept;
+
+    /**
      * @brief 注册服务可用性监听并主动发送一次 `kFind` 探测报文；若本地发现表已有匹配服务，
      *        将异步投递到 `EventLoop` 触发初始 `kAvailable` 通知（绝不在本调用栈同步重入）。
      *

@@ -1933,4 +1933,28 @@ DiscoveryDiagnostics ServiceDiscovery::SnapshotDiagnostics() const noexcept {
     return snap;
 }
 
+std::uint64_t ServiceDiscovery::QueryOfferEpoch(OfferHandle handle) const noexcept {
+    if (!handle.IsValid()) {
+        return 0U;
+    }
+    std::shared_ptr<Impl> state{};
+    {
+        axon::osal::LockGuard lock(impl_mutex_);
+        state = impl_;
+    }
+    if (state == nullptr) {
+        return 0U;
+    }
+    axon::osal::LockGuard lock(state->mutex);
+    if (!state->running) {
+        return 0U;
+    }
+    for (const LocalOfferEntry& entry : state->local_offers) {
+        if (entry.handle == handle) {
+            return entry.provider_epoch;
+        }
+    }
+    return 0U;
+}
+
 }  // namespace axon::soa

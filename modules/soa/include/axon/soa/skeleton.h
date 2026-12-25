@@ -418,6 +418,7 @@ public:
                                       MakeSoaError(axon::core::StatusCode::kUnavailable));
                         return;
                     }
+                    snapshot.provider_epoch = CurrentOfferEpoch(weak_impl);
                     ReplyTypedResponse(weak_impl, ctx, snapshot, codec);
 #if defined(__cpp_exceptions)
                 } catch (...) {
@@ -522,7 +523,9 @@ public:
                         return;
                     }
 
-                    FieldValue<T> pub_snapshot{std::move(accepted_for_pub), next_version};
+                    const std::uint64_t offer_epoch = CurrentOfferEpoch(weak_impl);
+                    FieldValue<T> pub_snapshot{std::move(accepted_for_pub), next_version,
+                                               offer_epoch};
                     if (state->notifier_pub.IsReady()) {
                         const auto pub_res = state->notifier_pub.Publish(pub_snapshot);
                         if (!pub_res.HasValue()) {
@@ -531,7 +534,8 @@ public:
                         }
                     }
 
-                    FieldValue<T> reply_snapshot{std::move(accepted_for_reply), next_version};
+                    FieldValue<T> reply_snapshot{std::move(accepted_for_reply), next_version,
+                                                 offer_epoch};
                     ReplyTypedResponse(weak_impl, ctx, reply_snapshot, codec);
 #if defined(__cpp_exceptions)
                 } catch (...) {
@@ -712,6 +716,9 @@ private:
 
     [[nodiscard]] static bool IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept;
 
+    [[nodiscard]] static std::uint64_t CurrentOfferEpoch(
+        const std::weak_ptr<Impl>& weak_impl) noexcept;
+
     static void ReplyErrorFor(const std::weak_ptr<Impl>& weak_impl, axon::comm::RpcContext& ctx,
                               axon::core::ErrorCode error) noexcept;
 
@@ -842,6 +849,8 @@ public:
      * @return 成功返回 `Result<void>::Ok()`；字段未初始化/已停止、所属服务未上线或已停机
      *         返回 `kUnavailable`；拷贝值内存分配失败返回 `kInternalError`；底层发布失败
      *         返回对应 `ErrorCode`。
+     * @note 线性化提交发生在锁内；若提交后瞬时并发 `StopOfferService()` 导致 Notifier 返回
+     *       `kUnavailable` 或底层发布失败，本地权威缓存与递增后的版本号仍已生效。
      */
     [[nodiscard]] axon::core::Result<void> Update(const T& new_value) noexcept {
         const std::shared_ptr<State> state = state_;
@@ -880,7 +889,8 @@ public:
             next_version = state->current.version;
         }
 
-        FieldValue<T> snapshot{std::move(pub_copy), next_version};
+        const std::uint64_t offer_epoch = ServiceSkeleton::CurrentOfferEpoch(state->owner);
+        FieldValue<T> snapshot{std::move(pub_copy), next_version, offer_epoch};
         if (!ServiceSkeleton::IsSkeletonOffered(state->owner)) {
             return axon::core::Result<void>::Err(
                 MakeSoaError(axon::core::StatusCode::kUnavailable));
@@ -889,7 +899,7 @@ public:
     }
 
     /**
-     * @brief 线程安全读取当前权威字段值快照（含单调版本号）。
+     * @brief 线程安全读取当前权威字段值快照（含单调版本号与当前 Offer 代次）。
      *
      * @return 成功返回 `FieldValue<T>` 值拷贝；字段未初始化或已停止返回 `kUnavailable`；
      *         拷贝内存不足返回 `kInternalError`。
@@ -903,12 +913,17 @@ public:
 #if defined(__cpp_exceptions)
         try {
 #endif
-            axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
-            if (state->stopped) {
-                return axon::core::Result<FieldValue<T>>::Err(
-                    MakeSoaError(axon::core::StatusCode::kUnavailable));
+            FieldValue<T> snap{};
+            {
+                axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+                if (state->stopped) {
+                    return axon::core::Result<FieldValue<T>>::Err(
+                        MakeSoaError(axon::core::StatusCode::kUnavailable));
+                }
+                snap = state->current;
             }
-            return axon::core::Result<FieldValue<T>>::Ok(state->current);
+            snap.provider_epoch = ServiceSkeleton::CurrentOfferEpoch(state->owner);
+            return axon::core::Result<FieldValue<T>>::Ok(std::move(snap));
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return axon::core::Result<FieldValue<T>>::Err(

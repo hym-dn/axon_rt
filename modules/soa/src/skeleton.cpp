@@ -169,6 +169,7 @@ struct ServiceSkeleton::Impl {
 
     SkeletonState state{SkeletonState::kIdle};
     std::atomic<bool> offered_atomic{false};
+    std::atomic<std::uint64_t> offer_epoch_atomic{0U};
     OfferHandle offer_handle{};
     std::size_t active_registrations{0U};
     std::size_t active_discovery_ops{0U};
@@ -408,6 +409,11 @@ void ServiceSkeleton::RecordReplyFailureFor(const std::weak_ptr<Impl>& weak_impl
 bool ServiceSkeleton::IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept {
     const auto impl = weak_impl.lock();
     return impl != nullptr && impl->offered_atomic.load(std::memory_order_acquire);
+}
+
+std::uint64_t ServiceSkeleton::CurrentOfferEpoch(const std::weak_ptr<Impl>& weak_impl) noexcept {
+    const auto impl = weak_impl.lock();
+    return (impl != nullptr) ? impl->offer_epoch_atomic.load(std::memory_order_acquire) : 0U;
 }
 
 axon::core::Result<axon::comm::Publisher> ServiceSkeleton::CreateEventPublisherInternal(
@@ -1168,6 +1174,8 @@ axon::core::Result<ServiceOpStatus> ServiceSkeleton::OfferService() noexcept {
     }
 
     const auto offer_res = impl_->discovery->OfferService(offer_req);
+    const std::uint64_t assigned_epoch =
+        offer_res.HasValue() ? impl_->discovery->QueryOfferEpoch(offer_res.Value()) : 0U;
     OfferHandle rollback_handle{};
     axon::core::Result<ServiceOpStatus> final_res =
         axon::core::Result<ServiceOpStatus>::Ok(ServiceOpStatus::kOk);
@@ -1176,6 +1184,7 @@ axon::core::Result<ServiceOpStatus> ServiceSkeleton::OfferService() noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
         if (!offer_res.HasValue()) {
             impl_->offered_atomic.store(false, std::memory_order_release);
+            impl_->offer_epoch_atomic.store(0U, std::memory_order_release);
             if (impl_->state == SkeletonState::kOffering) {
                 impl_->state = SkeletonState::kIdle;
             }
@@ -1187,11 +1196,13 @@ axon::core::Result<ServiceOpStatus> ServiceSkeleton::OfferService() noexcept {
             }
         } else if (impl_->state != SkeletonState::kOffering) {
             impl_->offered_atomic.store(false, std::memory_order_release);
+            impl_->offer_epoch_atomic.store(0U, std::memory_order_release);
             rollback_handle = offer_res.Value();
             final_res = axon::core::Result<ServiceOpStatus>::Err(
                 MakeSoaError(axon::core::StatusCode::kUnavailable));
         } else {
             impl_->offer_handle = offer_res.Value();
+            impl_->offer_epoch_atomic.store(assigned_epoch, std::memory_order_release);
             impl_->state = SkeletonState::kOffered;
             final_res = axon::core::Result<ServiceOpStatus>::Ok(ServiceOpStatus::kOk);
         }

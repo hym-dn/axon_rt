@@ -4469,6 +4469,32 @@ void TestFieldOutOfOrderVersionDropAndRestartResync() {
         AXON_EXPECT(seen_versions[1] == 6U);
     }
 
+    // 风险 1 回归：新代次 Notifier 抢先于服务发现 kRestarted 到达（客户端 provider_epoch_atomic
+    // 尚未更新），凭借帧内自描述 provider_epoch 必须立即重置水位接收 version=1，并拒绝滞后旧代次
+    const auto g_cur = fp.Get();
+    AXON_EXPECT(g_cur.HasValue() && g_cur.Value().provider_epoch > 0U);
+    const std::uint64_t old_epoch = g_cur.Value().provider_epoch;
+    const std::uint64_t ahead_epoch = old_epoch + 100U;
+    AXON_EXPECT(
+        raw_pub.Publish(FieldValue<HvacTempValue>{HvacTempValue{175, 1U}, 1U, ahead_epoch})
+            .HasValue());
+    // 注入一条旧代次更高版本号（old_epoch, version=99）的延迟帧，必须被严格拒绝
+    AXON_EXPECT(
+        raw_pub.Publish(FieldValue<HvacTempValue>{HvacTempValue{299, 5U}, 99U, old_epoch})
+            .HasValue());
+    AXON_EXPECT(
+        raw_pub.Publish(FieldValue<HvacTempValue>{HvacTempValue{176, 2U}, 2U, ahead_epoch})
+            .HasValue());
+    {
+        axon::osal::UniqueLock lock(mtx);
+        AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500), [&]() noexcept {
+            return seen_versions.size() >= 4U && seen_versions.back() == 2U;
+        }));
+        AXON_EXPECT(seen_versions.size() == 4U);
+        AXON_EXPECT(seen_versions[2] == 1U);
+        AXON_EXPECT(seen_versions[3] == 2U);
+    }
+
     // 模拟服务端进程重启（新 Skeleton 重新 Offer 产生更高 provider_epoch，版本重置回 1）
     std::atomic<bool> saw_restarted{false};
     auto avail_fn = [&saw_restarted](ServiceAvailability av, const DiscoveredServiceView&) {
@@ -4488,24 +4514,363 @@ void TestFieldOutOfOrderVersionDropAndRestartResync() {
     AXON_EXPECT(skel2.OfferService().HasValue());
     AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
 
-    // 新实例 epoch 变更后，version==1 的 Get 与 version==2 的 Notifier 均须被正常接受（未被旧水位 6 拦截）
-    const auto g_new = fp.Get();
+    // 重建 FieldProxy 验证真实新实例（高于原 old_epoch）的 Get(version==1) 与 Notifier(version==2)
+    sub.Stop();
+    fp.Stop();
+    FieldProxy<HvacTempValue> fp2 = proxy.Field<HvacTempValue>("temp");
+    std::vector<std::uint64_t> seen_v2{};
+    auto sub2 = fp2.Subscribe([&](const FieldValue<HvacTempValue>& fv) {
+                       {
+                           axon::osal::LockGuard lock(mtx);
+                           seen_v2.push_back(fv.version);
+                       }
+                       cv.NotifyAll();
+                   })
+                    .Value();
+    const auto g_new = fp2.Get();
     AXON_EXPECT(g_new.HasValue() && g_new.Value().version == 1U &&
-                g_new.Value().value.celsius_x10 == 190);
+                g_new.Value().value.celsius_x10 == 190 && g_new.Value().provider_epoch > old_epoch);
     AXON_EXPECT(f2.Update(HvacTempValue{195, 2U}).HasValue());
     {
         axon::osal::UniqueLock lock(mtx);
         AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500), [&]() noexcept {
-            return seen_versions.size() >= 3U && seen_versions.back() == 2U;
+            return !seen_v2.empty() && seen_v2.back() == 2U;
         }));
     }
 
     raw_pub.Stop();
-    sub.Stop();
-    fp.Stop();
+    sub2.Stop();
+    fp2.Stop();
     proxy.Stop();
     f2.Stop();
     skel2.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestFieldHotPathZeroHeapGuard() {
+    using namespace axon::soa;
+
+    const std::string long_bus = "long_field_zero_heap_transport_domain_over32_bytes";
+    const std::string long_svc = "LongFieldZeroHeapVehicleServiceName_Over32Bytes";
+    const std::string long_fld = "long_field_name_exceeding_32_bytes_sso_limit";
+    AXON_EXPECT(long_bus.size() > 32U && long_svc.size() > 32U && long_fld.size() > 32U &&
+                long_fld.size() <= detail::kMaxFieldNameLen);
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    cfg.default_transport_name = long_bus;
+    axon::comm::TransportEntryConfig tr{};
+    tr.name = long_bus;
+    tr.kind = axon::comm::TransportKind::kInProc;
+    cfg.transports.push_back(tr);
+
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.sd_transport_name = long_bus;
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    const ServiceInstanceId id{long_svc, 1U, {1U, 0U}};
+    auto iam = std::make_shared<FieldIamController>();
+    SkeletonOptions skel_opt{};
+    skel_opt.rpc_qos.transport_name = long_bus;
+    ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id, iam, skel_opt).Value();
+
+    axon::comm::QosPolicy e2e_qos{};
+    e2e_qos.transport_name = long_bus;
+    e2e_qos.e2e.enabled = true;
+    e2e_qos.e2e.data_id = 0x5151U;
+    e2e_qos.e2e.max_delta_counter = 2U;
+
+    FieldSkeleton<HvacTempValue> field =
+        skel.CreateField<HvacTempValue>(
+                long_fld, HvacTempValue{220, 2U},
+                [](const HvacTempValue& req) -> axon::core::Result<HvacTempValue> {
+                    if (req.celsius_x10 > 300) {
+                        return axon::core::Result<HvacTempValue>::Err(
+                            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+                    }
+                    return axon::core::Result<HvacTempValue>::Ok(req);
+                },
+                e2e_qos)
+            .Value();
+    AXON_EXPECT(skel.OfferService().HasValue());
+
+    ProxyOptions px_opt{};
+    px_opt.rpc_qos.transport_name = long_bus;
+    px_opt.default_rpc_timeout_ms = 500U;
+    ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id, px_opt).Value();
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+    FieldProxy<HvacTempValue> fp = proxy.Field<HvacTempValue>(long_fld, e2e_qos);
+
+    std::atomic<std::uint32_t> val_hits{0U};
+    std::atomic<std::uint32_t> sample_valid_hits{0U};
+    std::atomic<std::uint32_t> sample_err_hits{0U};
+
+    auto sub_val = fp.Subscribe([&val_hits](const FieldValue<HvacTempValue>&) {
+                         val_hits.fetch_add(1U, std::memory_order_release);
+                     })
+                       .Value();
+    E2ESmConfig sm_cfg{};
+    sm_cfg.min_ok_state_init = 1U;
+    sm_cfg.window_size = 4U;
+    auto sub_smp = fp.SubscribeSample(
+                         [&](const Sample<FieldValue<HvacTempValue>>& s) {
+                             if (s.value_valid) {
+                                 sample_valid_hits.fetch_add(1U, std::memory_order_release);
+                             } else {
+                                 sample_err_hits.fetch_add(1U, std::memory_order_release);
+                             }
+                         },
+                         e2e_qos, sm_cfg)
+                       .Value();
+
+    // 预建无 E2E 原始发布器以构造 0 堆 E2E 异常帧与乱序旧版本帧
+    detail::RouteStackBuf tbuf{};
+    const std::string_view fld_topic = detail::FormatFieldNotifierTopic(id, long_fld, tbuf);
+    axon::comm::QosPolicy raw_qos{};
+    raw_qos.transport_name = long_bus;
+    auto bad_e2e_pub = runtime.CreatePublisher(fld_topic, raw_qos).Value();
+    auto stale_e2e_pub = runtime.CreateTypedPublisher<FieldValue<HvacTempValue>>(fld_topic, e2e_qos)
+                             .Value();
+
+    // 预热冷路径一次，确保 RPC/EventLoop 线程和初始快照已就绪
+    AXON_EXPECT(fp.Get().HasValue());
+    AXON_EXPECT(field.Update(HvacTempValue{221, 2U}).HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && (val_hits.load(std::memory_order_acquire) < 1U ||
+                     sample_valid_hits.load(std::memory_order_acquire) < 1U);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(val_hits.load(std::memory_order_acquire) >= 1U);
+    AXON_EXPECT(sample_valid_hits.load(std::memory_order_acquire) >= 1U);
+
+    // 停掉 SD 周期心跳外的干扰：开启全局 operator new 守卫，覆盖全部 Field 热路径严格 0 堆
+    const std::uint32_t val_before = val_hits.load(std::memory_order_acquire);
+    const std::uint32_t smp_before = sample_valid_hits.load(std::memory_order_acquire);
+    const std::uint32_t err_before = sample_err_hits.load(std::memory_order_acquire);
+    const std::array<std::uint8_t, 4U> corrupt_bytes = {0xFFU, 0x00U, 0xAAU, 0x55U};
+
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+
+    // 1. FieldSkeleton::IsReady / Topic / Get / Update
+    AXON_EXPECT(field.IsReady());
+    AXON_EXPECT(!field.Topic().empty());
+    const auto sk_get = field.Get();
+    AXON_EXPECT(sk_get.HasValue() && sk_get.Value().provider_epoch > 0U);
+    AXON_EXPECT(field.Update(HvacTempValue{230, 3U}).HasValue());
+
+    // 2. FieldProxy::Get / Set（接受 + validator 拒绝）
+    const auto px_get = fp.Get();
+    AXON_EXPECT(px_get.HasValue() && px_get.Value().value.celsius_x10 == 230);
+    const auto px_set_ok = fp.Set(HvacTempValue{240, 4U});
+    AXON_EXPECT(px_set_ok.HasValue() && px_set_ok.Value().value.celsius_x10 == 240);
+    const auto px_set_rej = fp.Set(HvacTempValue{500, 1U});
+    AXON_EXPECT(!px_set_rej.HasValue() &&
+                px_set_rej.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    // 3. 乱序旧版本 Notifier 丢弃（version=1 < 当前水位）
+    const FieldValue<HvacTempValue> stale_fv{HvacTempValue{180, 1U}, 1U,
+                                             sk_get.Value().provider_epoch};
+    AXON_EXPECT(stale_e2e_pub.Publish(stale_fv).HasValue());
+
+    // 4. E2E 异常帧交付 SubscribeSample（value_valid == false）
+    AXON_EXPECT(
+        bad_e2e_pub.Publish(axon::core::ConstByteSpan(corrupt_bytes.data(), corrupt_bytes.size()))
+            .HasValue());
+
+    for (std::uint32_t i = 0U;
+         i < 80U && (val_hits.load(std::memory_order_acquire) < val_before + 2U ||
+                     sample_valid_hits.load(std::memory_order_acquire) < smp_before + 2U ||
+                     sample_err_hits.load(std::memory_order_acquire) < err_before + 1U);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+
+    g_track_global_allocs.store(false, std::memory_order_release);
+    AXON_EXPECT(val_hits.load(std::memory_order_acquire) == val_before + 2U);
+    AXON_EXPECT(sample_valid_hits.load(std::memory_order_acquire) == smp_before + 2U);
+    AXON_EXPECT(sample_err_hits.load(std::memory_order_acquire) >= err_before + 1U);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+
+    stale_e2e_pub.Stop();
+    bad_e2e_pub.Stop();
+    sub_smp.Stop();
+    sub_val.Stop();
+    fp.Stop();
+    proxy.Stop();
+    field.Stop();
+    skel.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestFieldConcurrencyDrainAndSelfReentrantStop() {
+    using namespace axon::soa;
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    // 1. set_validator 内自重入 FieldSkeleton::Stop() 零死锁；慢 validator 外部 Stop() 同步排空
+    {
+        const ServiceInstanceId id{"FieldDrainSkelSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        FieldSkeleton<HvacTempValue> self_stop_fld{};
+        self_stop_fld =
+            skel.CreateField<HvacTempValue>(
+                    "self_stop", HvacTempValue{200, 1U},
+                    [&self_stop_fld](
+                        const HvacTempValue& req) -> axon::core::Result<HvacTempValue> {
+                        self_stop_fld.Stop();
+                        return axon::core::Result<HvacTempValue>::Ok(req);
+                    })
+                .Value();
+
+        axon::osal::Mutex gate_mtx{};
+        axon::osal::ConditionVariable gate_cv{};
+        bool validator_entered = false;
+        std::atomic<bool> validator_finished{false};
+        FieldSkeleton<HvacTempValue> slow_fld =
+            skel.CreateField<HvacTempValue>(
+                    "slow_val", HvacTempValue{200, 1U},
+                    [&](const HvacTempValue& req) -> axon::core::Result<HvacTempValue> {
+                        {
+                            axon::osal::LockGuard lock(gate_mtx);
+                            validator_entered = true;
+                        }
+                        gate_cv.NotifyAll();
+                        axon::osal::SleepFor(axon::osal::Milliseconds(80));
+                        validator_finished.store(true, std::memory_order_release);
+                        return axon::core::Result<HvacTempValue>::Ok(req);
+                    })
+                .Value();
+
+        AXON_EXPECT(skel.OfferService().HasValue());
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+        // 自重入 Stop：Set 返回 kUnavailable 且绝不死锁
+        FieldProxy<HvacTempValue> fp_self = proxy.Field<HvacTempValue>("self_stop");
+        const auto self_res = fp_self.Set(HvacTempValue{210, 2U});
+        AXON_EXPECT(!self_res.HasValue() &&
+                    self_res.Error().code == axon::core::StatusCode::kUnavailable);
+
+        // 并发慢 validator + 外部 FieldSkeleton::Stop()：Stop 必须阻塞至 validator 完全退出
+        FieldProxy<HvacTempValue> fp_slow = proxy.Field<HvacTempValue>("slow_val");
+        axon::osal::Thread caller{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "fld_slow_set";
+        AXON_EXPECT(caller
+                        .Start(tcfg,
+                               [&fp_slow]() noexcept {
+                                   const auto r = fp_slow.Set(HvacTempValue{250, 2U});
+                                   AXON_EXPECT(!r.HasValue());
+                               })
+                        .HasValue());
+        {
+            axon::osal::UniqueLock lock(gate_mtx);
+            AXON_EXPECT(gate_cv.WaitFor(lock, axon::osal::Milliseconds(1000),
+                                        [&validator_entered]() noexcept {
+                                            return validator_entered;
+                                        }));
+        }
+        slow_fld.Stop();
+        AXON_EXPECT(validator_finished.load(std::memory_order_acquire));
+        caller.Join();
+
+        fp_slow.Stop();
+        fp_self.Stop();
+        proxy.Stop();
+        self_stop_fld.Stop();
+        skel.Stop();
+    }
+
+    // 2. Notifier 回调自重入 FieldProxy::Stop() 零死锁 + 慢回调外部 Stop() 排空 + 同名 Event/Field
+    //    在 ServiceProxy::GetE2EState() 互不冲突（P1-2）
+    {
+        const ServiceInstanceId id{"FieldDrainProxySvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        axon::comm::QosPolicy e2e_qos{};
+        e2e_qos.e2e.enabled = true;
+        e2e_qos.e2e.data_id = 0x6262U;
+        e2e_qos.e2e.max_delta_counter = 2U;
+
+        EventPublisher<Batch3BEventSample> ev_same =
+            skel.CreateEvent<Batch3BEventSample>("temp", e2e_qos).Value();
+        FieldSkeleton<HvacTempValue> fld_same =
+            skel.CreateField<HvacTempValue>("temp", HvacTempValue{200, 1U}, {}, e2e_qos).Value();
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+        FieldProxy<HvacTempValue> fp = proxy.Field<HvacTempValue>("temp", e2e_qos);
+        E2ESmConfig sm_cfg{};
+        sm_cfg.min_ok_state_init = 1U;
+        sm_cfg.window_size = 4U;
+
+        // 先订阅同名 Field Sample 并推进到 kValid；Event 未收到帧时 GetE2EState("temp") 须仍为 kNoData
+        std::atomic<bool> fld_smp_got{false};
+        auto fld_sub = fp.SubscribeSample(
+                             [&fld_smp_got](const Sample<FieldValue<HvacTempValue>>& s) {
+                                 if (s.value_valid && s.sm_state == E2ESmState::kValid) {
+                                     fld_smp_got.store(true, std::memory_order_release);
+                                 }
+                             },
+                             e2e_qos, sm_cfg)
+                           .Value();
+        auto ev_sub = proxy
+                          .SubscribeEventSample<Batch3BEventSample>(
+                              "temp", [](const Sample<Batch3BEventSample>&) {}, e2e_qos, sm_cfg)
+                          .Value();
+        AXON_EXPECT(fld_same.Update(HvacTempValue{215, 2U}).HasValue());
+        for (std::uint32_t i = 0U; i < 60U && !fld_smp_got.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(fld_smp_got.load(std::memory_order_acquire));
+        AXON_EXPECT(proxy.GetE2EState("temp") == E2ESmState::kNoData);
+
+        // Notifier 回调自重入 fp.Stop() 零死锁
+        std::atomic<bool> self_stopped{false};
+        auto reent_sub = fp.Subscribe([&](const FieldValue<HvacTempValue>&) {
+                               fp.Stop();
+                               self_stopped.store(true, std::memory_order_release);
+                           })
+                             .Value();
+        AXON_EXPECT(fld_same.Update(HvacTempValue{225, 3U}).HasValue());
+        for (std::uint32_t i = 0U; i < 60U && !self_stopped.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(self_stopped.load(std::memory_order_acquire));
+
+        reent_sub.Stop();
+        ev_sub.Stop();
+        fld_sub.Stop();
+        fp.Stop();
+        proxy.Stop();
+        fld_same.Stop();
+        ev_same.Stop();
+        skel.Stop();
+    }
+
     sd.Stop();
     runtime.Stop();
 }
@@ -4698,6 +5063,63 @@ void TestApplicationStateMachineAndEventDrivenShutdown() {
         AXON_EXPECT(app.Stop().HasValue());
     }
 
+    // 1c. ShutdownHook 内自重入 Stop() 返回 kInvalidArgument 不死锁（风险 2.1）
+    {
+        SoaConfig cfg{};
+        cfg.comm.io.worker_threads = 1U;
+        Application* app_ptr = nullptr;
+        axon::core::StatusCode shutdown_reentrant_code = axon::core::StatusCode::kOk;
+        Application app(
+            cfg, {}, [&](ServiceFramework&) {
+                const auto r = app_ptr->Stop();
+                shutdown_reentrant_code =
+                    r.HasValue() ? axon::core::StatusCode::kOk : r.Error().code;
+            });
+        app_ptr = &app;
+        AXON_EXPECT(app.Start().HasValue());
+        AXON_EXPECT(app.Stop().HasValue());
+        AXON_EXPECT(shutdown_reentrant_code == axon::core::StatusCode::kInvalidArgument);
+        AXON_EXPECT(app.GetState() == Application::State::kStopped);
+    }
+
+    // 1d. 并发 Run() + Stop() 启动窗口竞态与立即析构压测（风险 2.2，零 UAF / 零死锁）
+    for (std::uint32_t round = 0U; round < 6U; ++round) {
+        axon::osal::ResetShutdownRequest();
+        axon::osal::Mutex init_mtx{};
+        axon::osal::ConditionVariable init_cv{};
+        bool in_init = false;
+        SoaConfig cfg{};
+        cfg.comm.io.worker_threads = 1U;
+        auto app = std::make_unique<Application>(
+            cfg, [&](ServiceFramework&) -> axon::core::Result<void> {
+                {
+                    axon::osal::LockGuard lock(init_mtx);
+                    in_init = true;
+                }
+                init_cv.NotifyAll();
+                axon::osal::SleepFor(axon::osal::Milliseconds(10));
+                return axon::core::Result<void>::Ok();
+            });
+        axon::osal::Thread run_thr{};
+        axon::osal::ThreadConfig rcfg{};
+        rcfg.name = "app_race_run";
+        int run_rc = -1;
+        Application* raw_app = app.get();
+        AXON_EXPECT(run_thr
+                        .Start(rcfg, [raw_app, &run_rc]() noexcept { run_rc = raw_app->Run(); })
+                        .HasValue());
+        {
+            axon::osal::UniqueLock lock(init_mtx);
+            AXON_EXPECT(init_cv.WaitFor(lock, axon::osal::Milliseconds(1000),
+                                        [&in_init]() noexcept { return in_init; }));
+        }
+        // 在 Run() 刚进入 Start()/InitHook 窗口内发起 Stop()：Stop() 须等 Run() 完全退出再返回
+        AXON_EXPECT(app->Stop().HasValue());
+        app.reset();
+        run_thr.Join();
+        AXON_EXPECT(run_rc == 0);
+    }
+
     // 2. InitHook 异常隔离回滚
     {
         SoaConfig cfg{};
@@ -4851,6 +5273,8 @@ int main() {
     TestProxyAndEventRedTeamConcurrencyDrainAndSelfReentrantStop();
     TestFieldFullDuplexGetSetUpdateAndReadOnly();
     TestFieldOutOfOrderVersionDropAndRestartResync();
+    TestFieldHotPathZeroHeapGuard();
+    TestFieldConcurrencyDrainAndSelfReentrantStop();
     TestServiceFrameworkLifecycleEnvMergeAndFactories();
     TestApplicationStateMachineAndEventDrivenShutdown();
 

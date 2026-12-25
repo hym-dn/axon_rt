@@ -97,6 +97,9 @@ int Application::Run() noexcept {
             return 1;
         }
         if (state_ == State::kCreated) {
+            // 在释放锁调 Start() 前即占位 run_active_，杜绝启动窗口并发 Stop()+析构 UAF（风险 2.2）
+            run_active_ = true;
+            run_thread_tid_ = self_tid;
             need_start = true;
         } else if (state_ == State::kStopped) {
             return start_failed_ ? 1 : 0;
@@ -108,23 +111,21 @@ int Application::Run() noexcept {
         }
     }
 
+    auto release_run_slot = [this]() noexcept {
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(state_mutex_);
+            run_active_ = false;
+            run_thread_tid_ = 0U;
+        }
+        state_cv_.NotifyAll();
+    };
+
     if (need_start) {
         const auto start_res = Start();
         if (!start_res.HasValue()) {
+            release_run_slot();
             return 1;
         }
-        axon::osal::UniqueLock lock(state_mutex_);
-        if (run_active_) {
-            return 1;
-        }
-        if (state_ == State::kStopped) {
-            return start_failed_ ? 1 : 0;
-        }
-        if (state_ != State::kRunning) {
-            return 1;
-        }
-        run_active_ = true;
-        run_thread_tid_ = self_tid;
     }
 
     int exit_code = 0;
@@ -149,12 +150,7 @@ int Application::Run() noexcept {
         exit_code = 1;
     }
 
-    {
-        axon::osal::LockGuard<axon::osal::Mutex> guard(state_mutex_);
-        run_active_ = false;
-        run_thread_tid_ = 0U;
-    }
-    state_cv_.NotifyAll();
+    release_run_slot();
     return exit_code;
 }
 
@@ -187,6 +183,11 @@ axon::core::Result<void> Application::Stop() noexcept {
             return axon::core::Result<void>::Ok();
         }
         if (state_ == State::kStopping) {
+            if (stop_thread_tid_ == self_tid) {
+                // ShutdownHook 内自重入 Stop() 立即拒回，防止与外层 Stop() 永久自死锁（风险 2.1）
+                return axon::core::Result<void>::Err(
+                    MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+            }
             state_cv_.Wait(lock, [this, self_tid]() noexcept {
                 return state_ == State::kStopped && (!run_active_ || run_thread_tid_ == self_tid);
             });
@@ -195,10 +196,14 @@ axon::core::Result<void> Application::Stop() noexcept {
         if (state_ == State::kCreated) {
             state_ = State::kStopped;
             state_cv_.NotifyAll();
+            if (run_active_ && run_thread_tid_ != self_tid) {
+                state_cv_.Wait(lock, [this]() noexcept { return !run_active_; });
+            }
             return axon::core::Result<void>::Ok();
         }
 
         state_ = State::kStopping;
+        stop_thread_tid_ = self_tid;
         shutdown_requested_.store(true, std::memory_order_release);
         need_wake_run = run_active_;
     }
@@ -224,6 +229,7 @@ axon::core::Result<void> Application::Stop() noexcept {
 
     {
         axon::osal::UniqueLock lock(state_mutex_);
+        stop_thread_tid_ = 0U;
         state_ = State::kStopped;
         state_cv_.NotifyAll();
         if (run_active_ && run_thread_tid_ != self_tid) {

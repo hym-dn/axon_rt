@@ -360,6 +360,9 @@ public:
     [[nodiscard]] axon::core::Result<void> ResetOfferInterval(
         OfferHandle handle, axon::osal::Milliseconds interval) noexcept;
 
+    /// @brief 查询指定本地活跃 Offer 句柄的跨重启单调 `provider_epoch` 代次
+    [[nodiscard]] std::uint64_t QueryOfferEpoch(OfferHandle handle) const noexcept;
+
     /// @brief 诊断计数快照（用于监控/验收测试）
     [[nodiscard]] DiscoveryDiagnostics SnapshotDiagnostics() const noexcept;
 };
@@ -437,11 +440,12 @@ struct ProxyOptions {
     std::uint32_t default_rpc_timeout_ms{1000U}; ///< Call/AsyncCall 传入 0ms 时的默认超时（毫秒，须 >= 1）
 };
 
-/// @brief 带单调版本号的字段值快照（Field Getter/Setter/Notifier 共用载荷）
+/// @brief 带单调版本号与发布代次的字段值快照（Field Getter/Setter/Notifier 共用载荷）
 template <typename T>
 struct FieldValue {
-    T value{};                     ///< 字段值
-    std::uint64_t version{0U};     ///< Skeleton 实例内单调递增版本号（从 1 开始，重启后重置）
+    T value{};                         ///< 字段值
+    std::uint64_t version{0U};         ///< Skeleton 实例内单调递增版本号（从 1 开始，重启后重置）
+    std::uint64_t provider_epoch{0U};  ///< 发布方当前 Offer 代次（消除重启后 Notifier 抢跑 SD 事件的误丢帧）
 };
 
 /// @brief 回调分派交付的远端服务只读零拷贝视图（平凡可拷贝，全尺寸零堆分配；生命周期限于同步回调期）

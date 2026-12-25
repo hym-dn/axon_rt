@@ -405,19 +405,22 @@ struct ProxyOptions {
 };
 
 /**
- * @brief 带单调版本号的字段值快照（Field Getter / Setter / Notifier 共用线格式载荷）。
+ * @brief 带单调版本号与发布代次的字段值快照（Field Getter / Setter / Notifier 共用载荷）。
  *
  * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造）。
  * @details `version` 在同一 `ServiceSkeleton` 实例生命周期内从 `1` 开始单调递增；
- *          服务端重启后重置为 `1`，消费端 `FieldProxy` 依据 `provider_epoch` 变更自动清空旧水位。
+ *          `provider_epoch` 随帧携带当前 `OfferService()` 分配的跨重启单调代次（`0` 表示本地
+ *          尚未上线或兼容未显式填代次的帧），使消费端按 `(provider_epoch, version)` 严格字典序
+ *          判代，彻底消除重启后 Notifier 抢先于服务发现事件到达导致的误丢帧。
  */
 template <typename T>
 struct FieldValue {
-    T value{};                  ///< 字段当前权威业务值
-    std::uint64_t version{0U};  ///< Skeleton 实例内单调递增版本号（从 1 开始，重启后重置）
+    T value{};                         ///< 字段当前权威业务值
+    std::uint64_t version{0U};         ///< Skeleton 实例内单调递增版本号（从 1 开始，重启重置）
+    std::uint64_t provider_epoch{0U};  ///< 发布方当前 Offer 代次（跨重启严格递增，随帧自描述）
 
     /// @brief 声明编译期反射字段，支持 `axon::serde` 双线格式编解码。
-    AXON_SERDE_FIELDS(value, version)
+    AXON_SERDE_FIELDS(value, version, provider_epoch)
 };
 
 // =================================================================================================

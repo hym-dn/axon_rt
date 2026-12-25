@@ -629,6 +629,8 @@ public:
      * @param notifier_qos 可选默认 Notifier 订阅 QoS（在 `Subscribe` 未显式指定时生效）。
      * @return 返回强类型 `FieldProxy<T>` 句柄；若本代理未就绪或字段名/传输域非法，后续
      *         `Get`/`Set`/`Subscribe` 将确定性返回 `kUnavailable` 或 `kInvalidArgument`。
+     * @note 若极端内存耗尽（OOM）导致内部状态分配失败，将返回空 `FieldProxy<T>` 句柄，
+     *       后续读写操作确定性返回 `kUnavailable`。
      */
     template <typename T>
     [[nodiscard]] FieldProxy<T> Field(std::string_view field_name,
@@ -790,7 +792,8 @@ public:
             rpc_service, method_name, empty_req, prep.Value());
         if (resp.HasValue()) {
             const std::uint64_t epoch_after = ServiceProxy::CurrentProviderEpoch(proxy_impl);
-            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().version);
+            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().provider_epoch,
+                             resp.Value().version);
         }
         return resp;
     }
@@ -836,7 +839,8 @@ public:
                                                         prep.Value());
         if (resp.HasValue()) {
             const std::uint64_t epoch_after = ServiceProxy::CurrentProviderEpoch(proxy_impl);
-            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().version);
+            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().provider_epoch,
+                             resp.Value().version);
         }
         return resp;
     }
@@ -920,9 +924,10 @@ public:
                     if (!de_res.HasValue()) {
                         return;
                     }
-                    if (!AcceptNotifierVersion(st, sub_tracker,
-                                               ServiceProxy::CurrentProviderEpoch(px),
-                                               fv.version)) {
+                    const std::uint64_t effective_epoch =
+                        (fv.provider_epoch != 0U) ? fv.provider_epoch
+                                                  : ServiceProxy::CurrentProviderEpoch(px);
+                    if (!AcceptNotifierVersion(st, sub_tracker, effective_epoch, fv.version)) {
                         return;
                     }
                     cb(fv);
@@ -1027,8 +1032,11 @@ public:
                         const auto de_res =
                             axon::serde::DeserializeFrom(frame.payload, sample.value, codec);
                         if (de_res.HasValue()) {
-                            if (!AcceptNotifierVersion(st, sub_tracker,
-                                                       ServiceProxy::CurrentProviderEpoch(px),
+                            const std::uint64_t effective_epoch =
+                                (sample.value.provider_epoch != 0U)
+                                    ? sample.value.provider_epoch
+                                    : ServiceProxy::CurrentProviderEpoch(px);
+                            if (!AcceptNotifierVersion(st, sub_tracker, effective_epoch,
                                                        sample.value.version)) {
                                 return;
                             }
@@ -1157,13 +1165,30 @@ private:
     };
 
     static void RecordRpcVersion(const std::shared_ptr<State>& state, std::uint64_t epoch_before,
-                                 std::uint64_t epoch_after, std::uint64_t version) noexcept {
+                                 std::uint64_t epoch_after, std::uint64_t frame_epoch,
+                                 std::uint64_t version) noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
-        if (epoch_after != 0U && epoch_after != state->last_seen_epoch) {
+        const std::uint64_t resp_epoch =
+            (frame_epoch != 0U) ? frame_epoch : ((epoch_before == epoch_after) ? epoch_after : 0U);
+        if (epoch_after > state->last_seen_epoch) {
             state->last_seen_epoch = epoch_after;
             state->last_seen_version = 0U;
         }
-        // 若 RPC 飞行期间对端发生了重启（epoch 跃迁），禁止用旧代次响应污染新代次水位（P1-1）
+        if (resp_epoch != 0U) {
+            if (resp_epoch < state->last_seen_epoch) {
+                // 迟到的旧代次 RPC 响应：禁止污染当前更高代次水位
+                return;
+            }
+            if (resp_epoch > state->last_seen_epoch) {
+                state->last_seen_epoch = resp_epoch;
+                state->last_seen_version = version;
+                return;
+            }
+            if (version > state->last_seen_version) {
+                state->last_seen_version = version;
+            }
+            return;
+        }
         if (epoch_before != epoch_after) {
             return;
         }
@@ -1174,7 +1199,7 @@ private:
 
     [[nodiscard]] static bool AcceptNotifierVersion(const std::shared_ptr<State>& state,
                                                     const std::shared_ptr<SubVersionTracker>& sub,
-                                                    std::uint64_t current_epoch,
+                                                    std::uint64_t effective_epoch,
                                                     std::uint64_t version) noexcept {
         if (version == 0U) {
             return false;
@@ -1182,18 +1207,28 @@ private:
         std::uint64_t rpc_floor = 0U;
         {
             axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
-            if (current_epoch != 0U && current_epoch != state->last_seen_epoch) {
-                state->last_seen_epoch = current_epoch;
-                state->last_seen_version = 0U;
+            if (effective_epoch != 0U) {
+                if (effective_epoch < state->last_seen_epoch) {
+                    return false;
+                }
+                if (effective_epoch > state->last_seen_epoch) {
+                    state->last_seen_epoch = effective_epoch;
+                    state->last_seen_version = 0U;
+                }
             }
-            if (current_epoch == 0U || current_epoch == state->last_seen_epoch) {
+            if (effective_epoch == 0U || effective_epoch == state->last_seen_epoch) {
                 rpc_floor = state->last_seen_version;
             }
         }
         axon::osal::LockGuard<axon::osal::Mutex> sub_guard(sub->mutex);
-        if (current_epoch != 0U && current_epoch != sub->last_seen_epoch) {
-            sub->last_seen_epoch = current_epoch;
-            sub->last_seen_version = 0U;
+        if (effective_epoch != 0U) {
+            if (effective_epoch < sub->last_seen_epoch) {
+                return false;
+            }
+            if (effective_epoch > sub->last_seen_epoch) {
+                sub->last_seen_epoch = effective_epoch;
+                sub->last_seen_version = 0U;
+            }
         }
         if (version <= sub->last_seen_version || version < rpc_floor) {
             return false;
