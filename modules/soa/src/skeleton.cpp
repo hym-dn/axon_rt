@@ -179,6 +179,7 @@ struct ServiceSkeleton::Impl {
     std::vector<FixedSymbolName> registered_rpc_methods{};
     std::vector<FixedSymbolName> registered_oneway_methods{};
     std::vector<FixedSymbolName> registered_events{};
+    std::vector<FixedSymbolName> registered_fields{};
     std::vector<axon::comm::Subscriber> oneway_subscribers{};
     std::atomic<std::uint64_t> reply_errors{0U};
 
@@ -498,6 +499,249 @@ axon::core::Result<axon::comm::Publisher> ServiceSkeleton::CreateEventPublisherI
             MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
     return pub_res;
+}
+
+axon::core::Result<void> ServiceSkeleton::RegisterFieldInternal(
+    std::string_view field_name, const axon::comm::QosPolicy& notifier_qos,
+    FieldNotifierBindFn bind_notifier, TypedRpcDispatchFn get_dispatcher,
+    TypedRpcDispatchFn set_dispatcher) noexcept {
+    if (impl_ == nullptr) {
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+    if (!detail::IsValidUserSymbol(field_name, detail::kMaxFieldNameLen) ||
+        !detail::IsValidTransportName(notifier_qos.transport_name) || !bind_notifier ||
+        !get_dispatcher || !set_dispatcher) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    const std::string_view skeleton_domain = NormalizeTransportName(impl_->rpc_qos.transport_name);
+    if (!notifier_qos.transport_name.empty() &&
+        NormalizeTransportName(notifier_qos.transport_name) != skeleton_domain) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    detail::RouteStackBuf topic_buf{};
+    const std::string_view field_topic =
+        detail::FormatFieldNotifierTopic(impl_->id, field_name, topic_buf);
+    detail::RouteStackBuf get_buf{};
+    const std::string_view get_method = detail::FormatFieldGetterMethod(field_name, get_buf);
+    detail::RouteStackBuf set_buf{};
+    const std::string_view set_method = detail::FormatFieldSetterMethod(field_name, set_buf);
+    if (field_topic.empty() || get_method.empty() || set_method.empty()) {
+        return axon::core::Result<void>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    axon::comm::QosPolicy effective_qos{};
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        effective_qos = notifier_qos;
+        effective_qos.transport_name = impl_->rpc_qos.transport_name;
+        effective_qos.codec = impl_->rpc_qos.codec;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
+    }
+#endif
+
+    FixedSymbolName field_fixed{};
+    field_fixed.Assign(field_name);
+    FixedSymbolName get_fixed{};
+    get_fixed.Assign(get_method);
+    FixedSymbolName set_fixed{};
+    set_fixed.Assign(set_method);
+
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        if (impl_->state == SkeletonState::kStopping || impl_->state == SkeletonState::kStopped) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (impl_->state != SkeletonState::kIdle) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        }
+        if (ContainsName(impl_->registered_fields, field_name) ||
+            ContainsName(impl_->registered_rpc_methods, get_method) ||
+            ContainsName(impl_->registered_rpc_methods, set_method)) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kAlreadyExists));
+        }
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            impl_->registered_fields.push_back(field_fixed);
+            impl_->registered_rpc_methods.push_back(get_fixed);
+            impl_->registered_rpc_methods.push_back(set_fixed);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            EraseName(impl_->registered_fields, field_name);
+            EraseName(impl_->registered_rpc_methods, get_method);
+            EraseName(impl_->registered_rpc_methods, set_method);
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+        ++impl_->active_registrations;
+    }
+
+    auto make_guarded_handler =
+        [weak_impl = std::weak_ptr<Impl>(impl_)](FixedSymbolName method_fixed,
+                                                 TypedRpcDispatchFn fn)
+        -> axon::core::Result<axon::comm::RpcMethodHandler> {
+        axon::comm::RpcMethodHandler rpc_handler{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            rpc_handler = [weak_impl, method_fixed,
+                           disp = std::move(fn)](axon::comm::RpcContext& ctx) noexcept {
+                const auto impl = weak_impl.lock();
+                if (impl == nullptr) {
+                    return;
+                }
+                Impl::ScopedCallbackGuard cb_guard(impl);
+                if (!cb_guard.Entered()) {
+                    return;
+                }
+                if (!impl->offered_atomic.load(std::memory_order_acquire)) {
+                    ReplyErrorFor(weak_impl, ctx,
+                                  MakeSoaError(axon::core::StatusCode::kUnavailable));
+                    return;
+                }
+
+                const std::uint64_t peer_id = ctx.PeerClientId();
+                const std::uint64_t req_id = ctx.RequestHeader().correlation_id;
+                const std::string_view svc_view = impl->service_name_fixed.View();
+                const std::string_view method_view = method_fixed.View();
+
+                if (impl->access_controller != nullptr &&
+                    !impl->access_controller->IsAuthMethod(method_view)) {
+                    AccessRequest access_req{};
+                    access_req.peer_id = peer_id;
+                    access_req.request_id = req_id;
+                    access_req.service_name = svc_view;
+                    access_req.instance_id = impl->id.instance_id;
+                    access_req.version = impl->id.version;
+                    access_req.method_name = method_view;
+
+                    const AuthDecision decision = impl->access_controller->Authorize(access_req);
+                    if (decision != AuthDecision::kAllow) {
+                        const auto status_code = (decision == AuthDecision::kTokenExpired ||
+                                                  decision == AuthDecision::kIllegalToken)
+                                                     ? axon::core::StatusCode::kUnauthorized
+                                                     : axon::core::StatusCode::kPermissionDenied;
+                        ReplyErrorFor(weak_impl, ctx, MakeSoaError(status_code));
+                        return;
+                    }
+                }
+
+                CallContext call_ctx{};
+                call_ctx.peer_id = peer_id;
+                call_ctx.request_id = req_id;
+                call_ctx.service_name = svc_view;
+                call_ctx.instance_id = impl->id.instance_id;
+                call_ctx.version = impl->id.version;
+                call_ctx.method_name = method_view;
+
+#if defined(__cpp_exceptions)
+                try {
+#endif
+                    disp(call_ctx, ctx);
+#if defined(__cpp_exceptions)
+                } catch (...) {
+                    if (!ctx.HasReplied()) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kInternalError));
+                    }
+                }
+#endif
+            };
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<axon::comm::RpcMethodHandler>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+        return axon::core::Result<axon::comm::RpcMethodHandler>::Ok(std::move(rpc_handler));
+    };
+
+    auto rollback_reservations = [this, field_name, get_method, set_method]() noexcept {
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+            EraseName(impl_->registered_fields, field_name);
+            EraseName(impl_->registered_rpc_methods, get_method);
+            EraseName(impl_->registered_rpc_methods, set_method);
+            --impl_->active_registrations;
+        }
+        impl_->state_cv.NotifyAll();
+    };
+
+    auto get_handler_res = make_guarded_handler(get_fixed, std::move(get_dispatcher));
+    if (!get_handler_res.HasValue()) {
+        rollback_reservations();
+        return axon::core::Result<void>::Err(get_handler_res.Error());
+    }
+    auto set_handler_res = make_guarded_handler(set_fixed, std::move(set_dispatcher));
+    if (!set_handler_res.HasValue()) {
+        rollback_reservations();
+        return axon::core::Result<void>::Err(set_handler_res.Error());
+    }
+
+    auto pub_res = impl_->runtime->CreatePublisher(field_topic, effective_qos);
+    if (!pub_res.HasValue()) {
+        rollback_reservations();
+        return axon::core::Result<void>::Err(pub_res.Error());
+    }
+
+    const auto reg_get =
+        impl_->rpc_server.RegisterMethod(get_method, std::move(get_handler_res.Value()));
+    if (!reg_get.HasValue()) {
+        pub_res.Value().Stop();
+        rollback_reservations();
+        return reg_get;
+    }
+
+    const auto reg_set =
+        impl_->rpc_server.RegisterMethod(set_method, std::move(set_handler_res.Value()));
+    if (!reg_set.HasValue()) {
+        UnregisterRpcMethodBestEffort(impl_->rpc_server, get_method);
+        pub_res.Value().Stop();
+        rollback_reservations();
+        return reg_set;
+    }
+
+    bool stopped_during_create = false;
+    axon::comm::Publisher rollback_pub{};
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        if (impl_->state == SkeletonState::kStopping || impl_->state == SkeletonState::kStopped) {
+            EraseName(impl_->registered_fields, field_name);
+            EraseName(impl_->registered_rpc_methods, get_method);
+            EraseName(impl_->registered_rpc_methods, set_method);
+            rollback_pub = std::move(pub_res.Value());
+            stopped_during_create = true;
+            --impl_->active_registrations;
+        }
+    }
+    if (stopped_during_create) {
+        impl_->state_cv.NotifyAll();
+        UnregisterRpcMethodBestEffort(impl_->rpc_server, set_method);
+        UnregisterRpcMethodBestEffort(impl_->rpc_server, get_method);
+        rollback_pub.Stop();
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+
+    // 在 active_registrations > 0（OfferService 尚阻塞等待）期间完成 Notifier 绑定，杜绝竞态
+    bind_notifier(std::move(pub_res.Value()));
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        --impl_->active_registrations;
+    }
+    impl_->state_cv.NotifyAll();
+    return axon::core::Result<void>::Ok();
 }
 
 axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(

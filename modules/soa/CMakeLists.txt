@@ -5,12 +5,16 @@ axon_add_library(
         src/service_discovery.cpp
         src/skeleton.cpp
         src/proxy.cpp
+        src/framework.cpp
+        src/application.cpp
     HEADERS
         include/axon/soa/types.h
         include/axon/soa/service_discovery.h
         include/axon/soa/access_control.h
         include/axon/soa/skeleton.h
         include/axon/soa/proxy.h
+        include/axon/soa/framework.h
+        include/axon/soa/application.h
     PUBLIC_DEPS
         axon::base
         axon::osal

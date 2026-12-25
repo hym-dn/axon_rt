@@ -1,9 +1,9 @@
 /**
  * @file proxy.h
- * @brief 定义 `axon::soa` 服务消费端代理 `ServiceProxy`、事件订阅句柄 `EventSubscription`
- *        与非拥有零堆回调描述符（`AvailabilityCallback` / `SubscriptionStateCallback`）。
+ * @brief 定义 `axon::soa` 服务消费端代理 `ServiceProxy`、事件订阅句柄 `EventSubscription`、
+ *        强类型字段代理 `FieldProxy<T>` 与非拥有零堆回调描述符。
  *
- * @details **核心职责（Phase 3 Batch 3B）**：
+ * @details **核心职责（Phase 3 Batch 3B + 3C）**：
  *          - 绑定具体目标服务身份 `(service_name, instance_id, major, min_minor)` 与业务线格式
  *            强校验，自动订阅 `ServiceDiscovery` 服务上下线与重启（`kRestarted`）通知；
  *          - 提供强类型同步 `Call` 与单向 `CallOneWay`（稳态零堆、全尺寸两阶段零拷贝），以及
@@ -13,9 +13,11 @@
  *          - 提供强类型 `SubscribeEvent<T>`（启 E2E 自动过滤异常帧）与 `SubscribeEventSample<T>`
  *            （驱动 `E2EStateMachine` 并吐出完整 `Sample<T>`），同时支持 `GetE2EState()` 旁路查询
  *            与 `SubscriptionState` 状态流转通知；
+ *          - 提供强类型 `FieldProxy<T>`（`Get`/`Set`/`Subscribe`/`SubscribeSample`），基于
+ *            `FieldValue<T>::version` 单调递增过滤乱序旧通知，并在服务端 `provider_epoch`
+ *            变更（重启）时自动重置本地版本水位；
  *          - 通过 `CallbackGate` 与线程局部自重入检测确保 `EventSubscription::Stop()` 与
  *            `ServiceProxy::Stop()` 严格遵守“返回后不再有回调进入”的闭嘴原则。
- * @note `FieldProxy<T>` 按半小时评审量规划在 Batch 3C 合入。
  */
 
 #pragma once
@@ -28,12 +30,16 @@
 #include <axon/core/result.h>
 #include <axon/core/span.h>
 #include <axon/osal/clock.h>
+#include <axon/osal/sync.h>
 #include <axon/serde/serializer.h>
 #include <axon/soa/service_discovery.h>
 #include <axon/soa/types.h>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -43,6 +49,9 @@
 
 namespace axon::soa {
 
+template <typename T>
+class FieldProxy;
+
 namespace detail {
 
 struct ProxyCallbackLink {
@@ -51,6 +60,62 @@ struct ProxyCallbackLink {
 };
 static_assert(std::is_trivially_copyable_v<ProxyCallbackLink>,
               "ProxyCallbackLink 必须保持平凡可拷贝，确保线程局部回调栈节点零堆分配");
+
+/**
+ * @brief 获取当前线程局部 `FieldProxy` 回调栈头指针引用（供 `FieldProxy::Stop()` 自重入排空）。
+ *
+ * @return 当前线程的栈头指针引用。
+ */
+[[nodiscard]] inline ProxyCallbackLink*& ActiveFieldProxyCallbackHead() noexcept {
+    static thread_local ProxyCallbackLink* head = nullptr;
+    return head;
+}
+
+/**
+ * @brief 统计当前线程正在执行指定 `FieldProxy::State` 回调的重入深度。
+ *
+ * @param state_ptr 目标 `FieldProxy::State` 实例地址。
+ * @return 当前线程自重入深度计数。
+ */
+[[nodiscard]] inline std::size_t CountActiveFieldProxyCallbacks(const void* state_ptr) noexcept {
+    std::size_t count = 0U;
+    for (const ProxyCallbackLink* cur = ActiveFieldProxyCallbackHead(); cur != nullptr;
+         cur = cur->prev) {
+        if (cur->impl_ptr == state_ptr) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// @brief 内部 0 字节 Field Getter 请求体（供 `RpcClient::TypedCall` 零拷贝请求复用）。
+struct EmptyFieldGetRequest {
+    using AxonSerdeReflectTag = void;
+
+    /**
+     * @brief 零字段编译期反射访问器（可写重载）。
+     *
+     * @tparam Visitor 序列化访问器类型。
+     * @param visitor 占位访问器参数。
+     * @return 恒返回 `Result<void>::Ok()`。
+     */
+    template <typename Visitor>
+    [[nodiscard]] axon::core::Result<void> AxonSerdeVisit(Visitor&& visitor) noexcept {
+        return axon::serde::detail::VisitAll(std::forward<Visitor>(visitor));
+    }
+
+    /**
+     * @brief 零字段编译期反射访问器（只读重载）。
+     *
+     * @tparam Visitor 序列化访问器类型。
+     * @param visitor 占位访问器参数。
+     * @return 恒返回 `Result<void>::Ok()`。
+     */
+    template <typename Visitor>
+    [[nodiscard]] axon::core::Result<void> AxonSerdeVisit(Visitor&& visitor) const noexcept {
+        return axon::serde::detail::VisitAll(std::forward<Visitor>(visitor));
+    }
+};
 
 }  // namespace detail
 
@@ -557,6 +622,19 @@ public:
     [[nodiscard]] E2ESmState GetE2EState(std::string_view event_name) const noexcept;
 
     /**
+     * @brief 获取绑定到目标字段的强类型 `FieldProxy<T>` 代理句柄。
+     *
+     * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造）。
+     * @param field_name 目标字段逻辑名（`1..58B`，禁止 `__` 保留前缀与非法字符）。
+     * @param notifier_qos 可选默认 Notifier 订阅 QoS（在 `Subscribe` 未显式指定时生效）。
+     * @return 返回强类型 `FieldProxy<T>` 句柄；若本代理未就绪或字段名/传输域非法，后续
+     *         `Get`/`Set`/`Subscribe` 将确定性返回 `kUnavailable` 或 `kInvalidArgument`。
+     */
+    template <typename T>
+    [[nodiscard]] FieldProxy<T> Field(std::string_view field_name,
+                                      const axon::comm::QosPolicy& notifier_qos = {}) noexcept;
+
+    /**
      * @brief 停止代理（幂等）：注销发现监听、停止全部关联事件订阅、停止 `RpcClient` 与
      *        OneWay 发布器并同步排空在途回调（支持回调内自重入，不死锁）。
      *
@@ -567,6 +645,8 @@ public:
 
 private:
     friend class EventSubscription;
+    template <typename T>
+    friend class FieldProxy;
     struct Impl;
 
     using RawEventDispatchFn = std::function<void(const axon::comm::FrameView&, E2ESmState)>;
@@ -589,21 +669,580 @@ private:
 
     [[nodiscard]] const axon::serde::CodecConfig& ActiveCodecConfig() const noexcept;
 
+    [[nodiscard]] static const axon::serde::CodecConfig& CodecForImpl(
+        const std::shared_ptr<Impl>& impl_ref) noexcept;
+
+    [[nodiscard]] static std::uint64_t CurrentProviderEpoch(
+        const std::shared_ptr<Impl>& impl_ref) noexcept;
+
+    [[nodiscard]] static axon::core::StatusCode ValidateFieldSetup(
+        const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
+        const axon::comm::QosPolicy& notifier_qos) noexcept;
+
     [[nodiscard]] static axon::core::Result<axon::osal::Milliseconds> PrepareRpcCall(
         const std::shared_ptr<Impl>& impl_ref, std::string_view method_name,
         axon::osal::Milliseconds timeout, bool check_managed_thread,
         std::string_view& out_rpc_service, axon::comm::RpcClient*& out_client) noexcept;
 
+    [[nodiscard]] static axon::core::Result<axon::osal::Milliseconds> PrepareFieldRpcCall(
+        const std::shared_ptr<Impl>& impl_ref, std::string_view field_name, bool is_setter,
+        axon::osal::Milliseconds timeout, char* method_buf, std::size_t method_buf_cap,
+        std::string_view& out_rpc_service, std::string_view& out_method_name,
+        axon::comm::RpcClient*& out_client) noexcept;
+
     [[nodiscard]] axon::core::Result<std::shared_ptr<axon::comm::Publisher>> ResolveOneWayPublisher(
         std::string_view method_name, const axon::comm::QosPolicy& qos,
         bool& out_service_available) noexcept;
+
+    [[nodiscard]] static axon::core::Result<EventSubscription> SubscribeTopicCommon(
+        const std::shared_ptr<Impl>& impl_ref, std::string_view symbol_name, bool is_field,
+        const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,
+        SubscriptionStateCallback state_cb, RawEventDispatchFn dispatcher) noexcept;
 
     [[nodiscard]] axon::core::Result<EventSubscription> SubscribeEventInternal(
         std::string_view event_name, const axon::comm::QosPolicy& qos, bool use_e2e_sm,
         const E2ESmConfig& sm_cfg, SubscriptionStateCallback state_cb,
         RawEventDispatchFn dispatcher) noexcept;
 
+    [[nodiscard]] static axon::core::Result<EventSubscription> SubscribeFieldInternal(
+        const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
+        const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,
+        SubscriptionStateCallback state_cb, RawEventDispatchFn dispatcher) noexcept;
+
     std::shared_ptr<Impl> impl_{};
 };
+
+/**
+ * @brief SOA 强类型 Field 消费端代理句柄（独占移动语义，支持 `Get` / `Set` / `Subscribe`）。
+ *
+ * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造）。
+ * @details 内部记录当前 `provider_epoch` 与已见最高 `FieldValue<T>::version`：
+ *          - Notifier 到达的乱序旧版本（`version <= 已见版本`）将被自动丢弃；
+ *          - 服务端以更高 `provider_epoch` 重启后，本地版本水位自动清零，可重新同步初值。
+ */
+template <typename T>
+class FieldProxy : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空字段代理句柄（不可用，须通过 `ServiceProxy::Field<T>()` 获取）。
+    FieldProxy() noexcept = default;
+
+    /**
+     * @brief 移动构造函数，接管源字段代理句柄所有权。
+     *
+     * @param other 待转移所有权的源 `FieldProxy` 对象。
+     */
+    FieldProxy(FieldProxy&& other) noexcept : state_(std::move(other.state_)) {}
+
+    /**
+     * @brief 移动赋值运算符，先停止当前字段代理再接管源句柄所有权。
+     *
+     * @param other 待转移所有权的源 `FieldProxy` 对象。
+     * @return 当前对象自身引用。
+     */
+    FieldProxy& operator=(FieldProxy&& other) noexcept {
+        if (this != &other) {
+            Stop();
+            state_ = std::move(other.state_);
+        }
+        return *this;
+    }
+
+    /// @brief 析构函数，自动调用 `Stop()` 静默回调并阻止后续调用。
+    ~FieldProxy() noexcept { Stop(); }
+
+    /**
+     * @brief 同步拉取服务端最新 `FieldValue<T>` 快照并更新本地版本水位。
+     *
+     * @param timeout 最大等待时长（`0ms` 表示使用所属 `ServiceProxy` 默认超时）。
+     * @return 成功返回服务端权威 `FieldValue<T>`；受管回调线程内调用、字段名非法或超时为负
+     *         返回 `kInvalidArgument`；代理/字段停机或服务离线返回 `kUnavailable`；
+     *         超时返回 `kTimeout`；鉴权失败原样透传 `kUnauthorized`/`kPermissionDenied`。
+     */
+    [[nodiscard]] axon::core::Result<FieldValue<T>> Get(
+        axon::osal::Milliseconds timeout = axon::osal::Milliseconds(0)) noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (state->init_error != axon::core::StatusCode::kOk) {
+            return axon::core::Result<FieldValue<T>>::Err(MakeSoaError(state->init_error));
+        }
+        if (state->stopped.load(std::memory_order_acquire)) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        const auto proxy_impl = state->proxy_impl.lock();
+        std::array<char, 64U> method_buf{};
+        std::string_view rpc_service{};
+        std::string_view method_name{};
+        axon::comm::RpcClient* client = nullptr;
+        const auto prep = ServiceProxy::PrepareFieldRpcCall(
+            proxy_impl, state->NameView(), false, timeout, method_buf.data(), method_buf.size(),
+            rpc_service, method_name, client);
+        if (!prep.HasValue()) {
+            return axon::core::Result<FieldValue<T>>::Err(prep.Error());
+        }
+
+        const std::uint64_t epoch_before = ServiceProxy::CurrentProviderEpoch(proxy_impl);
+        const detail::EmptyFieldGetRequest empty_req{};
+        auto resp = client->TypedCall<detail::EmptyFieldGetRequest, FieldValue<T>>(
+            rpc_service, method_name, empty_req, prep.Value());
+        if (resp.HasValue()) {
+            const std::uint64_t epoch_after = ServiceProxy::CurrentProviderEpoch(proxy_impl);
+            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().version);
+        }
+        return resp;
+    }
+
+    /**
+     * @brief 同步请求修改服务端字段值，成功时返回服务端采纳后的权威 `FieldValue<T>`。
+     *
+     * @param requested 客户端期望设置的新业务值。
+     * @param timeout 最大等待时长（`0ms` 表示使用所属 `ServiceProxy` 默认超时）。
+     * @return 成功返回采纳后的 `FieldValue<T>`；只读字段或无权限返回 `kPermissionDenied`，
+     *         令牌失效返回 `kUnauthorized`，受管回调线程调用或参数非法返回 `kInvalidArgument`，
+     *         服务离线或已停机返回 `kUnavailable`，超时返回 `kTimeout`。
+     */
+    [[nodiscard]] axon::core::Result<FieldValue<T>> Set(
+        const T& requested,
+        axon::osal::Milliseconds timeout = axon::osal::Milliseconds(0)) noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (state->init_error != axon::core::StatusCode::kOk) {
+            return axon::core::Result<FieldValue<T>>::Err(MakeSoaError(state->init_error));
+        }
+        if (state->stopped.load(std::memory_order_acquire)) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        const auto proxy_impl = state->proxy_impl.lock();
+        std::array<char, 64U> method_buf{};
+        std::string_view rpc_service{};
+        std::string_view method_name{};
+        axon::comm::RpcClient* client = nullptr;
+        const auto prep = ServiceProxy::PrepareFieldRpcCall(
+            proxy_impl, state->NameView(), true, timeout, method_buf.data(), method_buf.size(),
+            rpc_service, method_name, client);
+        if (!prep.HasValue()) {
+            return axon::core::Result<FieldValue<T>>::Err(prep.Error());
+        }
+
+        const std::uint64_t epoch_before = ServiceProxy::CurrentProviderEpoch(proxy_impl);
+        auto resp = client->TypedCall<T, FieldValue<T>>(rpc_service, method_name, requested,
+                                                        prep.Value());
+        if (resp.HasValue()) {
+            const std::uint64_t epoch_after = ServiceProxy::CurrentProviderEpoch(proxy_impl);
+            RecordRpcVersion(state, epoch_before, epoch_after, resp.Value().version);
+        }
+        return resp;
+    }
+
+    /**
+     * @brief 订阅字段 Notifier 变更流（自动过滤乱序旧版本，启 E2E 时过滤异常帧）。
+     *
+     * @param callback 字段更新回调（不能为空，仅当版本号严格递增时交付）。
+     * @param qos 可选订阅 QoS（未指定项自动继承 `Field()` 传入的 `notifier_qos`）。
+     * @param state_cb 可选非拥有订阅状态变更回调。
+     * @return 成功返回 `EventSubscription` 句柄；参数非法返回 `kInvalidArgument`，
+     *         代理/字段已停机或超订阅上限返回 `kUnavailable`，内存不足返回 `kInternalError`。
+     */
+    [[nodiscard]] axon::core::Result<EventSubscription> Subscribe(
+        std::function<void(const FieldValue<T>&)> callback, const axon::comm::QosPolicy& qos = {},
+        SubscriptionStateCallback state_cb = {}) noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (state->init_error != axon::core::StatusCode::kOk) {
+            return axon::core::Result<EventSubscription>::Err(MakeSoaError(state->init_error));
+        }
+        if (state->stopped.load(std::memory_order_acquire)) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (!callback) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        }
+        const auto proxy_impl = state->proxy_impl.lock();
+        if (proxy_impl == nullptr) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+
+        axon::comm::QosPolicy merged_qos{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            merged_qos = MergeNotifierQos(state->default_notifier_qos, qos);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        const axon::serde::CodecConfig codec = ServiceProxy::CodecForImpl(proxy_impl);
+        const bool e2e_enabled = merged_qos.e2e.enabled;
+        std::shared_ptr<SubVersionTracker> sub_tracker{};
+        std::weak_ptr<State> weak_state = state;
+        std::weak_ptr<ServiceProxy::Impl> weak_proxy = proxy_impl;
+        ServiceProxy::RawEventDispatchFn dispatcher{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            sub_tracker = std::make_shared<SubVersionTracker>();
+            dispatcher = [cb = std::move(callback), codec, e2e_enabled, weak_state, weak_proxy,
+                          sub_tracker](const axon::comm::FrameView& frame, E2ESmState) noexcept {
+                const auto st = weak_state.lock();
+                const auto px = weak_proxy.lock();
+                if (st == nullptr || px == nullptr) {
+                    return;
+                }
+                ScopedCallbackGuard cb_guard(st);
+                if (!cb_guard.entered) {
+                    return;
+                }
+                if (e2e_enabled && frame.e2e_status != axon::comm::E2ECheckStatus::kOk &&
+                    frame.e2e_status != axon::comm::E2ECheckStatus::kInitial) {
+                    return;
+                }
+#if defined(__cpp_exceptions)
+                try {
+#endif
+                    FieldValue<T> fv{};
+                    const auto de_res = axon::serde::DeserializeFrom(frame.payload, fv, codec);
+                    if (!de_res.HasValue()) {
+                        return;
+                    }
+                    if (!AcceptNotifierVersion(st, sub_tracker,
+                                               ServiceProxy::CurrentProviderEpoch(px),
+                                               fv.version)) {
+                        return;
+                    }
+                    cb(fv);
+#if defined(__cpp_exceptions)
+                } catch (...) {
+                    // 隔离字段 Notifier 业务回调异常，防止跨越 noexcept 边界
+                }
+#endif
+            };
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        return ServiceProxy::SubscribeFieldInternal(proxy_impl, state->NameView(), merged_qos,
+                                                    false, E2ESmConfig{}, state_cb,
+                                                    std::move(dispatcher));
+    }
+
+    /**
+     * @brief 订阅带 `E2EStateMachine` 状态的字段 Notifier 变更流（有效帧自动过滤旧版本）。
+     *
+     * @param callback 样本回调（不能为空；E2E 异常帧仍触发回调且 `value_valid == false`）。
+     * @param qos 可选订阅 QoS（未指定项自动继承 `Field()` 传入的 `notifier_qos`）。
+     * @param sm_cfg E2E 滑动窗口状态机门槛配置（须位于合法区间内）。
+     * @param state_cb 可选非拥有订阅状态变更回调。
+     * @return 成功返回 `EventSubscription` 句柄；参数非法返回 `kInvalidArgument`，
+     *         代理/字段已停机或超订阅上限返回 `kUnavailable`，内存不足返回 `kInternalError`。
+     */
+    [[nodiscard]] axon::core::Result<EventSubscription> SubscribeSample(
+        std::function<void(const Sample<FieldValue<T>>&)> callback,
+        const axon::comm::QosPolicy& qos = {}, E2ESmConfig sm_cfg = {},
+        SubscriptionStateCallback state_cb = {}) noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (state->init_error != axon::core::StatusCode::kOk) {
+            return axon::core::Result<EventSubscription>::Err(MakeSoaError(state->init_error));
+        }
+        if (state->stopped.load(std::memory_order_acquire)) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (!callback) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        }
+        const auto proxy_impl = state->proxy_impl.lock();
+        if (proxy_impl == nullptr) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+
+        axon::comm::QosPolicy merged_qos{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            merged_qos = MergeNotifierQos(state->default_notifier_qos, qos);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        const axon::serde::CodecConfig codec = ServiceProxy::CodecForImpl(proxy_impl);
+        std::shared_ptr<SubVersionTracker> sub_tracker{};
+        std::weak_ptr<State> weak_state = state;
+        std::weak_ptr<ServiceProxy::Impl> weak_proxy = proxy_impl;
+        ServiceProxy::RawEventDispatchFn dispatcher{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            sub_tracker = std::make_shared<SubVersionTracker>();
+            dispatcher = [cb = std::move(callback), codec, weak_state, weak_proxy, sub_tracker](
+                             const axon::comm::FrameView& frame, E2ESmState sm_state) noexcept {
+                const auto st = weak_state.lock();
+                const auto px = weak_proxy.lock();
+                if (st == nullptr || px == nullptr) {
+                    return;
+                }
+                ScopedCallbackGuard cb_guard(st);
+                if (!cb_guard.entered) {
+                    return;
+                }
+#if defined(__cpp_exceptions)
+                try {
+#endif
+                    Sample<FieldValue<T>> sample{};
+                    sample.timestamp_ns = frame.header.timestamp_ns;
+                    sample.sequence = frame.header.correlation_id;
+                    sample.check_status = frame.e2e_status;
+                    sample.sm_state = sm_state;
+                    sample.value_valid = false;
+
+                    if (frame.e2e_status == axon::comm::E2ECheckStatus::kOk ||
+                        frame.e2e_status == axon::comm::E2ECheckStatus::kInitial) {
+                        const auto de_res =
+                            axon::serde::DeserializeFrom(frame.payload, sample.value, codec);
+                        if (de_res.HasValue()) {
+                            if (!AcceptNotifierVersion(st, sub_tracker,
+                                                       ServiceProxy::CurrentProviderEpoch(px),
+                                                       sample.value.version)) {
+                                return;
+                            }
+                            sample.value_valid = true;
+                        } else {
+                            sample.value = FieldValue<T>{};
+                        }
+                    }
+                    cb(sample);
+#if defined(__cpp_exceptions)
+                } catch (...) {
+                    // 隔离字段样本回调异常，防止跨越 noexcept 边界
+                }
+#endif
+            };
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<EventSubscription>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        return ServiceProxy::SubscribeFieldInternal(proxy_impl, state->NameView(), merged_qos, true,
+                                                    sm_cfg, state_cb, std::move(dispatcher));
+    }
+
+    /// @brief 显式停止本字段代理并同步排空在途字段回调（幂等，支持自重入不死锁）。
+    void Stop() noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return;
+        }
+        const std::size_t self_cbs = detail::CountActiveFieldProxyCallbacks(state.get());
+        axon::osal::UniqueLock lock(state->mutex);
+        state->stopped.store(true, std::memory_order_release);
+        state->drain_cv.Wait(lock, [&state, self_cbs]() noexcept {
+            return state->inflight_callbacks <= self_cbs;
+        });
+    }
+
+    /**
+     * @brief 获取本字段代理绑定的字段逻辑名只读视图。
+     *
+     * @return 有效句柄返回字段名视图；空句柄返回空视图。
+     */
+    [[nodiscard]] std::string_view FieldName() const noexcept {
+        return (state_ != nullptr) ? state_->NameView() : std::string_view{};
+    }
+
+private:
+    friend class ServiceProxy;
+
+    static constexpr std::size_t kMaxFieldNameBytes = 58U;
+
+    struct State {
+        std::weak_ptr<ServiceProxy::Impl> proxy_impl{};
+        std::array<char, kMaxFieldNameBytes> name_buf{};
+        std::uint8_t name_len{0U};
+        axon::comm::QosPolicy default_notifier_qos{};
+        axon::core::StatusCode init_error{axon::core::StatusCode::kOk};
+        mutable axon::osal::Mutex mutex{};
+        axon::osal::ConditionVariable drain_cv{};
+        std::uint64_t last_seen_epoch{0U};
+        std::uint64_t last_seen_version{0U};
+        std::size_t inflight_callbacks{0U};
+        std::atomic<bool> stopped{false};
+
+        [[nodiscard]] std::string_view NameView() const noexcept {
+            return std::string_view(name_buf.data(), name_len);
+        }
+    };
+
+    struct ScopedCallbackGuard : private axon::core::NonMovable {
+        std::shared_ptr<State> st{};
+        detail::ProxyCallbackLink link{};
+        bool entered{false};
+
+        explicit ScopedCallbackGuard(const std::shared_ptr<State>& s) noexcept : st(s) {
+            {
+                axon::osal::LockGuard<axon::osal::Mutex> guard(st->mutex);
+                if (st->stopped.load(std::memory_order_acquire)) {
+                    return;
+                }
+                ++st->inflight_callbacks;
+            }
+            link.impl_ptr = st.get();
+            link.prev = detail::ActiveFieldProxyCallbackHead();
+            detail::ActiveFieldProxyCallbackHead() = &link;
+            entered = true;
+        }
+
+        ~ScopedCallbackGuard() noexcept {
+            if (!entered) {
+                return;
+            }
+            detail::ActiveFieldProxyCallbackHead() = link.prev;
+            {
+                axon::osal::LockGuard<axon::osal::Mutex> guard(st->mutex);
+                --st->inflight_callbacks;
+            }
+            st->drain_cv.NotifyAll();
+        }
+    };
+
+    explicit FieldProxy(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
+
+    [[nodiscard]] static axon::comm::QosPolicy MergeNotifierQos(
+        const axon::comm::QosPolicy& base_qos, const axon::comm::QosPolicy& override_qos) {
+        axon::comm::QosPolicy merged = override_qos;
+        if (merged.transport_name.empty()) {
+            merged.transport_name = base_qos.transport_name;
+        }
+        if (!merged.e2e.enabled && base_qos.e2e.enabled) {
+            merged.e2e = base_qos.e2e;
+        }
+        if (merged.lifespan_ms == 0U && base_qos.lifespan_ms != 0U) {
+            merged.lifespan_ms = base_qos.lifespan_ms;
+        }
+        return merged;
+    }
+
+    struct SubVersionTracker {
+        axon::osal::Mutex mutex{};
+        std::uint64_t last_seen_epoch{0U};
+        std::uint64_t last_seen_version{0U};
+    };
+
+    static void RecordRpcVersion(const std::shared_ptr<State>& state, std::uint64_t epoch_before,
+                                 std::uint64_t epoch_after, std::uint64_t version) noexcept {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+        if (epoch_after != 0U && epoch_after != state->last_seen_epoch) {
+            state->last_seen_epoch = epoch_after;
+            state->last_seen_version = 0U;
+        }
+        // 若 RPC 飞行期间对端发生了重启（epoch 跃迁），禁止用旧代次响应污染新代次水位（P1-1）
+        if (epoch_before != epoch_after) {
+            return;
+        }
+        if (version > state->last_seen_version) {
+            state->last_seen_version = version;
+        }
+    }
+
+    [[nodiscard]] static bool AcceptNotifierVersion(const std::shared_ptr<State>& state,
+                                                    const std::shared_ptr<SubVersionTracker>& sub,
+                                                    std::uint64_t current_epoch,
+                                                    std::uint64_t version) noexcept {
+        if (version == 0U) {
+            return false;
+        }
+        std::uint64_t rpc_floor = 0U;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+            if (current_epoch != 0U && current_epoch != state->last_seen_epoch) {
+                state->last_seen_epoch = current_epoch;
+                state->last_seen_version = 0U;
+            }
+            if (current_epoch == 0U || current_epoch == state->last_seen_epoch) {
+                rpc_floor = state->last_seen_version;
+            }
+        }
+        axon::osal::LockGuard<axon::osal::Mutex> sub_guard(sub->mutex);
+        if (current_epoch != 0U && current_epoch != sub->last_seen_epoch) {
+            sub->last_seen_epoch = current_epoch;
+            sub->last_seen_version = 0U;
+        }
+        if (version <= sub->last_seen_version || version < rpc_floor) {
+            return false;
+        }
+        sub->last_seen_version = version;
+        return true;
+    }
+
+    std::shared_ptr<State> state_{};
+};
+
+/**
+ * @brief `ServiceProxy::Field<T>()` 成员模板内联定义。
+ *
+ * @tparam T 字段业务值类型。
+ * @param field_name 目标字段名（`1..58B`）。
+ * @param notifier_qos 可选默认 Notifier 订阅 QoS。
+ * @return 返回绑定到该字段的 `FieldProxy<T>` 句柄。
+ */
+template <typename T>
+FieldProxy<T> ServiceProxy::Field(std::string_view field_name,
+                                  const axon::comm::QosPolicy& notifier_qos) noexcept {
+    const std::shared_ptr<Impl> impl_ref = impl_;
+    const axon::core::StatusCode err = ValidateFieldSetup(impl_ref, field_name, notifier_qos);
+
+    using FieldState = typename FieldProxy<T>::State;
+    std::shared_ptr<FieldState> state{};
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        state = std::make_shared<FieldState>();
+        state->proxy_impl = impl_ref;
+        state->init_error = err;
+        if (err == axon::core::StatusCode::kOk) {
+            const std::size_t n =
+                (field_name.size() <= state->name_buf.size()) ? field_name.size()
+                                                              : state->name_buf.size();
+            if (n > 0U) {
+                std::memcpy(state->name_buf.data(), field_name.data(), n);
+            }
+            state->name_len = static_cast<std::uint8_t>(n);
+            state->default_notifier_qos = notifier_qos;
+        }
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        return FieldProxy<T>{};
+    }
+#endif
+    return FieldProxy<T>(std::move(state));
+}
 
 }  // namespace axon::soa

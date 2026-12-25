@@ -231,6 +231,7 @@ struct EventSubscription::Impl {
     std::weak_ptr<ServiceProxy::Impl> proxy_impl{};
     std::uint64_t sub_id{0U};
     FixedSymbolName event_name{};
+    bool is_field{false};
     bool use_e2e_sm{false};
     E2EStateMachine e2e_sm{};
     std::atomic<bool> active_atomic{false};
@@ -322,6 +323,7 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
     ProxyState state{ProxyState::kRunning};
     ServiceAvailability availability{ServiceAvailability::kUnavailable};
     std::atomic<ServiceAvailability> availability_atomic{ServiceAvailability::kUnavailable};
+    std::atomic<std::uint64_t> provider_epoch_atomic{0U};
     DiscoveredSlot last_discovered{};
     AvailabilityCallback avail_cb{};
     std::uint64_t avail_cb_generation{0U};
@@ -636,6 +638,9 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
 
             availability = next_steady;
             availability_atomic.store(next_steady, std::memory_order_release);
+            if (next_steady == ServiceAvailability::kAvailable && info.provider_epoch != 0U) {
+                provider_epoch_atomic.store(info.provider_epoch, std::memory_order_release);
+            }
 
             last_discovered.service_name.Assign(info.service_name);
             last_discovered.transport_name.Assign(info.transport_name);
@@ -1145,8 +1150,93 @@ axon::core::Result<void> ServiceProxy::WaitForAvailable(axon::osal::Milliseconds
 }
 
 const axon::serde::CodecConfig& ServiceProxy::ActiveCodecConfig() const noexcept {
+    return CodecForImpl(impl_);
+}
+
+const axon::serde::CodecConfig& ServiceProxy::CodecForImpl(
+    const std::shared_ptr<Impl>& impl_ref) noexcept {
     static const axon::serde::CodecConfig kDefaultCodec = axon::serde::CodecConfig::CompactBinary();
-    return (impl_ != nullptr) ? impl_->rpc_qos.codec : kDefaultCodec;
+    return (impl_ref != nullptr) ? impl_ref->rpc_qos.codec : kDefaultCodec;
+}
+
+std::uint64_t ServiceProxy::CurrentProviderEpoch(const std::shared_ptr<Impl>& impl_ref) noexcept {
+    return (impl_ref != nullptr)
+               ? impl_ref->provider_epoch_atomic.load(std::memory_order_acquire)
+               : 0U;
+}
+
+axon::core::StatusCode ServiceProxy::ValidateFieldSetup(
+    const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
+    const axon::comm::QosPolicy& notifier_qos) noexcept {
+    if (impl_ref == nullptr) {
+        return axon::core::StatusCode::kUnavailable;
+    }
+    if (!detail::IsValidUserSymbol(field_name, detail::kMaxFieldNameLen) ||
+        !detail::IsValidTransportName(notifier_qos.transport_name)) {
+        return axon::core::StatusCode::kInvalidArgument;
+    }
+    if (!notifier_qos.transport_name.empty() &&
+        NormalizeTransportName(notifier_qos.transport_name) !=
+            impl_ref->normalized_transport.View()) {
+        return axon::core::StatusCode::kInvalidArgument;
+    }
+    axon::osal::LockGuard<axon::osal::Mutex> guard(impl_ref->mutex);
+    if (impl_ref->state != ProxyState::kRunning) {
+        return axon::core::StatusCode::kUnavailable;
+    }
+    return axon::core::StatusCode::kOk;
+}
+
+axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareFieldRpcCall(
+    const std::shared_ptr<Impl>& impl_ref, std::string_view field_name, bool is_setter,
+    axon::osal::Milliseconds timeout, char* method_buf, std::size_t method_buf_cap,
+    std::string_view& out_rpc_service, std::string_view& out_method_name,
+    axon::comm::RpcClient*& out_client) noexcept {
+    if (impl_ref == nullptr) {
+        return axon::core::Result<axon::osal::Milliseconds>::Err(
+            MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+    if (impl_ref->runtime->IsOnManagedThread()) {
+        return axon::core::Result<axon::osal::Milliseconds>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+    if (!detail::IsValidUserSymbol(field_name, detail::kMaxFieldNameLen) || timeout.count() < 0 ||
+        method_buf == nullptr || method_buf_cap < detail::kMaxIdentifierLen) {
+        return axon::core::Result<axon::osal::Milliseconds>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    detail::RouteStackBuf stack_buf{};
+    const std::string_view formatted =
+        is_setter ? detail::FormatFieldSetterMethod(field_name, stack_buf)
+                  : detail::FormatFieldGetterMethod(field_name, stack_buf);
+    if (formatted.empty() || formatted.size() > method_buf_cap) {
+        return axon::core::Result<axon::osal::Milliseconds>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+
+    if (impl_ref->availability_atomic.load(std::memory_order_acquire) !=
+        ServiceAvailability::kAvailable) {
+        return axon::core::Result<axon::osal::Milliseconds>::Err(
+            MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_ref->mutex);
+        if (impl_ref->state != ProxyState::kRunning ||
+            impl_ref->availability != ServiceAvailability::kAvailable) {
+            return axon::core::Result<axon::osal::Milliseconds>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+    }
+
+    std::memcpy(method_buf, formatted.data(), formatted.size());
+    const axon::osal::Milliseconds effective_timeout =
+        (timeout.count() == 0) ? axon::osal::Milliseconds(impl_ref->default_rpc_timeout_ms)
+                               : timeout;
+    out_rpc_service = impl_ref->rpc_service_fixed.View();
+    out_method_name = std::string_view(method_buf, formatted.size());
+    out_client = &impl_ref->rpc_client;
+    return axon::core::Result<axon::osal::Milliseconds>::Ok(effective_timeout);
 }
 
 axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareRpcCall(
@@ -1347,16 +1437,16 @@ axon::core::Result<std::shared_ptr<axon::comm::Publisher>> ServiceProxy::Resolve
     return axon::core::Result<std::shared_ptr<axon::comm::Publisher>>::Ok(std::move(result_pub));
 }
 
-axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
-    std::string_view event_name, const axon::comm::QosPolicy& qos, bool use_e2e_sm,
-    const E2ESmConfig& sm_cfg, SubscriptionStateCallback state_cb,
-    RawEventDispatchFn dispatcher) noexcept {
-    const std::shared_ptr<Impl> impl = impl_;
+axon::core::Result<EventSubscription> ServiceProxy::SubscribeTopicCommon(
+    const std::shared_ptr<Impl>& impl, std::string_view symbol_name, bool is_field,
+    const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,
+    SubscriptionStateCallback state_cb, RawEventDispatchFn dispatcher) noexcept {
     if (impl == nullptr) {
         return axon::core::Result<EventSubscription>::Err(
             MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
-    if (!detail::IsValidUserSymbol(event_name, detail::kMaxIdentifierLen) ||
+    const std::size_t max_len = is_field ? detail::kMaxFieldNameLen : detail::kMaxIdentifierLen;
+    if (!detail::IsValidUserSymbol(symbol_name, max_len) ||
         !detail::IsValidTransportName(qos.transport_name) || !dispatcher) {
         return axon::core::Result<EventSubscription>::Err(
             MakeSoaError(axon::core::StatusCode::kInvalidArgument));
@@ -1372,8 +1462,10 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
     }
 
     detail::RouteStackBuf topic_buf{};
-    const std::string_view event_topic = detail::FormatEventTopic(impl->id, event_name, topic_buf);
-    if (event_topic.empty()) {
+    const std::string_view topic =
+        is_field ? detail::FormatFieldNotifierTopic(impl->id, symbol_name, topic_buf)
+                 : detail::FormatEventTopic(impl->id, symbol_name, topic_buf);
+    if (topic.empty()) {
         return axon::core::Result<EventSubscription>::Err(
             MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
@@ -1403,7 +1495,8 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
 #endif
         sub_impl = std::make_shared<EventSubscription::Impl>();
         sub_impl->proxy_impl = impl;
-        sub_impl->event_name.Assign(event_name);
+        sub_impl->event_name.Assign(symbol_name);
+        sub_impl->is_field = is_field;
         sub_impl->use_e2e_sm = use_e2e_sm;
         if (use_e2e_sm) {
             sub_impl->e2e_sm = E2EStateMachine(sm_cfg);
@@ -1411,7 +1504,7 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
         sub_impl->state_cb = state_cb;
 
         std::weak_ptr<EventSubscription::Impl> weak_sub = sub_impl;
-        std::weak_ptr<Impl> weak_proxy = impl;
+        std::weak_ptr<ServiceProxy::Impl> weak_proxy = impl;
         comm_cb = [weak_sub, weak_proxy,
                    fn = std::move(dispatcher)](const axon::comm::FrameView& frame) noexcept {
             const auto sub = weak_sub.lock();
@@ -1419,7 +1512,7 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
             if (sub == nullptr || proxy == nullptr) {
                 return;
             }
-            Impl::ScopedProxyGuard proxy_guard(proxy, false);
+            ServiceProxy::Impl::ScopedProxyGuard proxy_guard(proxy, false);
             if (!proxy_guard.Entered()) {
                 return;
             }
@@ -1442,7 +1535,6 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
     }
 #endif
 
-    // 先在锁内预占订阅槽并递增 active_sub_ops（此时 sub_impl 处 kInitializing，不触发任何业务回调）
     std::uint64_t new_sub_id = 0U;
     std::uint64_t proxy_id = 0U;
     bool slot_reserved = false;
@@ -1471,7 +1563,7 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
             MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
 
-    auto sub_res = impl->runtime->CreateSubscriber(event_topic, std::move(comm_cb), effective_qos);
+    auto sub_res = impl->runtime->CreateSubscriber(topic, std::move(comm_cb), effective_qos);
     if (!sub_res.HasValue()) {
         impl->DetachSubscription(new_sub_id);
         {
@@ -1482,7 +1574,6 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
         return axon::core::Result<EventSubscription>::Err(sub_res.Error());
     }
 
-    // 绑定底层 Subscriber、校准初始状态并激活订阅（仅当未收到更新的发现事件时应用创建期快照）
     {
         axon::osal::LockGuard<axon::osal::Mutex> guard(sub_impl->mutex);
         sub_impl->comm_sub = std::move(sub_res.Value());
@@ -1510,11 +1601,28 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
 
     if (state_cb.IsValid()) {
         if (const auto loop = impl->event_loop.lock()) {
-            PostEventLoopTaskChecked(*loop, Impl::SubStateSnapshotTask{proxy_id, new_sub_id});
+            const ServiceProxy::Impl::SubStateSnapshotTask task{proxy_id, new_sub_id};
+            PostEventLoopTaskChecked(*loop, task);
         }
     }
 
     return axon::core::Result<EventSubscription>::Ok(EventSubscription(std::move(sub_impl)));
+}
+
+axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
+    std::string_view event_name, const axon::comm::QosPolicy& qos, bool use_e2e_sm,
+    const E2ESmConfig& sm_cfg, SubscriptionStateCallback state_cb,
+    RawEventDispatchFn dispatcher) noexcept {
+    return SubscribeTopicCommon(impl_, event_name, false, qos, use_e2e_sm, sm_cfg, state_cb,
+                                std::move(dispatcher));
+}
+
+axon::core::Result<EventSubscription> ServiceProxy::SubscribeFieldInternal(
+    const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
+    const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,
+    SubscriptionStateCallback state_cb, RawEventDispatchFn dispatcher) noexcept {
+    return SubscribeTopicCommon(impl_ref, field_name, true, qos, use_e2e_sm, sm_cfg, state_cb,
+                                std::move(dispatcher));
 }
 
 E2ESmState ServiceProxy::GetE2EState(std::string_view event_name) const noexcept {
@@ -1528,7 +1636,7 @@ E2ESmState ServiceProxy::GetE2EState(std::string_view event_name) const noexcept
     }
     for (const auto& weak_sub : impl->subscriptions) {
         const auto sub = weak_sub.lock();
-        if (sub != nullptr && sub->use_e2e_sm &&
+        if (sub != nullptr && !sub->is_field && sub->use_e2e_sm &&
             sub->active_atomic.load(std::memory_order_acquire) &&
             sub->event_name.len == event_name.size() && sub->event_name.View() == event_name) {
             return sub->e2e_state_atomic.load(std::memory_order_acquire);

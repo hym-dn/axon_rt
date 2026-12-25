@@ -1,17 +1,18 @@
 /**
  * @file skeleton.h
- * @brief 定义 `axon::soa` 服务提供端骨架 `ServiceSkeleton` 与入站 E2E 异常零拷贝视图。
+ * @brief 定义 `axon::soa` 服务提供端骨架 `ServiceSkeleton`、`EventPublisher<T>`、
+ *        `FieldSkeleton<T>` 与入站 E2E 异常零拷贝视图。
  *
- * @details **核心职责（Phase 3 Batch 3A + 3B）**：
+ * @details **核心职责（Phase 3 Batch 3A + 3B + 3C）**：
  *          - 封装单个 SOA 服务实例的 Method（强类型 Sync / 原始字节 Raw / 单向 OneWay）注册、
- *            强类型 Event 发布器（`EventPublisher<T>` 两阶段零拷贝发布）、前置
+ *            强类型 Event 发布器（`EventPublisher<T>` 两阶段零拷贝发布）、强类型权威属性
+ *            （`FieldSkeleton<T>` 单调版本号 + 自动 `__get_`/`__set_` + Notifier）、前置
  *            `IServiceAccessController` 鉴权拦截（401/403 短路）、两阶段零拷贝应答
- *            （`LoanReplyBuffer` → 原地序列化 → `CommitReply`）与 `ServiceDiscovery` 上下线联动；
- *          - 业务 Method 默认通过 `SkeletonOptions::handler_dispatch_mode` 派发至
- *            `CommRuntime::ThreadPool`，避免单个慢 Handler 阻塞服务发现心跳与 TTL 定时器；
+ *            （`LoanReplyBuffer` -> 原地序列化 -> `CommitReply`）与 `ServiceDiscovery` 联动；
+ *          - 业务 Method 与 Field Getter/Setter 默认通过 `SkeletonOptions::handler_dispatch_mode`
+ *            派发至 `CommRuntime::ThreadPool`，避免单个慢 Handler 阻塞服务发现心跳与 TTL 定时器；
  *          - 通过内部 `CallbackGate`（支持回调线程自重入识别）保证 `Stop()` 与析构满足
  *            “返回后不再有回调进入”的严格闭嘴原则。
- * @note `FieldSkeleton<T>` 按半小时评审量规划在 Batch 3C 合入。
  */
 
 #pragma once
@@ -24,6 +25,7 @@
 #include <axon/core/result.h>
 #include <axon/core/span.h>
 #include <axon/osal/clock.h>
+#include <axon/osal/sync.h>
 #include <axon/serde/serializer.h>
 #include <axon/soa/access_control.h>
 #include <axon/soa/service_discovery.h>
@@ -43,6 +45,48 @@ namespace axon::soa {
 
 template <typename T>
 class EventPublisher;
+
+template <typename T>
+class FieldSkeleton;
+
+namespace detail {
+
+/// @brief 线程局部 Field Validator 回调栈节点（用于 `FieldSkeleton::Stop()` 自重入排空）。
+struct FieldValidatorLink {
+    const void* state_ptr{nullptr};
+    FieldValidatorLink* prev{nullptr};
+};
+static_assert(std::is_trivially_copyable_v<FieldValidatorLink>,
+              "FieldValidatorLink 必须保持平凡可拷贝，确保线程局部排空节点零堆分配");
+
+/**
+ * @brief 获取当前线程局部 `FieldSkeleton` 校验回调栈头指针引用。
+ *
+ * @return 当前线程的栈头指针引用。
+ */
+[[nodiscard]] inline FieldValidatorLink*& ActiveFieldValidatorHead() noexcept {
+    static thread_local FieldValidatorLink* head = nullptr;
+    return head;
+}
+
+/**
+ * @brief 统计当前线程正在执行指定 `FieldSkeleton::State` 校验回调的重入深度。
+ *
+ * @param state_ptr 目标 `FieldSkeleton::State` 实例地址。
+ * @return 当前线程自重入深度计数。
+ */
+[[nodiscard]] inline std::size_t CountActiveFieldValidators(const void* state_ptr) noexcept {
+    std::size_t count = 0U;
+    for (const FieldValidatorLink* cur = ActiveFieldValidatorHead(); cur != nullptr;
+         cur = cur->prev) {
+        if (cur->state_ptr == state_ptr) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+}  // namespace detail
 
 /**
  * @brief 入站 E2E 校验异常只读零拷贝视图（热路径零堆分配）。
@@ -188,58 +232,7 @@ public:
                         ReplyErrorFor(weak_impl, ctx, resp_res.Error());
                         return;
                     }
-
-                    const auto size_res = axon::serde::CalcSerializedSize(resp_res.Value(), codec);
-                    if (!size_res.HasValue()) {
-                        ReplyErrorFor(weak_impl, ctx, size_res.Error());
-                        return;
-                    }
-
-                    const std::size_t resp_size = size_res.Value();
-                    if (ctx.SupportsLoanReply()) {
-                        auto loan_res = ctx.LoanReplyBuffer(resp_size);
-                        if (!loan_res.HasValue()) {
-                            ReplyErrorFor(weak_impl, ctx, loan_res.Error());
-                            return;
-                        }
-                        axon::comm::LoanedBuffer loaned = std::move(loan_res.Value());
-                        const auto ser_res =
-                            axon::serde::SerializeTo(resp_res.Value(), loaned.PayloadSpan(), codec);
-                        if (!ser_res.HasValue() || ser_res.Value() != loaned.Size()) {
-                            loaned.Abort();
-                            const auto err =
-                                !ser_res.HasValue()
-                                    ? ser_res.Error()
-                                    : MakeSoaError(axon::core::StatusCode::kSerializationFailed);
-                            ReplyErrorFor(weak_impl, ctx, err);
-                            return;
-                        }
-                        const auto commit_res = ctx.CommitReply(std::move(loaned));
-                        if (!commit_res.HasValue()) {
-                            RecordReplyFailureFor(weak_impl);
-                        }
-                        return;
-                    }
-
-                    // 直连模式无 LoanSendBuffer 时使用 4096B 定长栈缓冲，禁止热路径退化 std::vector
-                    constexpr std::size_t kDirectReplyStackCap = 4096U;
-                    if (resp_size > kDirectReplyStackCap) {
-                        ReplyErrorFor(weak_impl, ctx,
-                                      MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
-                        return;
-                    }
-                    std::array<std::uint8_t, kDirectReplyStackCap> stack_buf{};
-                    const auto ser_res = axon::serde::SerializeTo(
-                        resp_res.Value(), axon::core::ByteSpan(stack_buf.data(), resp_size), codec);
-                    if (!ser_res.HasValue()) {
-                        ReplyErrorFor(weak_impl, ctx, ser_res.Error());
-                        return;
-                    }
-                    const auto reply_res =
-                        ctx.Reply(axon::core::ConstByteSpan(stack_buf.data(), ser_res.Value()));
-                    if (!reply_res.HasValue()) {
-                        RecordReplyFailureFor(weak_impl);
-                    }
+                    ReplyTypedResponse(weak_impl, ctx, resp_res.Value(), codec);
 #if defined(__cpp_exceptions)
                 } catch (...) {
                     if (!ctx.HasReplied()) {
@@ -351,6 +344,224 @@ public:
     }
 
     /**
+     * @brief 创建强类型 Field 服务端权威属性（须在 `OfferService()` 之前调用）。
+     *
+     * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造与拷贝）。
+     * @param field_name 字段名（`1..58B`，禁止 `__` 保留前缀与非法字符）。
+     * @param initial_value 初始权威值（初始单调版本号为 `1`）。
+     * @param set_validator 可选写校验回调；为空表示只读字段（远端 `__set_` 将直接返回
+     *                      `kPermissionDenied`）；非空时在锁外执行校验，返回 `Ok(accepted)`
+     *                      则原子递增版本号并广播 Notifier，返回 `Err(e)` 则拒绝修改并透传错误。
+     * @param notifier_qos 可选 Notifier 主题发布 QoS（`transport_name` 为空继承服务域，
+     *                     `codec` 统一继承骨架线格式；可按字段配置 `e2e` 与 `lifespan_ms`）。
+     * @return 成功返回就绪的 `FieldSkeleton<T>`；未初始化/已停机返回 `kUnavailable`，
+     *         已上线/名称非法/传输域失配返回 `kInvalidArgument`，重名返回 `kAlreadyExists`，
+     *         内存分配失败返回 `kInternalError`。
+     * @note 内部自动注册 `__get_<field>` 与 `__set_<field>` RPC 方法，与普通 Method 共用
+     *       `IServiceAccessController` 前置鉴权与 `handler_dispatch_mode` 派发策略。
+     */
+    template <typename T>
+    [[nodiscard]] axon::core::Result<FieldSkeleton<T>> CreateField(
+        std::string_view field_name, T initial_value,
+        std::function<axon::core::Result<T>(const T& requested)> set_validator = {},
+        const axon::comm::QosPolicy& notifier_qos = {}) noexcept {
+        if (impl_ == nullptr) {
+            return axon::core::Result<FieldSkeleton<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+
+        using FieldState = typename FieldSkeleton<T>::State;
+        std::shared_ptr<FieldState> field_state{};
+        TypedRpcDispatchFn get_dispatcher{};
+        TypedRpcDispatchFn set_dispatcher{};
+        FieldNotifierBindFn bind_notifier{};
+        const axon::serde::CodecConfig codec = ActiveCodecConfig();
+        std::weak_ptr<Impl> weak_impl = impl_;
+
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            field_state = std::make_shared<FieldState>();
+            field_state->owner = impl_;
+            field_state->current.value = std::move(initial_value);
+            field_state->current.version = 1U;
+
+            std::weak_ptr<FieldState> weak_state = field_state;
+            bind_notifier = [field_state](axon::comm::Publisher pub) noexcept {
+                field_state->notifier_pub =
+                    axon::comm::TypedPublisher<FieldValue<T>>(std::move(pub));
+            };
+
+            get_dispatcher = [weak_state, weak_impl, codec](const CallContext&,
+                                                            axon::comm::RpcContext& ctx) noexcept {
+#if defined(__cpp_exceptions)
+                try {
+#endif
+                    const auto state = weak_state.lock();
+                    if (state == nullptr) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kUnavailable));
+                        return;
+                    }
+                    FieldValue<T> snapshot{};
+                    bool is_stopped = false;
+                    {
+                        axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+                        if (state->stopped) {
+                            is_stopped = true;
+                        } else {
+                            snapshot = state->current;
+                        }
+                    }
+                    if (is_stopped) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kUnavailable));
+                        return;
+                    }
+                    ReplyTypedResponse(weak_impl, ctx, snapshot, codec);
+#if defined(__cpp_exceptions)
+                } catch (...) {
+                    if (!ctx.HasReplied()) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kInternalError));
+                    }
+                }
+#endif
+            };
+
+            set_dispatcher = [weak_state, weak_impl, codec, validator = std::move(set_validator)](
+                                 const CallContext&, axon::comm::RpcContext& ctx) noexcept {
+#if defined(__cpp_exceptions)
+                try {
+#endif
+                    if (!validator) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kPermissionDenied));
+                        return;
+                    }
+                    const auto state = weak_state.lock();
+                    if (state == nullptr) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kUnavailable));
+                        return;
+                    }
+
+                    struct ScopedValidatorGuard : private axon::core::NonMovable {
+                        std::shared_ptr<FieldState> st{};
+                        detail::FieldValidatorLink link{};
+                        bool entered{false};
+
+                        explicit ScopedValidatorGuard(const std::shared_ptr<FieldState>& s) noexcept
+                            : st(s) {
+                            {
+                                axon::osal::LockGuard<axon::osal::Mutex> guard(st->mutex);
+                                if (st->stopped) {
+                                    return;
+                                }
+                                ++st->inflight_validators;
+                            }
+                            link.state_ptr = st.get();
+                            link.prev = detail::ActiveFieldValidatorHead();
+                            detail::ActiveFieldValidatorHead() = &link;
+                            entered = true;
+                        }
+
+                        ~ScopedValidatorGuard() noexcept {
+                            if (!entered) {
+                                return;
+                            }
+                            detail::ActiveFieldValidatorHead() = link.prev;
+                            {
+                                axon::osal::LockGuard<axon::osal::Mutex> guard(st->mutex);
+                                --st->inflight_validators;
+                            }
+                            st->drain_cv.NotifyAll();
+                        }
+                    };
+
+                    ScopedValidatorGuard val_guard(state);
+                    if (!val_guard.entered) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kUnavailable));
+                        return;
+                    }
+
+                    T requested{};
+                    const auto de_res =
+                        axon::serde::DeserializeFrom(ctx.RequestPayload(), requested, codec);
+                    if (!de_res.HasValue()) {
+                        ReplyErrorFor(weak_impl, ctx, de_res.Error());
+                        return;
+                    }
+
+                    axon::core::Result<T> val_res = validator(requested);
+                    if (!val_res.HasValue()) {
+                        ReplyErrorFor(weak_impl, ctx, val_res.Error());
+                        return;
+                    }
+
+                    // 提前构造独立广播与应答副本，确保临界区内纯 noexcept 移动提交
+                    T accepted_for_state = std::move(val_res.Value());
+                    T accepted_for_pub = accepted_for_state;
+                    T accepted_for_reply = accepted_for_state;
+                    std::uint64_t next_version = 0U;
+                    bool stopped_on_commit = false;
+                    {
+                        axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+                        if (state->stopped) {
+                            stopped_on_commit = true;
+                        } else {
+                            state->current.value = std::move(accepted_for_state);
+                            ++state->current.version;
+                            next_version = state->current.version;
+                        }
+                    }
+                    if (stopped_on_commit) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kUnavailable));
+                        return;
+                    }
+
+                    FieldValue<T> pub_snapshot{std::move(accepted_for_pub), next_version};
+                    if (state->notifier_pub.IsReady()) {
+                        const auto pub_res = state->notifier_pub.Publish(pub_snapshot);
+                        if (!pub_res.HasValue()) {
+                            // Notifier 为 best-effort 广播；RPC 应答仍返回权威新值
+                            RecordReplyFailureFor(weak_impl);
+                        }
+                    }
+
+                    FieldValue<T> reply_snapshot{std::move(accepted_for_reply), next_version};
+                    ReplyTypedResponse(weak_impl, ctx, reply_snapshot, codec);
+#if defined(__cpp_exceptions)
+                } catch (...) {
+                    if (!ctx.HasReplied()) {
+                        ReplyErrorFor(weak_impl, ctx,
+                                      MakeSoaError(axon::core::StatusCode::kInternalError));
+                    }
+                }
+#endif
+            };
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<FieldSkeleton<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        } catch (...) {
+            return axon::core::Result<FieldSkeleton<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        const auto reg_res =
+            RegisterFieldInternal(field_name, notifier_qos, std::move(bind_notifier),
+                                  std::move(get_dispatcher), std::move(set_dispatcher));
+        if (!reg_res.HasValue()) {
+            return axon::core::Result<FieldSkeleton<T>>::Err(reg_res.Error());
+        }
+        return axon::core::Result<FieldSkeleton<T>>::Ok(FieldSkeleton<T>(std::move(field_state)));
+    }
+
+    /**
      * @brief 注册或清除入站 E2E 异常上报回调（OneWay / 订阅路径触发，线程安全且零堆分配）。
      *
      * @param cb 非拥有 E2E 异常回调描述符（传入空 `{}` 表示清除当前回调）。
@@ -417,14 +628,72 @@ private:
     template <typename T>
     friend class EventPublisher;
 
+    template <typename T>
+    friend class FieldSkeleton;
+
     struct Impl;
 
     using TypedRpcDispatchFn = std::function<void(const CallContext&, axon::comm::RpcContext&)>;
     using OneWayDispatchFn = std::function<void(axon::core::ConstByteSpan)>;
+    using FieldNotifierBindFn = std::function<void(axon::comm::Publisher)>;
 
     explicit ServiceSkeleton(std::shared_ptr<Impl> impl) noexcept;
 
     [[nodiscard]] const axon::serde::CodecConfig& ActiveCodecConfig() const noexcept;
+
+    template <typename Resp>
+    static void ReplyTypedResponse(const std::weak_ptr<Impl>& weak_impl,
+                                   axon::comm::RpcContext& ctx, const Resp& resp_value,
+                                   const axon::serde::CodecConfig& codec) noexcept {
+        const auto size_res = axon::serde::CalcSerializedSize(resp_value, codec);
+        if (!size_res.HasValue()) {
+            ReplyErrorFor(weak_impl, ctx, size_res.Error());
+            return;
+        }
+
+        const std::size_t resp_size = size_res.Value();
+        if (ctx.SupportsLoanReply()) {
+            auto loan_res = ctx.LoanReplyBuffer(resp_size);
+            if (!loan_res.HasValue()) {
+                ReplyErrorFor(weak_impl, ctx, loan_res.Error());
+                return;
+            }
+            axon::comm::LoanedBuffer loaned = std::move(loan_res.Value());
+            const auto ser_res = axon::serde::SerializeTo(resp_value, loaned.PayloadSpan(), codec);
+            if (!ser_res.HasValue() || ser_res.Value() != loaned.Size()) {
+                loaned.Abort();
+                const auto err = !ser_res.HasValue()
+                                     ? ser_res.Error()
+                                     : MakeSoaError(axon::core::StatusCode::kSerializationFailed);
+                ReplyErrorFor(weak_impl, ctx, err);
+                return;
+            }
+            const auto commit_res = ctx.CommitReply(std::move(loaned));
+            if (!commit_res.HasValue()) {
+                RecordReplyFailureFor(weak_impl);
+            }
+            return;
+        }
+
+        // 直连模式无 LoanSendBuffer 时使用 4096B 定长栈缓冲，禁止热路径退化 std::vector
+        constexpr std::size_t kDirectReplyStackCap = 4096U;
+        if (resp_size > kDirectReplyStackCap) {
+            ReplyErrorFor(weak_impl, ctx, MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+            return;
+        }
+        std::array<std::uint8_t, kDirectReplyStackCap> stack_buf{};
+        const auto ser_res = axon::serde::SerializeTo(
+            resp_value, axon::core::ByteSpan(stack_buf.data(), resp_size), codec);
+        if (!ser_res.HasValue()) {
+            ReplyErrorFor(weak_impl, ctx, ser_res.Error());
+            return;
+        }
+        const auto reply_res =
+            ctx.Reply(axon::core::ConstByteSpan(stack_buf.data(), ser_res.Value()));
+        if (!reply_res.HasValue()) {
+            RecordReplyFailureFor(weak_impl);
+        }
+    }
 
     [[nodiscard]] axon::core::Result<void> RegisterTypedRpcInternal(
         std::string_view method_name, TypedRpcDispatchFn dispatcher) noexcept;
@@ -435,6 +704,11 @@ private:
 
     [[nodiscard]] axon::core::Result<axon::comm::Publisher> CreateEventPublisherInternal(
         std::string_view event_name, const axon::comm::QosPolicy& qos) noexcept;
+
+    [[nodiscard]] axon::core::Result<void> RegisterFieldInternal(
+        std::string_view field_name, const axon::comm::QosPolicy& notifier_qos,
+        FieldNotifierBindFn bind_notifier, TypedRpcDispatchFn get_dispatcher,
+        TypedRpcDispatchFn set_dispatcher) noexcept;
 
     [[nodiscard]] static bool IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept;
 
@@ -521,6 +795,188 @@ private:
 
     axon::comm::TypedPublisher<T> pub_{};
     std::weak_ptr<ServiceSkeleton::Impl> owner_{};
+};
+
+/**
+ * @brief SOA 强类型 Field 服务端权威属性句柄（独占移动语义，带单调递增版本号与 Notifier）。
+ *
+ * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造与拷贝）。
+ * @details 内部以单把互斥锁在线性化点原子更新 `(value, ++version)`，随后在锁外通过两阶段零拷贝
+ *          Notifier 主题广播最新 `FieldValue<T>`；与远端 `__get_<field>` / `__set_<field>` 共享
+ *          同一份权威状态，确保本地 `Update()` 与远端 `Set()` 并发时版本严格单调递增。
+ */
+template <typename T>
+class FieldSkeleton : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空字段骨架句柄（须通过 `ServiceSkeleton::CreateField<T>()` 创建）。
+    FieldSkeleton() noexcept = default;
+
+    /**
+     * @brief 移动构造函数，接管源字段骨架句柄所有权。
+     *
+     * @param other 待转移所有权的源 `FieldSkeleton` 对象。
+     */
+    FieldSkeleton(FieldSkeleton&& other) noexcept : state_(std::move(other.state_)) {}
+
+    /**
+     * @brief 移动赋值运算符，先停止当前字段再接管源字段骨架句柄所有权。
+     *
+     * @param other 待转移所有权的源 `FieldSkeleton` 对象。
+     * @return 当前对象自身引用。
+     */
+    FieldSkeleton& operator=(FieldSkeleton&& other) noexcept {
+        if (this != &other) {
+            Stop();
+            state_ = std::move(other.state_);
+        }
+        return *this;
+    }
+
+    /// @brief 析构函数，自动调用 `Stop()` 停止 Notifier 广播并拒绝后续读写。
+    ~FieldSkeleton() noexcept { Stop(); }
+
+    /**
+     * @brief 更新权威字段值：在锁内递增单调版本号并写入缓存，在锁外广播 Notifier 快照。
+     *
+     * @param new_value 待提交的新字段业务值。
+     * @return 成功返回 `Result<void>::Ok()`；字段未初始化/已停止、所属服务未上线或已停机
+     *         返回 `kUnavailable`；拷贝值内存分配失败返回 `kInternalError`；底层发布失败
+     *         返回对应 `ErrorCode`。
+     */
+    [[nodiscard]] axon::core::Result<void> Update(const T& new_value) noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr || !state->notifier_pub.IsReady() ||
+            !ServiceSkeleton::IsSkeletonOffered(state->owner)) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+
+        T state_copy{};
+        T pub_copy{};
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            state_copy = new_value;
+            pub_copy = new_value;
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        } catch (...) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+
+        std::uint64_t next_version = 0U;
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+            if (state->stopped || !ServiceSkeleton::IsSkeletonOffered(state->owner)) {
+                return axon::core::Result<void>::Err(
+                    MakeSoaError(axon::core::StatusCode::kUnavailable));
+            }
+            state->current.value = std::move(state_copy);
+            ++state->current.version;
+            next_version = state->current.version;
+        }
+
+        FieldValue<T> snapshot{std::move(pub_copy), next_version};
+        if (!ServiceSkeleton::IsSkeletonOffered(state->owner)) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        return state->notifier_pub.Publish(snapshot);
+    }
+
+    /**
+     * @brief 线程安全读取当前权威字段值快照（含单调版本号）。
+     *
+     * @return 成功返回 `FieldValue<T>` 值拷贝；字段未初始化或已停止返回 `kUnavailable`；
+     *         拷贝内存不足返回 `kInternalError`。
+     */
+    [[nodiscard]] axon::core::Result<FieldValue<T>> Get() const noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+            if (state->stopped) {
+                return axon::core::Result<FieldValue<T>>::Err(
+                    MakeSoaError(axon::core::StatusCode::kUnavailable));
+            }
+            return axon::core::Result<FieldValue<T>>::Ok(state->current);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        } catch (...) {
+            return axon::core::Result<FieldValue<T>>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+    }
+
+    /// @brief 显式停止字段骨架、同步排空在途 `set_validator` 回调并停止 Notifier（幂等）。
+    void Stop() noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr) {
+            return;
+        }
+        const std::size_t self_validators = detail::CountActiveFieldValidators(state.get());
+        {
+            axon::osal::UniqueLock lock(state->mutex);
+            state->stopped = true;
+            state->drain_cv.Wait(lock, [&state, self_validators]() noexcept {
+                return state->inflight_validators <= self_validators;
+            });
+        }
+        state->notifier_pub.Stop();
+    }
+
+    /**
+     * @brief 查询字段骨架当前是否处于可发布更新状态（未停止且所属服务已上线）。
+     *
+     * @return 当字段未停止、Notifier 端点就绪且所属服务已上线时返回 `true`，否则返回 `false`。
+     */
+    [[nodiscard]] bool IsReady() const noexcept {
+        const std::shared_ptr<State> state = state_;
+        if (state == nullptr || !state->notifier_pub.IsReady() ||
+            !ServiceSkeleton::IsSkeletonOffered(state->owner)) {
+            return false;
+        }
+        axon::osal::LockGuard<axon::osal::Mutex> guard(state->mutex);
+        return !state->stopped;
+    }
+
+    /**
+     * @brief 获取本字段绑定的确定性 Notifier 主题名（`soa/<svc>/<inst>/v<maj>/fld/<name>`）。
+     *
+     * @return 有效句柄返回主题只读视图；空句柄返回空视图。
+     */
+    [[nodiscard]] std::string_view Topic() const noexcept {
+        return (state_ != nullptr) ? state_->notifier_pub.Topic() : std::string_view{};
+    }
+
+private:
+    friend class ServiceSkeleton;
+
+    struct State {
+        mutable axon::osal::Mutex mutex{};
+        axon::osal::ConditionVariable drain_cv{};
+        FieldValue<T> current{};
+        bool stopped{false};
+        std::size_t inflight_validators{0U};
+        axon::comm::TypedPublisher<FieldValue<T>> notifier_pub{};
+        std::weak_ptr<ServiceSkeleton::Impl> owner{};
+    };
+
+    explicit FieldSkeleton(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
+
+    std::shared_ptr<State> state_{};
 };
 
 }  // namespace axon::soa

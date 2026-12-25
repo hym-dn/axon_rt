@@ -2,9 +2,9 @@
  * @file types.h
  * @brief `axon::soa` 公共类型定义：服务身份、可用性状态、发现配置、零拷贝视图、诊断与 E2E 状态机。
  *
- * @details 本文件为 Phase 3 Batch 1+2+3A+3B（`ServiceDiscovery` + `E2EStateMachine` +
- *          `ServiceSkeleton` + `EventPublisher` + `ServiceProxy` 核心）阶段公开类型字典，
- *          按职责分为 6 组：
+ * @details 本文件为 Phase 3（`ServiceDiscovery` + `E2EStateMachine` + `ServiceSkeleton` +
+ *          `EventPublisher` + `ServiceProxy` + `Field` + `ServiceFramework` + `Application`）
+ *          完整公开类型字典，按职责分为 7 组：
  *          1. **服务身份**：`kAnyInstanceId`、`MakeSoaError`、`ServiceVersion`、
  *             `ServiceInstanceId`；
  *          2. **可用性与发现配置**：`ServiceAvailability`、`DiscoveryConfig`；
@@ -12,15 +12,16 @@
  *             `DiscoveryDiagnostics`；
  *          4. **功能安全 E2E 状态机**：`E2ESmState`、`E2ESmConfig`、`E2EStateMachine`；
  *          5. **服务骨架状态与选项**：`ServiceOpStatus`、`SkeletonOptions`；
- *          6. **服务代理与事件订阅类型**：`SubscriptionState`、`Sample<T>`、`ProxyOptions`。
- * @note `Field` / `ServiceFramework` / `Application` 对应配置与状态类型
- *       按“零空壳配置与死字段”红线在后续 Batch 3C/4A 随实现一并合入。
+ *          6. **服务代理、事件与字段类型**：`SubscriptionState`、`Sample<T>`、`ProxyOptions`、
+ *             `FieldValue<T>`；
+ *          7. **框架与应用总配置**：`AppIdentity`、`SoaConfig`。
  */
 
 #pragma once
 
 #include <axon/comm/types.h>
 #include <axon/core/error_code.h>
+#include <axon/serde/reflect.h>
 #include <axon/serde/wire_format.h>
 
 #include <array>
@@ -401,6 +402,50 @@ struct ProxyOptions {
     axon::comm::QosPolicy rpc_qos{};  ///< RPC 端点 QoS（传输域/线格式/最大并发挂起槽）
     std::uint32_t default_rpc_timeout_ms{
         1000U};  ///< `Call`/`AsyncCall` 传入 0ms 时的默认超时（ms）
+};
+
+/**
+ * @brief 带单调版本号的字段值快照（Field Getter / Setter / Notifier 共用线格式载荷）。
+ *
+ * @tparam T 字段业务值类型（须支持 `axon::serde` 序列化/反序列化且可默认构造）。
+ * @details `version` 在同一 `ServiceSkeleton` 实例生命周期内从 `1` 开始单调递增；
+ *          服务端重启后重置为 `1`，消费端 `FieldProxy` 依据 `provider_epoch` 变更自动清空旧水位。
+ */
+template <typename T>
+struct FieldValue {
+    T value{};                  ///< 字段当前权威业务值
+    std::uint64_t version{0U};  ///< Skeleton 实例内单调递增版本号（从 1 开始，重启后重置）
+
+    /// @brief 声明编译期反射字段，支持 `axon::serde` 双线格式编解码。
+    AXON_SERDE_FIELDS(value, version)
+};
+
+// =================================================================================================
+// 第 7 组：应用身份与 SOA 框架总配置（Batch 4A）
+// =================================================================================================
+
+/**
+ * @brief 应用身份标识（同进程内由 `ServiceFramework` 统一持有）。
+ *
+ * @note 鉴权凭据与令牌由 `IServiceAccessController` / `axon::iam` 自行托管，不在此处保存。
+ */
+struct AppIdentity {
+    std::uint32_t app_id{0U};         ///< 应用数字 ID
+    std::string app_name{"axon_app"};  ///< 应用逻辑名（可由 `AXON_APP_NAME` 覆写）
+};
+
+/**
+ * @brief `ServiceFramework` 与 `Application` 的 SOA 框架总配置（无空壳字段）。
+ *
+ * @details 环境变量优先级：`显式 SoaConfig 字段 > 环境变量覆盖（AXON_*） > 代码默认值`。
+ */
+struct SoaConfig {
+    AppIdentity identity{};  ///< 应用身份标识（`app_name` 非空）
+    axon::comm::CommConfig comm{};  ///< 底层通信运行时配置（IO 线程与传输后端）
+    DiscoveryConfig discovery{};  ///< 服务发现心跳、TTL 与容量治理配置
+    std::uint32_t default_rpc_timeout_ms{1000U};  ///< Proxy 默认 RPC 超时（ms，须 >= 1）
+    axon::serde::CodecConfig default_codec{
+        axon::serde::CodecConfig::CompactBinary()};  ///< 未显式指定 QoS 时的缺省业务线格式
 };
 
 }  // namespace axon::soa
