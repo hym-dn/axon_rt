@@ -4,7 +4,7 @@
 > **CMake Target**：`axon::comm`（共享/静态库名 `axon_comm`）  
 > **C++ 命名空间**：`axon::comm`  
 > **依赖**：`axon::base`、`axon::osal`、`axon::io`、`axon::serde`（严格遵守单向依赖矩阵，严禁依赖 `axon::soa` 及在公开头文件暴露三方库）  
-> **文档状态**：与当前量产级实现（SHM v6 64 读端 / 全尺寸零堆 / 车规 E2E / 确定性停机）100% 同步
+> **文档状态**：与当前量产级实现（SHM v6 64 读端 / 全尺寸零堆 / 车规 E2E / 确定性停机 / `RpcContext` 两阶段零拷贝应答）100% 同步
 
 ---
 
@@ -85,7 +85,7 @@ modules/comm/
 │   ├── frame.h                  # 固定 40B FrameHeader、12B E2E 编解码与校验、FrameView、160 位主题哈希辅助
 │   ├── transport.h              # ITransport、IDirectRpcTransport、LoanedBuffer、TransportRegistry、kInProcMaxPayloadBytes
 │   ├── pubsub.h                 # Publisher / Subscriber 与 TypedPublisher<T> / TypedSubscriber<T>
-│   ├── rpc.h                    # RpcServer / RpcClient、RpcContext 与 TypedCall / TypedAsyncCall
+│   ├── rpc.h                    # RpcServer / RpcClient、RpcContext（LoanReplyBuffer/CommitReply）与 TypedCall / TypedAsyncCall
 │   ├── monitor.h                # CommMonitor 周期链路指标采样器
 │   └── runtime.h                # CommRuntime 统一门面（多后端装配、调度器托管与确定性反序停机）
 └── src/
@@ -268,7 +268,7 @@ sequenceDiagram
     end
 ```
 
-#### 4.2.3 多写者单字原子提交 + Per-Reader 二值事件精准唤醒时序（v5）
+#### 4.2.3 多写者单字原子提交 + Per-Reader 二值事件精准唤醒时序（v6，64 读端槽位）
 
 ```mermaid
 sequenceDiagram
@@ -336,7 +336,7 @@ sequenceDiagram
     Cli->>EvLoop: ScheduleOnce(timeout, OnTimeout(cid))
     Cli->>Tr: Publish/CommitSendBuffer("axon/rpc/req/{svc}/{mtd}", 8B client_id + payload)
     Tr->>Srv: 派发请求 → 构造 RpcContext(header, payload, reply_topic)
-    Srv->>Tr: ctx.Reply(resp) 或 ctx.ReplyError(err) → 发往 "axon/rpc/rep/{client_id}"
+    Srv->>Tr: ctx.Reply(resp) / ctx.ReplyError(err) / LoanReplyBuffer→SerializeTo→CommitReply → 发往 "axon/rpc/rep/{client_id}"
 
     par 正常响应到达 vs 超时触发 (竞争 TakeSlotLocked 原子摘除)
         Tr->>Cli: OnReplyFrame(frame) → TakeSlotLocked(cid)
@@ -353,6 +353,15 @@ sequenceDiagram
     Cli->>Cli: 零堆遍历 slots[] 取消定时器并回 Err(kUnavailable)
     Cli->>Cli: 等待 inflight_callbacks <= own_inflight (支持回调线程扣除自身后等待其他并发回调)
 ```
+
+#### 5.1.1 `RpcContext` 应答契约与两阶段零拷贝（`rpc.h` / `rpc.cpp`）
+
+- `PeerClientId()`：读取通用通道请求前缀中携带的调用方 `client_id`（0 表示未知），供 `IServiceAccessController` 授权与 `CallContext` 会话绑定。
+- `Reply(payload)` / `ReplyError(error)`：常规一次性应答；底层发布失败时回滚 `replied_`，允许调用方安全回退到错误应答；重复应答返回 `kAlreadyExists`。
+- `SupportsLoanReply()`：通用通道（InProc / SHM）返回 `true`；直连模式（`IDirectRpcTransport`）返回 `false`。
+- `LoanReplyBuffer(payload_size)`：两阶段零拷贝第一阶段，从预分配 Slab 借用可写响应缓冲；直连模式/通道不可用返回 `kUnavailable`，超限返回 `kInvalidArgument`。
+- `CommitReply(std::move(buffer))`：第二阶段，提交 `LoanedBuffer` 并发布响应；提交失败回滚 `replied_` 并归还缓冲；成功或回滚后均可用 `HasReplied()` 查询状态。
+- 契约：单次请求至多一次最终应答；仅当 `!ctx.HasReplied()` 时可发送正常或错误应答。
 
 ### 5.2 `CommMonitor` 周期采样与闭嘴排空时序
 
@@ -480,14 +489,15 @@ stateDiagram-v2
 
 ---
 
-## 8. 实测验证矩阵（Phase 2.2a 已全部通过）
+## 8. 实测验证矩阵（全部通过）
 
 | 测试套件 | 测试项（20+ 用例） | 验证结论 |
 | :--- | :--- | :---: |
 | `tests/unit/comm/test_comm.cpp` | 帧头 CRC/魔数/截断拦截、InProc Pub/Sub & 广播、Typed Serde 往返、RPC 同步/异步/超时/错误码、CommMonitor 周期采样与闭嘴排空 | **通过** |
 | `tests/unit/comm/test_comm.cpp` | 全尺寸零堆热路径（4K/16K/128K `TypedPublisher` & 大载荷 RPC、`kInProcMaxPayloadBytes = 1 MiB` 边界、单主题 64 订阅上限） | **通过** |
-| `tests/unit/comm/test_comm.cpp` | SHM v5 多写者高并发竞争 0 Chunk 泄漏、Per-Reader 16 槽精准广播唤醒与死槽回收、卡死槽降级 `kDegraded` 与自愈 `kReady` | **通过** |
+| `tests/unit/comm/test_comm.cpp` | SHM v6 多写者高并发竞争 0 Chunk 泄漏、64 槽 Per-Reader 精准广播唤醒与死槽回收、卡死槽降级 `kDegraded` 与自愈 `kReady` | **通过** |
 | `tests/unit/comm/test_comm.cpp` | 车规 E2E 全状态机（`kInitial`/`kOk`/`kRepeated`/`kWrongSequence`/`kError`）、`E2E + kThreadPool` 自动保序、`lifespan_ms` 过期丢弃 | **通过** |
 | `tests/unit/comm/test_comm.cpp` | 并发与防死锁对抗：EventLoop 线程同步 RPC 拒回、三种受管回调线程内调用 `rt.Stop()`、外部并发 `Stop()` 竞态、状态回调重入 `Stop()`/`Start()`、`RpcClient::Stop()` 双 worker 并发回调排空、`noexcept` 停机/注销 0 堆分配 | **通过** |
-| `tests/integration/comm/test_shm_cross_process.cpp` | 双独立进程基于 SHM v5 的跨进程 Pub/Sub 广播与强类型 RPC 端到端闭环 | **通过** |
+| `tests/unit/comm/test_comm.cpp` | `RpcContext` 两阶段零拷贝应答（`TestRpcContextLoanReplyAndCommit`）：直连模式 `SupportsLoanReply()==false` 拒绝借用、通用通道 8KiB 借用/序列化/提交、超大与前缀缓冲拒绝、`Reply`/`ReplyError`/`CommitReply` 发布失败统一回滚 `replied_` 防重发守卫 | **通过** |
+| `tests/integration/test_shm_cross_process.cpp` | 双独立进程基于 SHM v6 的跨进程 Pub/Sub 广播与强类型 RPC 端到端闭环 | **通过** |
 | 质量门禁 | 洁净室合规扫描（0 违规）、MSVC Release 0 警告、多轮独立 Red-Team 审计（0 P0 / 0 P1） | **通过** |
