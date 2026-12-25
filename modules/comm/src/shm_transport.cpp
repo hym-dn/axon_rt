@@ -1494,18 +1494,20 @@ public:
                                         : axon::core::ByteSpan(payload_ptr, payload_size);
 
         // 若调用方拿到 LoanedBuffer 后未调用 CommitSendBuffer（例如序列化失败提前 return），
-        // 析构时直接把 Chunk 归还对应档位 Slab，完全不占用环形队列槽位。
-        auto on_abort = [region_ref](std::uint64_t aborted_handle) noexcept {
-            region_ref->ReleaseChunk(static_cast<std::uint32_t>(aborted_handle));
+        // 析构时通过零堆函数指针直接归还 Chunk 到所属档位 Slab，由 `owner_` 保证 ShmRegion 存活。
+        const LoanedBuffer::AbortCallbackFn on_abort = [](void* owner,
+                                                          std::uint64_t aborted_handle) noexcept {
+            if (owner != nullptr) {
+                static_cast<ShmRegion*>(owner)->ReleaseChunk(
+                    static_cast<std::uint32_t>(aborted_handle));
+            }
         };
-        static_assert(sizeof(on_abort) <= sizeof(void*) * 2U,
-                      "LoanedBuffer abort callback must fit inside std::function SBO");
 
-        // 同时把 region_ref 交给 LoanedBuffer::owner_：
+        // 把 region_ref 移交给 LoanedBuffer::owner_（零额外引用计数开销）：
         // 1) 保活共享内存映射，防止发包期间 Stop() 导致写悬垂内存；
         // 2) CommitSendBuffer 时通过 OwnerPtr() 校验归属，防止把 A 通道借出的缓冲提交到 B 通道。
-        LoanedBuffer loaned(span, static_cast<std::uint64_t>(handle), region_ref,
-                            std::move(on_abort));
+        LoanedBuffer loaned(span, static_cast<std::uint64_t>(handle), std::move(region_ref),
+                            on_abort);
         return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
     }
 

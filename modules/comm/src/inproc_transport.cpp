@@ -712,16 +712,16 @@ public:
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
         }
 
-        AsyncPools* raw_pools = pools_ref.get();
-        auto on_abort = [raw_pools](std::uint64_t token) noexcept {
-            raw_pools->ReleaseFrameByToken(token);
+        const LoanedBuffer::AbortCallbackFn on_abort = [](void* owner,
+                                                          std::uint64_t token) noexcept {
+            if (owner != nullptr) {
+                static_cast<AsyncPools*>(owner)->ReleaseFrameByToken(token);
+            }
         };
-        static_assert(sizeof(on_abort) <= sizeof(void*) * 2U,
-                      "InProc LoanSendBuffer abort callback must fit inside std::function SBO");
 
         LoanedBuffer loaned(slot->WritableSpan(payload_size),
                             static_cast<std::uint64_t>(slot->pool_index), std::move(pools_ref),
-                            std::move(on_abort));
+                            on_abort);
         return axon::core::Result<LoanedBuffer>::Ok(std::move(loaned));
     }
 
