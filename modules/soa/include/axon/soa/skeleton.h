@@ -2,19 +2,21 @@
  * @file skeleton.h
  * @brief 定义 `axon::soa` 服务提供端骨架 `ServiceSkeleton` 与入站 E2E 异常零拷贝视图。
  *
- * @details **核心职责（Phase 3 Batch 3A）**：
+ * @details **核心职责（Phase 3 Batch 3A + 3B）**：
  *          - 封装单个 SOA 服务实例的 Method（强类型 Sync / 原始字节 Raw / 单向 OneWay）注册、
- *            前置 `IServiceAccessController` 鉴权拦截（401/403 短路）、两阶段零拷贝应答
+ *            强类型 Event 发布器（`EventPublisher<T>` 两阶段零拷贝发布）、前置
+ *            `IServiceAccessController` 鉴权拦截（401/403 短路）、两阶段零拷贝应答
  *            （`LoanReplyBuffer` → 原地序列化 → `CommitReply`）与 `ServiceDiscovery` 上下线联动；
  *          - 业务 Method 默认通过 `SkeletonOptions::handler_dispatch_mode` 派发至
  *            `CommRuntime::ThreadPool`，避免单个慢 Handler 阻塞服务发现心跳与 TTL 定时器；
  *          - 通过内部 `CallbackGate`（支持回调线程自重入识别）保证 `Stop()` 与析构满足
  *            “返回后不再有回调进入”的严格闭嘴原则。
- * @note `EventPublisher<T>` 与 `FieldSkeleton<T>` 按半小时评审量规划分别在 Batch 3B / 3C 合入。
+ * @note `FieldSkeleton<T>` 按半小时评审量规划在 Batch 3C 合入。
  */
 
 #pragma once
 
+#include <axon/comm/pubsub.h>
 #include <axon/comm/rpc.h>
 #include <axon/comm/runtime.h>
 #include <axon/comm/types.h>
@@ -38,6 +40,9 @@
 #include <utility>
 
 namespace axon::soa {
+
+template <typename T>
+class EventPublisher;
 
 /**
  * @brief 入站 E2E 校验异常只读零拷贝视图（热路径零堆分配）。
@@ -97,7 +102,11 @@ public:
     /// @brief 构造空服务骨架句柄（不可用，须通过 `Create()` 创建）。
     ServiceSkeleton() noexcept = default;
 
-    /// @brief 移动构造函数，接管源服务骨架的所有权。
+    /**
+     * @brief 移动构造函数，接管源服务骨架的所有权。
+     *
+     * @param other 待转移所有权的源 `ServiceSkeleton` 对象。
+     */
     ServiceSkeleton(ServiceSkeleton&& other) noexcept;
 
     /**
@@ -120,7 +129,8 @@ public:
      * @param access_controller 可选的方法级访问控制插件（为空表示不做前置鉴权）。
      * @param options 骨架创建选项（含服务域 `rpc_qos` 与 Handler 默认 `ThreadPool` 派发模式）。
      * @return 成功返回就绪的 `ServiceSkeleton`；`runtime`/`discovery` 未运行返回 `kUnavailable`，
-     *         身份或配置非法返回 `kInvalidArgument`，目标传输未挂载返回 `kNotFound`。
+     *         身份或配置非法返回 `kInvalidArgument`，目标传输未挂载返回 `kNotFound`，
+     *         内存分配失败返回 `kInternalError`。
      */
     [[nodiscard]] static axon::core::Result<ServiceSkeleton> Create(
         axon::comm::CommRuntime& runtime, ServiceDiscovery& discovery, const ServiceInstanceId& id,
@@ -135,7 +145,8 @@ public:
      * @param method_name 方法名（`1..64B`，禁止 `__` 保留前缀与非法字符）。
      * @param handler 业务处理回调（入参为只读 `CallContext` 与 `Req`，返回 `Result<Resp>`）。
      * @return 成功返回 `Result<void>::Ok()`；未初始化或已停机返回 `kUnavailable`，
-     *         已上线、名称非法或回调为空返回 `kInvalidArgument`，重名返回 `kAlreadyExists`。
+     *         已上线、名称非法或回调为空返回 `kInvalidArgument`，重名返回 `kAlreadyExists`，
+     *         内存分配失败返回 `kInternalError`。
      * @note 响应序列化在通用通道模式（InProc / SHM）下采用 `RpcContext::LoanReplyBuffer` →
      *       原地 `SerializeTo` → `CommitReply` 两阶段零拷贝路径（全尺寸零堆分配）；直连模式
      *       无 `LoanSendBuffer` 时使用 4096B 定长栈缓冲回传（超限返回 `kBufferTooSmall`）。
@@ -241,11 +252,11 @@ public:
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+                MakeSoaError(axon::core::StatusCode::kInternalError));
         }
 #endif
 
-        return RegisterTypedRpcInternal(method_name, false, std::move(dispatcher));
+        return RegisterTypedRpcInternal(method_name, std::move(dispatcher));
     }
 
     /**
@@ -268,7 +279,8 @@ public:
      *            `dispatch_mode` 统一继承服务骨架配置，启用 `qos.e2e` 时底层自动保序切回
      *            `kEventLoop`，且异常帧将上报 `SetE2EErrorHandler` 而不进入业务回调）。
      * @return 成功返回 `Result<void>::Ok()`；参数非法或传输域不匹配返回 `kInvalidArgument`，
-     *         重名返回 `kAlreadyExists`，未初始化或已停机返回 `kUnavailable`。
+     *         重名返回 `kAlreadyExists`，未初始化或已停机返回 `kUnavailable`，
+     *         内存分配失败返回 `kInternalError`。
      * @note OneWay 基于 Pub/Sub 主题实现，不受 `IServiceAccessController` RPC 鉴权钩子拦截。
      */
     template <typename Req>
@@ -309,11 +321,33 @@ public:
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+                MakeSoaError(axon::core::StatusCode::kInternalError));
         }
 #endif
 
         return RegisterOneWayInternal(method_name, qos, std::move(dispatcher));
+    }
+
+    /**
+     * @brief 创建强类型 Event 发布器（须在 `OfferService()` 之前调用，复用两阶段零拷贝发布）。
+     *
+     * @tparam T 事件 DTO 类型（须支持 `axon::serde` 序列化）。
+     * @param event_name 事件名（`1..64B`，禁止 `__` 保留前缀与非法字符）。
+     * @param qos 可选发布 QoS（`transport_name` 为空自动继承服务域，`codec` 统一继承骨架线格式；
+     *            可按事件配置 `e2e` 与 `lifespan_ms`）。
+     * @return 成功返回就绪的 `EventPublisher<T>`；未初始化或已停机返回 `kUnavailable`，
+     *         已上线、名称非法或传输域失配返回 `kInvalidArgument`，重名返回 `kAlreadyExists`，
+     *         内存分配失败返回 `kInternalError`。
+     */
+    template <typename T>
+    [[nodiscard]] axon::core::Result<EventPublisher<T>> CreateEvent(
+        std::string_view event_name, const axon::comm::QosPolicy& qos = {}) noexcept {
+        auto pub_res = CreateEventPublisherInternal(event_name, qos);
+        if (!pub_res.HasValue()) {
+            return axon::core::Result<EventPublisher<T>>::Err(pub_res.Error());
+        }
+        return axon::core::Result<EventPublisher<T>>::Ok(
+            EventPublisher<T>(axon::comm::TypedPublisher<T>(std::move(pub_res.Value())), impl_));
     }
 
     /**
@@ -330,7 +364,7 @@ public:
      *
      * @return 成功返回 `ServiceOpStatus::kOk`；已在线返回 `kAlreadyOffered`；SD 资源受限返回
      *         `kResourceFailed`；骨架已停机返回 `Err(kUnavailable)`，传输域失配返回
-     *         `Err(kInvalidArgument)`。
+     *         `Err(kInvalidArgument)`，内存分配失败返回 `Err(kInternalError)`。
      */
     [[nodiscard]] axon::core::Result<ServiceOpStatus> OfferService() noexcept;
 
@@ -372,7 +406,17 @@ public:
      */
     [[nodiscard]] const ServiceInstanceId& Id() const noexcept;
 
+    /**
+     * @brief 查询本服务骨架累计发生的 RPC 应答发送失败次数（黑匣子诊断计数）。
+     *
+     * @return 累计应答失败次数；空句柄返回 `0`。
+     */
+    [[nodiscard]] std::uint64_t ReplyErrorCount() const noexcept;
+
 private:
+    template <typename T>
+    friend class EventPublisher;
+
     struct Impl;
 
     using TypedRpcDispatchFn = std::function<void(const CallContext&, axon::comm::RpcContext&)>;
@@ -383,12 +427,16 @@ private:
     [[nodiscard]] const axon::serde::CodecConfig& ActiveCodecConfig() const noexcept;
 
     [[nodiscard]] axon::core::Result<void> RegisterTypedRpcInternal(
-        std::string_view method_name, bool allow_reserved_prefix,
-        TypedRpcDispatchFn dispatcher) noexcept;
+        std::string_view method_name, TypedRpcDispatchFn dispatcher) noexcept;
 
     [[nodiscard]] axon::core::Result<void> RegisterOneWayInternal(
         std::string_view method_name, const axon::comm::QosPolicy& qos,
         OneWayDispatchFn dispatcher) noexcept;
+
+    [[nodiscard]] axon::core::Result<axon::comm::Publisher> CreateEventPublisherInternal(
+        std::string_view event_name, const axon::comm::QosPolicy& qos) noexcept;
+
+    [[nodiscard]] static bool IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept;
 
     static void ReplyErrorFor(const std::weak_ptr<Impl>& weak_impl, axon::comm::RpcContext& ctx,
                               axon::core::ErrorCode error) noexcept;
@@ -396,6 +444,83 @@ private:
     static void RecordReplyFailureFor(const std::weak_ptr<Impl>& weak_impl) noexcept;
 
     std::shared_ptr<Impl> impl_{};
+};
+
+/**
+ * @brief SOA 强类型事件发布器句柄（独占移动语义，复用两阶段零拷贝 `Loan -> Serialize -> Commit`）。
+ *
+ * @tparam T 支持 `axon::serde` 序列化的事件 DTO 类型。
+ * @note 绑定所属 `ServiceSkeleton` 弱引用：仅当本发布器未停机且所属服务处于已 `OfferService()`
+ *       在线态时允许发布，否则 `Publish()` 返回
+ * `kUnavailable`（即使本对象存活期长于骨架也零悬垂）。
+ */
+template <typename T>
+class EventPublisher : private axon::core::NonCopyable {
+public:
+    /// @brief 构造空事件发布器（须通过 `ServiceSkeleton::CreateEvent<T>()` 创建）。
+    EventPublisher() noexcept = default;
+
+    /**
+     * @brief 默认移动构造函数，接管源发布器所有权。
+     *
+     * @param other 待转移所有权的源 `EventPublisher` 对象。
+     */
+    EventPublisher(EventPublisher&& other) noexcept = default;
+
+    /**
+     * @brief 默认移动赋值运算符，先停止当前发布器再接管源发布器所有权。
+     *
+     * @param other 待转移所有权的源 `EventPublisher` 对象。
+     * @return 当前对象自身引用。
+     */
+    EventPublisher& operator=(EventPublisher&& other) noexcept = default;
+
+    /// @brief 析构函数，自动停止底层发布端点。
+    ~EventPublisher() noexcept = default;
+
+    /**
+     * @brief 以两阶段零拷贝方式发布一帧强类型事件（全尺寸零堆分配）。
+     *
+     * @param value 待发布的事件 DTO 对象。
+     * @return 成功返回 `Result<void>::Ok()`；本发布器未初始化/已停止、所属骨架未上线或已停机
+     *         返回 `kUnavailable`，序列化或传输失败返回对应 `ErrorCode`。
+     */
+    [[nodiscard]] axon::core::Result<void> Publish(const T& value) noexcept {
+        if (!pub_.IsReady() || !ServiceSkeleton::IsSkeletonOffered(owner_)) {
+            return axon::core::Result<void>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        return pub_.Publish(value);
+    }
+
+    /// @brief 显式停止事件发布器（幂等；保持 `owner_` 只读以消除与并发 `Publish()` 的数据竞争）。
+    void Stop() noexcept { pub_.Stop(); }
+
+    /**
+     * @brief 查询事件发布器当前是否可立即发布（底层端点就绪且所属服务已上线）。
+     *
+     * @return 当底层发布端点就绪且所属 `ServiceSkeleton` 处于已上线态返回 `true`，否则 `false`。
+     */
+    [[nodiscard]] bool IsReady() const noexcept {
+        return pub_.IsReady() && ServiceSkeleton::IsSkeletonOffered(owner_);
+    }
+
+    /**
+     * @brief 获取本事件发布器绑定的确定性底层主题名（`soa/<svc>/<inst>/v<maj>/evt/<name>`）。
+     *
+     * @return 有效句柄返回主题只读视图；空句柄返回空视图。
+     */
+    [[nodiscard]] std::string_view Topic() const noexcept { return pub_.Topic(); }
+
+private:
+    friend class ServiceSkeleton;
+
+    EventPublisher(axon::comm::TypedPublisher<T> pub,
+                   std::weak_ptr<ServiceSkeleton::Impl> owner) noexcept
+        : pub_(std::move(pub)), owner_(std::move(owner)) {}
+
+    axon::comm::TypedPublisher<T> pub_{};
+    std::weak_ptr<ServiceSkeleton::Impl> owner_{};
 };
 
 }  // namespace axon::soa

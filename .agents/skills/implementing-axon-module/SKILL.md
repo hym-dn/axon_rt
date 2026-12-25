@@ -22,18 +22,18 @@ description: >-
    - **必须等当前批次获用户明确评审通过后，方可进入下一批次编码**（严禁抢跑）。
 3. **定义当批公开接口与严格完整的中文 Doxygen**：
    - 将当批公开头文件置于 `include/axon/<module>/`（统一 `.h` 后缀、`#pragma once`、禁 `using namespace`）。
-   - **Doxygen 零缺口**：所有公开类、结构体、枚举、字段及**每一个非 `void` 公开方法/单行 `constexpr` 内联方法/比较运算符（如 `IsValid()`、`operator==`、`operator!=`、`operator<`）**都必须写齐 `@brief`、`@param`（凡有入参必填）与 `@return`（凡非 `void` 必填），并保持多行注释 ` * ` 缩进对齐与 `<= 100` 列宽。
-   - 对外 API 统一 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T, axon::core::ErrorCode>`；`noexcept` 边界内须拦截潜在 `std::bad_alloc` 与外部回调异常。
+   - **Doxygen 零缺口与声明诚实**：所有公开类、结构体、枚举、字段及**每一个非 `void` 公开方法/单行 `constexpr` 内联方法/比较运算符/移动构造与移动赋值**都必须写齐 `@brief`、`@param`（凡有入参必填）与 `@return`（凡非 `void` 必填），并保持多行注释 ` * ` 缩进对齐与 `<= 100` 列宽。凡入参含 `std::function` 的控制面异步 API（如 `AsyncCall`），**严禁**与零堆热路径 API 混写在同一句“稳态零堆”声明中，必须显式注明允许回调闭包堆分配。
+   - 对外 API 统一 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T, axon::core::ErrorCode>`；`noexcept` 边界内拦截 `std::bad_alloc` 时统一映射为 `StatusCode::kInternalError`（禁止映为 `kBufferTooSmall`）并在 `@return` 中同步注明，外部回调异常一律在边界隔离。
 4. **实现核心逻辑与零堆确定性门禁**：
-   - **全路径零堆与平凡槽位**：编解码、收发包、周期心跳/巡检、查询回播、路由拼装、**初始快照及状态跃迁回调分发**全尺寸零堆分配：
-     - 协议视图、**回调交付视图（`*View`）**、收发帧、预分配表槽位（`*Slot` / `*Entry`）、定时器与异步投递任务体**严禁持有 `std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`**，必须使用 `std::string_view`、`Span`、定长字符槽、`StaticVector`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)`；
+   - **全路径零堆与平凡槽位（命名与所有权分离）**：编解码、收发包、周期心跳/巡检、查询回播、路由拼装、**初始快照及状态跃迁回调分发**全尺寸零堆分配：
+     - 协议视图、**回调交付视图（`*View`）**、收发帧、**所有预分配查找/缓存表槽位（强制命名 `*Slot`，禁止改名 `*Entry` 绕过门禁）**、定时器与异步投递任务体**严禁持有 `std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`**，必须使用 `std::string_view`、`Span`、定长字符槽、`StaticVector`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)`；若缓存表需要持有对象所有权，必须拆至独立并行定长拥有数组（如 `std::array<std::shared_ptr<T>, N>`）按同下标寻址；
      - **严禁在代码注释中自行宣布豁免硬红线**；若槽位复用可能引发 ABA，须以 `(slot_index, monotonic_handle)` 双键校验。
    - **严禁 `static_cast<void>` 吞返回值**：禁止对任何返回 `Result`、`ErrorCode` 或状态布尔值的调用使用 `static_cast<void>(...)` 或 `(void)...`；容量已前置校验的 `StaticVector::PushBack` 等统一封装 `AppendChecked`（`AXON_ASSERT(res.HasValue())`），`CancelTimer` 等仅在 `CancelTimerChecked` 中断言放行文档化的预期竞态码（如 `kNotFound`）。
    - **定宽类型与格式纪律**：循环下标、重试次数与协议字段统一使用 `std::size_t` / `<cstdint>` 定宽整型（禁混入裸 `int`）；所有文件保持 `<= 100` 列、4 空格缩进、0 Tab、0 行尾空白。
    - **确定性停机排空**：析构前显式 `Stop()`，锁外回调并通过 `CallbackGate`（支持 `thread_local` 自重入识别）同步排空在途回调。
 5. **编写无盲区单元测试**：
    - 覆盖正常路径、参数边界、超时/错误码、畸形/截断/乱序/脑裂对抗输入、槽位乱序复用分批派发以及并发 `Stop()` + `Stop*()` 排空。
-   - **零堆守卫全路径覆盖（杜绝单测盲区）**：`operator new` 计数守卫（全局 + 线程级）必须对**所有变长字段（如服务名、传输名、主题名）同时传入 `> 32B` 长字符串**绕过全平台 SSO，且测试窗口必须完整覆盖：**编解码/路由 + 稳态心跳/续租/TTL 巡检 + 查询即时回播 + 初始快照回调 + 全部状态边沿跃迁回调（上线/重启/显式下线/超时驱逐）**，断言分配次数严格为 `0`。
+   - **零堆守卫全路径 1:1 覆盖（杜绝单测盲区）**：凡头文件或设计文档宣称“零堆”的 API 与异步任务，均须在 `operator new` 计数守卫（全局 + 线程级）中有对应断言；所有变长字段（服务名、传输名、方法名、事件名）均须同时传入 `> 32B` 长字符串绕过全平台 SSO，并完整覆盖：**编解码/路由 + 稳态心跳/续租/TTL 巡检 + 查询即时回播 + 初始快照回调 + 全部状态边沿跃迁回调（上线/重启/显式下线/超时驱逐）**，断言分配次数严格为 `0`。对于冷路径注册后投递到 `EventLoop` 的异步初始快照任务（`*SnapshotTask`），须采用 **`EventLoop` 屏障暂停 → 外部完成冷路径注册 → 开启全局 `operator new` 守卫 → 放行屏障** 的测法，防止快照任务在预热期被提前消费导致漏测。
 6. **执行自动化红线门禁与独立 Red-Team 自审**：
    - 调用 `verifying-axon-quality` 依次运行 `check_cleanroom.py`、**`check_coding_redlines.py`**（拦截列宽/空白/`static_cast<void>`/缺失 `@return`/死公开类型/热路径动态成员）、CMake 零告警构建与 CTest。
    - 交付人工评审前，**必须拉起独立只读子 Agent（干净上下文）**按 `reviewing-automotive-code` 完成量产 Red-Team 自审，清零全部 P0/P1（Blocker/Warning）。

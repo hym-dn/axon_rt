@@ -14,7 +14,9 @@ clang-format / clang-tidy binaries on the developer host:
      include/axon/** must be reachable from production src/ implementation files.
   5. Public header Doxygen completeness: @file/@brief on files, plus @brief, @param
      (when parameters exist), and @return (for all non-void functions/operators,
-     including one-line constexpr methods like IsValid() and operator==/!=/<).
+     including one-line constexpr methods, operator==/!=/<, and move ctor/assign).
+  6. OOM error-code consistency: catch (const std::bad_alloc&) in production code
+     must map to StatusCode::kInternalError (never kBufferTooSmall).
 """
 
 from __future__ import annotations
@@ -414,6 +416,33 @@ def extract_preceding_doxygen(raw_lines: List[str], decl_line_idx: int) -> Optio
     return None
 
 
+def check_oom_error_code(rel_posix: str, stripped_text: str) -> List[Violation]:
+    """Ensure catch (const std::bad_alloc&) maps to kInternalError rather than kBufferTooSmall."""
+    if not is_production_code(rel_posix):
+        return []
+    violations: List[Violation] = []
+    catch_re = re.compile(r"\bcatch\s*\(\s*(?:const\s+)?(?:std::)?bad_alloc\s*&?[^)]*\)\s*\{")
+    for m in catch_re.finditer(stripped_text):
+        brace_open = m.end() - 1
+        brace_close = find_matching_brace(stripped_text, brace_open)
+        if brace_close == -1:
+            continue
+        body = stripped_text[brace_open + 1 : brace_close]
+        bad_m = re.search(r"\bkBufferTooSmall\b", body)
+        if bad_m:
+            abs_pos = brace_open + 1 + bad_m.start()
+            lineno = stripped_text.count("\n", 0, abs_pos) + 1
+            violations.append(
+                Violation(
+                    "OOM-ERROR-CODE",
+                    rel_posix,
+                    lineno,
+                    "catch (std::bad_alloc&) 禁止映射为 kBufferTooSmall，请统一返回 kInternalError",
+                )
+            )
+    return violations
+
+
 def check_public_doxygen(
     rel_posix: str, raw_text: str, stripped_text: str
 ) -> List[Violation]:
@@ -439,9 +468,13 @@ def check_public_doxygen(
     decl_buf: List[str] = []
 
     func_re = re.compile(
-        r"^(?P<prefix>.+?)\b(?P<name>operator\s*(?:==|!=|<=|>=|<|>|\(\)|\[\])|"
+        r"^(?P<prefix>.+?)\b(?P<name>operator\s*(?:==|!=|<=|>=|<|>|=|\(\)|\[\])|"
         r"[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^)]*)\)\s*"
-        r"(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:=\s*0\s*)?(?:;|(?=\{))$"
+        r"(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:=\s*(?:0|default)\s*)?(?:;|(?=\{))$"
+    )
+    move_ctor_re = re.compile(
+        r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?P<param_type>[A-Za-z_][A-Za-z0-9_]*)\s*&&"
+        r"[^)]*\)\s*(?:noexcept(?:\([^)]*\))?\s*)?(?:=\s*default\s*)?(?:;|(?=\{))$"
     )
 
     for idx, sline in enumerate(stripped_lines):
@@ -496,62 +529,88 @@ def check_public_doxygen(
                     start_i = decl_start_idx
                     decl_start_idx = None
 
-                    if (
-                        "= delete" not in head
-                        and "= default" not in head
-                        and "~" not in head
-                    ):
-                        m_fn = func_re.match(head if head.endswith(";") else head + ";")
-                        if m_fn:
-                            fn_name = re.sub(r"\s+", "", m_fn.group("name"))
-                            prefix = m_fn.group("prefix").strip()
-                            params = m_fn.group("params").strip()
-
-                            # Clean qualifiers from return type
-                            ret_clean = re.sub(r"\[\[[^\]]*\]\]", "", prefix)
-                            ret_clean = re.sub(r"template\s*<[^>]*>", "", ret_clean)
-                            ret_clean = re.sub(
-                                r"\b(?:inline|constexpr|virtual|static|explicit)\b",
-                                "",
-                                ret_clean,
-                            ).strip()
-
-                            # Skip constructors (fn_name == current_type and empty return type)
-                            is_ctor = (fn_name == current_type) and (ret_clean == "")
-                            if not is_ctor and ret_clean != "":
-                                doc = extract_preceding_doxygen(raw_lines, start_i)
-                                lineno = start_i + 1
-                                if doc is None or "@brief" not in doc:
-                                    violations.append(
-                                        Violation(
-                                            "DOXYGEN-BRIEF",
-                                            rel_posix,
-                                            lineno,
-                                            f"公开函数/方法 '{fn_name}' 缺少 Doxygen @brief 注释",
-                                        )
+                    if "= delete" not in head and "~" not in head:
+                        is_defaulted = "= default" in head
+                        m_mctor = move_ctor_re.match(head if head.endswith(";") else head + ";")
+                        if (
+                            m_mctor
+                            and current_type
+                            and m_mctor.group("name") == current_type
+                            and m_mctor.group("param_type") == current_type
+                        ):
+                            doc = extract_preceding_doxygen(raw_lines, start_i)
+                            lineno = start_i + 1
+                            if doc is None or "@brief" not in doc:
+                                violations.append(
+                                    Violation(
+                                        "DOXYGEN-BRIEF",
+                                        rel_posix,
+                                        lineno,
+                                        f"公开移动构造函数 '{current_type}' 缺少 Doxygen @brief 注释",
                                     )
-                                else:
-                                    if ret_clean != "void" and (
-                                        "@return" not in doc and "@returns" not in doc
-                                    ):
-                                        violations.append(
-                                            Violation(
-                                                "DOXYGEN-RETURN",
-                                                rel_posix,
-                                                lineno,
-                                                f"非 void 公开函数/运算符 '{fn_name}' 缺少 @return 注释",
+                                )
+                            elif "@param" not in doc:
+                                violations.append(
+                                    Violation(
+                                        "DOXYGEN-PARAM",
+                                        rel_posix,
+                                        lineno,
+                                        f"公开移动构造函数 '{current_type}' 缺少 @param 注释",
+                                    )
+                                )
+                        else:
+                            m_fn = func_re.match(head if head.endswith(";") else head + ";")
+                            if m_fn:
+                                fn_name = re.sub(r"\s+", "", m_fn.group("name"))
+                                if not (is_defaulted and fn_name != "operator="):
+                                    prefix = m_fn.group("prefix").strip()
+                                    params = m_fn.group("params").strip()
+
+                                    # Clean qualifiers from return type
+                                    ret_clean = re.sub(r"\[\[[^\]]*\]\]", "", prefix)
+                                    ret_clean = re.sub(r"template\s*<[^>]*>", "", ret_clean)
+                                    ret_clean = re.sub(
+                                        r"\b(?:inline|constexpr|virtual|static|explicit)\b",
+                                        "",
+                                        ret_clean,
+                                    ).strip()
+
+                                    # Skip constructors (fn_name == current_type and empty return type)
+                                    is_ctor = (fn_name == current_type) and (ret_clean == "")
+                                    if not is_ctor and ret_clean != "":
+                                        doc = extract_preceding_doxygen(raw_lines, start_i)
+                                        lineno = start_i + 1
+                                        if doc is None or "@brief" not in doc:
+                                            violations.append(
+                                                Violation(
+                                                    "DOXYGEN-BRIEF",
+                                                    rel_posix,
+                                                    lineno,
+                                                    f"公开函数/方法 '{fn_name}' 缺少 Doxygen @brief 注释",
+                                                )
                                             )
-                                        )
-                                    has_params = bool(params) and params != "void"
-                                    if has_params and "@param" not in doc:
-                                        violations.append(
-                                            Violation(
-                                                "DOXYGEN-PARAM",
-                                                rel_posix,
-                                                lineno,
-                                                f"带参公开函数/运算符 '{fn_name}' 缺少 @param 注释",
-                                            )
-                                        )
+                                        else:
+                                            if ret_clean != "void" and (
+                                                "@return" not in doc and "@returns" not in doc
+                                            ):
+                                                violations.append(
+                                                    Violation(
+                                                        "DOXYGEN-RETURN",
+                                                        rel_posix,
+                                                        lineno,
+                                                        f"非 void 公开函数/运算符 '{fn_name}' 缺少 @return 注释",
+                                                    )
+                                                )
+                                            has_params = bool(params) and params != "void"
+                                            if has_params and "@param" not in doc:
+                                                violations.append(
+                                                    Violation(
+                                                        "DOXYGEN-PARAM",
+                                                        rel_posix,
+                                                        lineno,
+                                                        f"带参公开函数/运算符 '{fn_name}' 缺少 @param 注释",
+                                                    )
+                                                )
                 elif len(decl_buf) > 8:
                     decl_buf.clear()
                     decl_start_idx = None
@@ -766,6 +825,7 @@ def main() -> int:
         )
         violations.extend(check_result_discards(rel_posix, stripped_text))
         violations.extend(check_hotpath_structs(rel_posix, raw_text, stripped_text))
+        violations.extend(check_oom_error_code(rel_posix, stripped_text))
         violations.extend(check_public_doxygen(rel_posix, raw_text, stripped_text))
 
         if is_public_header(rel_posix):

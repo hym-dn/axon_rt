@@ -126,9 +126,10 @@
   - [x] `axon::osal`：事件驱动退出信号等待原语 `WaitForShutdown()`（POSIX self-pipe / Win32 Event，0% 空闲 CPU）
   - [x] `axon::comm`：`RpcContext::PeerClientId()`、`CommRuntime::EventLoop()` 与 `CommRuntime::IsOnManagedThread()`
   - [x] `axon::comm`：`ShmTransport` v6 升级至 64 读端槽位（64 位 `active_reader_mask` 按位迭代唤醒 + 35 读端单测 & 21 进程跨进程验证）
-- [ ] 实现 `ServiceDiscovery`（预编码零堆心跳、跨重启单调 `provider_epoch`、乱序 `Offer`/`StopOffer` 过滤、双提供者脑裂收敛、Codec/Transport 强校验与表上限/限速防洪）
-- [ ] 实现 `ServiceSkeleton` / `ServiceProxy`（Method Sync/Async/OneWay、默认 `ThreadPool` 派发、带 `RpcCallContext` 闭环 IAM 授权、Event 值回调 & `Sample<T>` E2E 状态机、带单调版本号防乱序 Field）
+- [x] 实现 `ServiceDiscovery`（预编码零堆心跳、跨重启单调 `provider_epoch`、乱序 `Offer`/`StopOffer` 过滤、双提供者脑裂收敛、Codec/Transport 强校验与表上限/限速防洪）
+- [ ] 实现 `ServiceSkeleton` / `ServiceProxy`（Method Sync/Async/OneWay、默认 `ThreadPool` 派发、带 `RpcCallContext` 闭环 IAM 授权、Event 值回调 & `Sample<T>` E2E 状态机已随 Batch 3A/3B 落地；Batch 3C 补齐带单调版本号防乱序 Field）
 - [ ] 实现 `ServiceFramework` 与 `Application`（SWC 状态机、环境变量优先级合并、OSAL 信号事件优雅反序停机）
+- [ ] **性能压测与热路径无锁化收口**（结合 `tests/benchmarks/` P99/P999 基线落实 `docs/modules/soa.md §9` 待优化项：`OPT-SOA-1` ~ `OPT-SOA-4` 原子门卫与无锁读快路径）
 - [ ] 落地最小可用 IDL 定义格式与代码生成器原型（`tools/`），自动生成类型安全的 `Proxy` / `Skeleton`、序列化代码与 `minor` 兼容性静态检查
 - [ ] **SOME/IP 与 FDBus 车载服务总线后端（`with_someip` / `with_fdbus`）**：以 `Direct` 模式接入 `axon::comm`，分别对接 `vsomeip3`（联动 `axon::serde` SOME/IP 线格式、`axon::soa` SD 及 `runtime/` 路由配置）与 `FDBus`（跨 Linux/QNX/Android 座舱分布式服务总线）
 
@@ -175,5 +176,6 @@
 
 ## 5. 近期行动项（Next Up）
 
-1. **[P0]** 按 `docs/modules/soa.md`（v2）实现 `modules/soa` 核心代码、全量单元测试与跨进程 SHM 集成测试。
+1. **[P0]** 按 `docs/modules/soa.md`（v2.3）推进 `modules/soa` 剩余批次：Batch 3C（`FieldValue` / `FieldSkeleton` / `FieldProxy`）→ Batch 4A（`ServiceFramework` / `Application`）→ Batch 4B（跨进程 SHM v6 集成验收）。
 2. **[P1]** 落地 `tools/` IDL 代码生成器原型与 `examples/` 端到端 SOA 示例。
+3. **[P2 · 性能压测阶段收口]** 在 `tests/benchmarks/` 实测 SOA RPC/Event P99/P999 基线时，按 `docs/modules/soa.md §9` 逐项落地 `OPT-SOA-1` ~ `OPT-SOA-4`（原子门卫去热路径互斥锁、无锁状态/OneWay 缓存读快路径及可选零堆 `AsyncCall` 重载）。

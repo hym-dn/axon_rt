@@ -2,17 +2,19 @@
  * @file types.h
  * @brief `axon::soa` 公共类型定义：服务身份、可用性状态、发现配置、零拷贝视图、诊断与 E2E 状态机。
  *
- * @details 本文件为 Phase 3 Batch 1+2+3A（`ServiceDiscovery` + `E2EStateMachine` +
- *          `ServiceSkeleton` 核心）阶段公开类型字典，按职责分为 5 组：
+ * @details 本文件为 Phase 3 Batch 1+2+3A+3B（`ServiceDiscovery` + `E2EStateMachine` +
+ *          `ServiceSkeleton` + `EventPublisher` + `ServiceProxy` 核心）阶段公开类型字典，
+ *          按职责分为 6 组：
  *          1. **服务身份**：`kAnyInstanceId`、`MakeSoaError`、`ServiceVersion`、
  *             `ServiceInstanceId`；
  *          2. **可用性与发现配置**：`ServiceAvailability`、`DiscoveryConfig`；
  *          3. **零拷贝发现视图与诊断**：`DiscoveredServiceView`、`DiscoveredService`、
  *             `DiscoveryDiagnostics`；
  *          4. **功能安全 E2E 状态机**：`E2ESmState`、`E2ESmConfig`、`E2EStateMachine`；
- *          5. **服务骨架状态与选项**：`ServiceOpStatus`、`SkeletonOptions`。
- * @note `ServiceProxy` / `Field` / `ServiceFramework` / `Application` 对应配置与状态类型
- *       按“零空壳配置与死字段”红线在后续 Batch 3B/3C/4A 随实现一并合入。
+ *          5. **服务骨架状态与选项**：`ServiceOpStatus`、`SkeletonOptions`；
+ *          6. **服务代理与事件订阅类型**：`SubscriptionState`、`Sample<T>`、`ProxyOptions`。
+ * @note `Field` / `ServiceFramework` / `Application` 对应配置与状态类型
+ *       按“零空壳配置与死字段”红线在后续 Batch 3C/4A 随实现一并合入。
  */
 
 #pragma once
@@ -350,6 +352,55 @@ struct SkeletonOptions {
     axon::comm::DispatchMode handler_dispatch_mode{
         axon::comm::DispatchMode::kThreadPool};  ///< Handler 派发线程（覆盖
                                                  ///< `rpc_qos.dispatch_mode`）
+};
+
+// =================================================================================================
+// 第 6 组：服务代理选项、事件订阅状态与 E2E 样本包装（Batch 3B）
+// =================================================================================================
+
+/**
+ * @brief 事件订阅端点的运行期状态枚举。
+ *
+ * @details 状态迁移语义：
+ *          - `kSubscribing`：订阅已受理但目标服务当前离线或未发现（回调事件与查询均可见）；
+ *          - `kSubscribed`：订阅已生效且目标服务在线（回调事件与查询均可见，不等待首帧）；
+ *          - `kNotSubscribed`：未订阅或已 `Stop()`（仅通过 `EventSubscription::State()` 查询可见，
+ *            不作为 `SubscriptionStateCallback` 事件触发）。
+ */
+enum class SubscriptionState : std::uint8_t {
+    kNotSubscribed = 0U,  ///< 未订阅或已停止（仅通过 `State()` 查询可见，不触发状态回调）
+    kSubscribing = 1U,    ///< 订阅已受理，但目标服务当前不可用/未发现
+    kSubscribed = 2U,     ///< 订阅已生效且目标服务在线
+};
+
+/**
+ * @brief 带元数据与 E2E 端到端健康状态的事件/字段接收样本。
+ *
+ * @tparam T 业务 DTO 值类型（须可默认构造，异常帧发生时 `value` 保持默认构造值）。
+ * @details 当 `value_valid == false` 时，表示该帧 E2E 校验异常或反序列化失败，调用方严禁将
+ *          `value` 作为有效控制输入，应结合 `check_status` 与 `sm_state` 执行功能降级。
+ */
+template <typename T>
+struct Sample {
+    T value{};                       ///< 反序列化后的业务值（无效帧保持默认构造值）
+    std::uint64_t timestamp_ns{0U};  ///< 发送端单调时钟时间戳（纳秒）
+    std::uint64_t sequence{0U};      ///< 帧序号（`FrameHeader::correlation_id`）
+    axon::comm::E2ECheckStatus check_status{
+        axon::comm::E2ECheckStatus::kError};   ///< 单帧 E2E 校验状态
+    E2ESmState sm_state{E2ESmState::kNoData};  ///< 当前主题 E2E 状态机推进后的健康态
+    bool value_valid{false};                   ///< 载荷是否通过 E2E 校验并成功反序列化
+};
+
+/**
+ * @brief `ServiceProxy` 服务代理创建选项。
+ *
+ * @details 显式指定业务通信域（`rpc_qos.transport_name`）、业务线格式（`rpc_qos.codec`）与
+ *          同步/异步 RPC 缺省超时；服务发现阶段将按 `rpc_qos.codec.format` 强校验对端线格式。
+ */
+struct ProxyOptions {
+    axon::comm::QosPolicy rpc_qos{};  ///< RPC 端点 QoS（传输域/线格式/最大并发挂起槽）
+    std::uint32_t default_rpc_timeout_ms{
+        1000U};  ///< `Call`/`AsyncCall` 传入 0ms 时的默认超时（ms）
 };
 
 }  // namespace axon::soa

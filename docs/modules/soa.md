@@ -4,7 +4,7 @@
 > **CMake Target**：`axon::soa`（共享/静态库名 `axon_soa`）  
 > **C++ 命名空间**：`axon::soa`  
 > **所属阶段**：Phase 3（SOA 服务框架层）  
-> **文档状态**：设计修订版 v2.2（Batch 1+2 `ServiceDiscovery` + `E2EStateMachine` 已落地；Batch 3A `IServiceAccessController` + `ServiceSkeleton` 核心落地中；Batch 3B/3C/4A/4B 按半小时评审量分批推进，未落地批次公开类型按零空壳红线暂缓合入）
+> **文档状态**：设计修订版 v2.3（Batch 1+2 `ServiceDiscovery` + `E2EStateMachine` 已落地；Batch 3A `IServiceAccessController` + `ServiceSkeleton` 核心已落地；Batch 3B `EventPublisher<T>` + `ServiceProxy` 核心 + `EventSubscription` + `Sample<T>` 已落地待评审；Batch 3C/4A/4B 按半小时评审量分批推进，未落地批次公开类型按零空壳红线暂缓合入）
 
 ---
 
@@ -51,7 +51,7 @@
 > **当前交付范围说明（严守“禁止空壳配置与死字段”与半小时评审量红线）**：
 > - **已落地（Batch 1 + Batch 2）**：`types.h`（服务身份、`ServiceAvailability`、`DiscoveryConfig`、零拷贝 `DiscoveredServiceView`、`DiscoveredService`、`DiscoveryDiagnostics`、`E2ESmState`/`E2ESmConfig`/`E2EStateMachine`）、`service_discovery.h` / `service_discovery.cpp`、`e2e_state_machine.cpp`、`routing.h`、`sd_protocol.h`、`validation.h`。
 > - **已落地（Batch 3A）**：`access_control.h`（`AuthDecision`/`CallContext`/`AccessRequest`/`IServiceAccessController`）、`skeleton.h` / `skeleton.cpp` 核心（`E2EErrorView`/`E2EErrorCallback`、`ServiceSkeleton` 静态工厂 `Create`、Method Sync/Raw/OneWay、IAM 401/403 授权闭环、Offer/StopOffer/ResetOfferInterval、入站 E2E 上报与停机闭嘴排空）及配套 `ServiceOpStatus`/`SkeletonOptions`；底层 `axon::comm::RpcContext` 同步补齐 `LoanReplyBuffer`/`CommitReply` 两阶段零拷贝应答原语。
-> - **规划待实现（Batch 3B）**：`EventPublisher<T>`、`proxy.h` / `proxy.cpp` 核心（`ServiceProxy`、`EventSubscription`、`SubscriptionState`、`Sample<T>`，发现绑定、Method Sync/Async/OneWay、Event 订阅与 E2E 状态机联动）。
+> - **已落地（Batch 3B）**：`types.h` 新增 `SubscriptionState`、`Sample<T>`、`ProxyOptions`；`skeleton.h` / `skeleton.cpp` 补齐 `EventPublisher<T>` 与 `ServiceSkeleton::CreateEvent<T>()`；新建 `proxy.h` / `proxy.cpp` 落地 `AvailabilityCallback`、`SubscriptionStateCallback`（平凡零堆非拥有回调描述符）、`EventSubscription` 与 `ServiceProxy` 核心（静态工厂 `Create`、发现绑定与初始快照异步投递、受管线程防死锁拦截、Method Sync/Async/OneWay、Event 值回调 & `Sample<T>` E2E 状态机联动、停机闭嘴排空）。
 > - **规划待实现（Batch 3C）**：`FieldValue<T>`、`FieldSkeleton<T>`、`FieldProxy<T>`（带单调版本号的 Field 全双工闭环）。
 > - **规划待实现（Batch 4A + 4B）**：`framework.h` / `framework.cpp`、`application.h` / `application.cpp`（及 `AppIdentity`、`SoaConfig`）与 `tests/integration/soa/test_soa_cross_process.cpp` 跨进程 SHM v6 验收。
 
@@ -59,14 +59,15 @@
 modules/soa/
 ├── CMakeLists.txt
 ├── include/axon/soa/
-│   ├── types.h                 # [Batch 1+2+3A 已落地] 服务身份、DiscoveryConfig、DiscoveredServiceView/DiscoveredService、
-│   │                           #          DiscoveryDiagnostics、E2EStateMachine、ServiceOpStatus、SkeletonOptions；
-│   │                           #          Batch 3B/3C/4A 类型随对应实现合入
+│   ├── types.h                 # [Batch 1+2+3A+3B 已落地] 服务身份、DiscoveryConfig、DiscoveredServiceView/DiscoveredService、
+│   │                           #          DiscoveryDiagnostics、E2EStateMachine、ServiceOpStatus、SkeletonOptions、
+│   │                           #          SubscriptionState、Sample<T>、ProxyOptions；Batch 3C/4A 类型随对应实现合入
 │   ├── service_discovery.h     # [Batch 2 已落地] ServiceDiscovery（Offer/StopOffer/Find/TTL/心跳调频/诊断，零堆回调视图与非拥有回调）
 │   ├── access_control.h        # [Batch 3A 已落地] AuthDecision、CallContext、AccessRequest、IServiceAccessController（平凡零堆视图）
-│   ├── skeleton.h              # [Batch 3A 核心已落地] E2EErrorView、E2EErrorCallback、ServiceSkeleton（Method/OneWay/Offer/IAM）；
-│   │                           #          EventPublisher<T> 随 Batch 3B 合入，FieldSkeleton<T> 随 Batch 3C 合入
-│   ├── proxy.h                 # [Batch 3B/3C 规划] ServiceProxy、EventSubscription（3B）、FieldProxy<T>（3C）
+│   ├── skeleton.h              # [Batch 3A+3B 已落地] E2EErrorView、E2EErrorCallback、ServiceSkeleton、EventPublisher<T>；
+│   │                           #          FieldSkeleton<T> 随 Batch 3C 合入
+│   ├── proxy.h                 # [Batch 3B 核心已落地] AvailabilityCallback、SubscriptionStateCallback、EventSubscription、ServiceProxy；
+│   │                           #          FieldProxy<T> 随 Batch 3C 合入
 │   ├── framework.h             # [Batch 4A 规划] ServiceFramework（同进程共享总装上下文，创建 Skeleton / Proxy）
 │   └── application.h           # [Batch 4A 规划] Application（SWC 生命周期状态机、OSAL 退出信号事件托管与反序停机）
 └── src/
@@ -75,8 +76,8 @@ modules/soa/
     ├── sd_protocol.h           # [Batch 1 已落地] 内部 SD 控制面二进制报文定义与零堆小端定宽编解码
     ├── validation.h            # [Batch 1 已落地] 统一名称/版本/配置校验与预留前缀规则
     ├── service_discovery.cpp   # [Batch 2 已落地] ServiceDiscovery 实现（零堆预分配槽位表、心跳、TTL 巡检、CallbackGate）
-    ├── skeleton.cpp            # [Batch 3A 已落地] ServiceSkeleton 核心实现（IAM 门控、零拷贝应答、OneWay/E2E 上报、CallbackGate）
-    ├── proxy.cpp               # [Batch 3B/3C 规划] ServiceProxy 核心实现
+    ├── skeleton.cpp            # [Batch 3A+3B 已落地] ServiceSkeleton 核心与 EventPublisher 零拷贝发布支撑实现
+    ├── proxy.cpp               # [Batch 3B 核心已落地] ServiceProxy 与 EventSubscription 核心实现（Batch 3C 补齐 FieldProxy）
     ├── framework.cpp           # [Batch 4A 规划] ServiceFramework 生命周期与对象工厂实现
     └── application.cpp         # [Batch 4A 规划] Application 状态机与退出事件循环实现
 ```
@@ -432,6 +433,12 @@ struct SkeletonOptions {
         axon::comm::DispatchMode::kThreadPool};  ///< Handler 执行线程（默认 ThreadPool；选 kEventLoop 时 Handler 必须极短且非阻塞）
 };
 
+/// @brief Proxy 创建选项（显式配置业务域 RPC QoS 与默认超时，供 ServiceProxy::Create 与 ServiceFramework 复用）
+struct ProxyOptions {
+    axon::comm::QosPolicy rpc_qos{};             ///< RPC 端点 QoS（codec/transport_name/max_pending_rpc 等）
+    std::uint32_t default_rpc_timeout_ms{1000U}; ///< Call/AsyncCall 传入 0ms 时的默认超时（毫秒，须 >= 1）
+};
+
 /// @brief 带单调版本号的字段值快照（Field Getter/Setter/Notifier 共用载荷）
 template <typename T>
 struct FieldValue {
@@ -708,9 +715,22 @@ public:
 ### 5.5 `ServiceProxy`、`EventSubscription`、`FieldProxy<T>` 与 `E2EStateMachine`（`proxy.h`）
 
 ```cpp
-using AvailabilityCallback = std::function<void(ServiceAvailability availability,
-                                                const DiscoveredServiceView& info)>;
-using SubscriptionStateCallback = std::function<void(SubscriptionState state)>;
+using AvailabilityCallbackFn = void (*)(void* user_data, ServiceAvailability availability,
+                                        const DiscoveredServiceView& info);
+struct AvailabilityCallback {
+    AvailabilityCallbackFn fn{nullptr};
+    void* user_data{nullptr};
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return fn != nullptr; }
+};
+static_assert(std::is_trivially_copyable_v<AvailabilityCallback>);
+
+using SubscriptionStateCallbackFn = void (*)(void* user_data, SubscriptionState state);
+struct SubscriptionStateCallback {
+    SubscriptionStateCallbackFn fn{nullptr};
+    void* user_data{nullptr};
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return fn != nullptr; }
+};
+static_assert(std::is_trivially_copyable_v<SubscriptionStateCallback>);
 
 class EventSubscription : private axon::core::NonCopyable {
 public:
@@ -724,6 +744,9 @@ public:
 
     /// @brief 查询当前订阅状态（kNotSubscribed 仅在此查询中可见）
     [[nodiscard]] SubscriptionState State() const noexcept;
+
+    /// @brief 获取绑定的事件名只读视图
+    [[nodiscard]] std::string_view EventName() const noexcept;
 };
 
 class ServiceProxy : private axon::core::NonCopyable {
@@ -733,22 +756,30 @@ public:
     ServiceProxy& operator=(ServiceProxy&&) noexcept;
     ~ServiceProxy() noexcept;
 
+    /// @brief 静态工厂：绑定运行中的 CommRuntime 与 ServiceDiscovery 创建服务代理（Batch 4A ServiceFramework 直接复用）
+    [[nodiscard]] static axon::core::Result<ServiceProxy> Create(
+        axon::comm::CommRuntime& runtime,
+        ServiceDiscovery& discovery,
+        const ServiceInstanceId& id,
+        const ProxyOptions& options = {}) noexcept;
+
     /// @brief 注册服务上下线与重启监听；登记后异步投递一次当前状态快照，后续仅在状态变化时回调
     void SetAvailabilityCallback(AvailabilityCallback cb) noexcept;
     [[nodiscard]] ServiceAvailability Availability() const noexcept;
+    [[nodiscard]] const ServiceInstanceId& Id() const noexcept;
 
     /// @brief 同步阻塞等待服务上线（禁止在任意 CommRuntime 受管回调线程中调用，否则立即返回 kInvalidArgument）
     [[nodiscard]] axon::core::Result<void> WaitForAvailable(
         axon::osal::Milliseconds timeout) noexcept;
 
-    /// @brief 强类型同步 Method 调用（timeout 为 0 使用框架默认超时；受管回调线程内调用立即拒回 kInvalidArgument）
+    /// @brief 强类型同步 Method 调用（timeout 为 0 使用框架默认超时；受管回调线程内调用立即拒回 kInvalidArgument；全尺寸零拷贝、稳态零堆分配）
     template <typename Req, typename Resp>
     [[nodiscard]] axon::core::Result<Resp> Call(
         std::string_view method_name,
         const Req& req,
         axon::osal::Milliseconds timeout = axon::osal::Milliseconds(0)) noexcept;
 
-    /// @brief 强类型异步 Method 调用（callback 在 EventLoop 线程执行，必须短时非阻塞）
+    /// @brief 强类型异步 Method 调用（callback 在 EventLoop 线程执行，必须短时非阻塞；采用 std::function 回调，定位于控制面/低频异步调用，允许回调闭包堆分配）
     template <typename Req, typename Resp>
     [[nodiscard]] axon::core::Result<void> AsyncCall(
         std::string_view method_name,
@@ -988,3 +1019,16 @@ Application::state_mutex_
 | **单元测试** | `tests/unit/soa/test_soa.cpp` | 1. `ServiceVersion` 兼容矩阵、`ServiceInstanceId` 全序比较、名称/字段长度（含 58B 上限与 `__` 保留前缀）/配置非法校验<br>2. `ServiceDiscovery`：先开后启、后开先启（Find 秒级发现）、`StopOffer` 下线、TTL 超时摘除、`provider_epoch` 递增重启检测（含有效壁钟跨冷重启路径）、同实例低 `offer_seq` 乱序 Offer/StopOffer 忽略、低 epoch 旧 Offer/旧 StopOffer 忽略、双提供者冲突仅收敛一次不抖动、发现表容量上限溢出丢包与诊断计数、畸形/截断/非法名称 SD 报文模糊测试<br>3. `ServiceSkeleton` / `ServiceProxy`：同步 `Call`、异步 `AsyncCall`、超时 `kTimeout`、单向 `CallOneWay`、未 Offer/未发现/已 Stop 错误码透传、服务 `transport_name`/`wire_codec` 不匹配不上报可用<br>4. `Event`：值回调与 `Sample<T>` 回调、`E2EStateMachine` 精确转移表全覆盖（含 `kNoData` 遇错保持、`kInit` 超限转 `kInvalid`、`kInvalid` 连续正常恢复）、E2E 配置边界校验、简洁回调整帧过滤、`SubscriptionState` 状态机（`kSubscribing/kSubscribed` 回调与 `kNotSubscribed` 查询）<br>5. `Field`：`Update` 广播 + `Get` 拉取初值 + `Set` 合法采纳/非法拒绝/无 Setter 返回 `kPermissionDenied`、并发 Update/Set/Get 版本单调与乱序 Notifier 丢弃旧值、重启后版本重置与重新 Get<br>6. `IServiceAccessController`：认证方法跳过前置 Authorize 并由 Handler 通过 `CallContext` 绑定 `peer_id` 会话、`kTokenExpired`/`kIllegalToken` 短路返回 `kUnauthorized`、`kNoPermission` 短路返回 `kPermissionDenied`（业务 Handler 0 执行）、`Authorize` 不依赖 `request_id`<br>7. 并发与生命周期：EventLoop 与 ThreadPool 两种受管回调线程内同步 `Call`/`WaitForAvailable`/`Field::Get`/`Set` 均拒回防死锁（`IsOnManagedThread()`）；慢 Handler 不阻塞 SD 心跳（ThreadPool 默认派发验证）；退订/停机闭嘴排空与回调重入；`SetAvailabilityCallback` 初始快照不漏事件；`Application` 完整状态机与事件化退出（`WaitForShutdown()` 零空闲轮询）、OOM/`noexcept` 与无空壳字段验证<br>8. 兼容性：尾部追加字段旧读端忽略、尾部外变更被 schema 检查拒绝、Codec mismatch 检测 |
 | **跨进程集成测试** | `tests/integration/soa/test_soa_cross_process.cpp` | 双独立进程基于 `SHM v6` 传输完成跨进程 `ServiceDiscovery` 自动发现、强类型 Method RPC、OneWay、Event（含 E2E `Sample<T>`）、Field `Get`/`Set`/Notifier 闭环、子进程异常退出后的 TTL 过期自动下线检测、进程重启 epoch 变化触发 `kRestarted` 与 Field 重新同步；扩展覆盖 **`N > 16`（20+ 进程并发发现与 RPC）与 64 读端超限第 65 端返回 `kUnavailable`**、多 SHM 通道分域运行、SHM ring 溢出背压下发现与调用韧性、`StopOffer` 丢失时下线延迟满足 TTL 上界实测 |
 | **性能与质量门禁** | `tools/build_win.ps1` + `tests/benchmarks/` + Sanitizer/长稳压测 + Red-Team 审计 | 0 洁净室违规、0 编译器告警、全量 CTest 100% 通过、ASan/TSan/UBSan 回归通过、实测并记录发现延迟/下线延迟与 RPC/Event P99/P999 基线、长稳压测达标、独立 Red-Team 复审 0 P0 / 0 P1 |
+
+---
+
+## 9. 后续性能待优化项（Performance Backlog）
+
+> 记录在 Batch 3A/3B 评审中识别、常规车身/控制面负载（< 10k QPS）无感但在高并发多核（50k–100k+ QPS）或高频传感器事件流压测下具备优化空间的项，留待 Phase 3 基准测试（`tests/benchmarks/`）阶段结合火焰图与 P99/P999 基线统一收口。
+
+| 编号 | 模块与位置 | 现状开销 | 建议优化方案 | 预期收益 |
+| :--- | :--- | :--- | :--- | :--- |
+| **OPT-SOA-1** | `ServiceSkeleton::Impl::ScopedCallbackGuard`（`modules/soa/src/skeleton.cpp`） | 每次入站 RPC / OneWay 回调进出各加 1 次 `impl_->mutex`（共 2 次），多核 `ThreadPool` 并发打同一 Skeleton 时存在锁争用 | 升级为单字 64 位原子门卫（高 1 位 `kStoppingBit` + 低 63 位 `inflight`）；稳态进出仅原子 CAS/`fetch_sub`，仅 `kStoppingBit` 置位且归零时才加 `mutex` 唤醒 `drain_cv` | 高并发 RPC 回调路径 2 次互斥锁 → **0 次互斥锁** |
+| **OPT-SOA-2** | `EventSubscription` 收包门卫 `ScopedProxyGuard` + `ScopedSubGuard`（`modules/soa/src/proxy.cpp`） | 每帧入站 Event 进出各加 2 次 `proxy->mutex` 与 2 次 `sub->mutex`（共 4 次） | 与 `OPT-SOA-1` 复用同一套 64 位原子门卫快路径 + 停机慢路径唤醒机制 | 高频事件收包路径 4 次互斥锁 → **0 次互斥锁** |
+| **OPT-SOA-3** | `ServiceProxy::PrepareRpcCall` 与 `ResolveOneWayPublisher`（`modules/soa/src/proxy.cpp`） | 每次 `Call` 在原子读后再加 1 次 `impl->mutex`；每次 `CallOneWay` 加 1 次 `impl->mutex` + 1 次 `oneway_mutex` | 将 `running + availability` 合成单原子状态消除 `impl->mutex`；`oneway_mutex` 读多写少路径改为 `axon::osal::RwLock` 或单调追加原子计数无锁读 | 稳态 `Call` / `CallOneWay` 消除调用入口互斥锁争用 |
+| **OPT-SOA-4** | `ServiceProxy::AsyncCall`（`modules/soa/include/axon/soa/proxy.h`） | 当前封装 `RpcClient::TypedAsyncCall` 并使用 `std::function` 回调，定位于控制面异步调用（允许闭包堆分配） | 若后续性能基准或智驾域要求高频异步 RPC 全路径零堆，可配套下沉 `RpcClient` 非拥有回调描述符重载 `{fn_ptr, void* user_data}` 并纳入 `operator new == 0` 守卫 | 异步 RPC 入口实现端到端 0 堆分配 |

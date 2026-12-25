@@ -178,6 +178,7 @@ struct ServiceSkeleton::Impl {
 
     std::vector<FixedSymbolName> registered_rpc_methods{};
     std::vector<FixedSymbolName> registered_oneway_methods{};
+    std::vector<FixedSymbolName> registered_events{};
     std::vector<axon::comm::Subscriber> oneway_subscribers{};
     std::atomic<std::uint64_t> reply_errors{0U};
 
@@ -352,7 +353,7 @@ axon::core::Result<ServiceSkeleton> ServiceSkeleton::Create(
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
         return axon::core::Result<ServiceSkeleton>::Err(
-            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+            MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -376,7 +377,7 @@ axon::core::Result<ServiceSkeleton> ServiceSkeleton::Create(
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
         return axon::core::Result<ServiceSkeleton>::Err(
-            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+            MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -403,16 +404,108 @@ void ServiceSkeleton::RecordReplyFailureFor(const std::weak_ptr<Impl>& weak_impl
     }
 }
 
+bool ServiceSkeleton::IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept {
+    const auto impl = weak_impl.lock();
+    return impl != nullptr && impl->offered_atomic.load(std::memory_order_acquire);
+}
+
+axon::core::Result<axon::comm::Publisher> ServiceSkeleton::CreateEventPublisherInternal(
+    std::string_view event_name, const axon::comm::QosPolicy& qos) noexcept {
+    if (impl_ == nullptr) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+    if (!detail::IsValidUserSymbol(event_name, detail::kMaxIdentifierLen) ||
+        !detail::IsValidTransportName(qos.transport_name)) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+    const std::string_view skeleton_domain = NormalizeTransportName(impl_->rpc_qos.transport_name);
+    if (!qos.transport_name.empty() &&
+        NormalizeTransportName(qos.transport_name) != skeleton_domain) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+    detail::RouteStackBuf topic_buf{};
+    const std::string_view event_topic = detail::FormatEventTopic(impl_->id, event_name, topic_buf);
+    if (event_topic.empty()) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+    }
+    axon::comm::QosPolicy effective_qos{};
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        effective_qos = qos;
+        effective_qos.transport_name = impl_->rpc_qos.transport_name;
+        effective_qos.codec = impl_->rpc_qos.codec;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kInternalError));
+    }
+#endif
+    FixedSymbolName event_fixed{};
+    event_fixed.Assign(event_name);
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        if (impl_->state == SkeletonState::kStopping || impl_->state == SkeletonState::kStopped) {
+            return axon::core::Result<axon::comm::Publisher>::Err(
+                MakeSoaError(axon::core::StatusCode::kUnavailable));
+        }
+        if (impl_->state != SkeletonState::kIdle) {
+            return axon::core::Result<axon::comm::Publisher>::Err(
+                MakeSoaError(axon::core::StatusCode::kInvalidArgument));
+        }
+        if (ContainsName(impl_->registered_events, event_name)) {
+            return axon::core::Result<axon::comm::Publisher>::Err(
+                MakeSoaError(axon::core::StatusCode::kAlreadyExists));
+        }
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            impl_->registered_events.push_back(event_fixed);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<axon::comm::Publisher>::Err(
+                MakeSoaError(axon::core::StatusCode::kInternalError));
+        }
+#endif
+        ++impl_->active_registrations;
+    }
+    auto pub_res = impl_->runtime->CreatePublisher(event_topic, effective_qos);
+    axon::comm::Publisher rollback_pub{};
+    bool stopped_during_create = false;
+    {
+        axon::osal::LockGuard<axon::osal::Mutex> guard(impl_->mutex);
+        --impl_->active_registrations;
+        if (!pub_res.HasValue()) {
+            EraseName(impl_->registered_events, event_name);
+        } else if (impl_->state == SkeletonState::kStopping ||
+                   impl_->state == SkeletonState::kStopped) {
+            EraseName(impl_->registered_events, event_name);
+            rollback_pub = std::move(pub_res.Value());
+            stopped_during_create = true;
+        }
+    }
+    impl_->state_cv.NotifyAll();
+    rollback_pub.Stop();
+    if (!pub_res.HasValue()) {
+        return axon::core::Result<axon::comm::Publisher>::Err(pub_res.Error());
+    }
+    if (stopped_during_create) {
+        return axon::core::Result<axon::comm::Publisher>::Err(
+            MakeSoaError(axon::core::StatusCode::kUnavailable));
+    }
+    return pub_res;
+}
+
 axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(
-    std::string_view method_name, bool allow_reserved_prefix,
-    TypedRpcDispatchFn dispatcher) noexcept {
+    std::string_view method_name, TypedRpcDispatchFn dispatcher) noexcept {
     if (impl_ == nullptr) {
         return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kUnavailable));
     }
-    const bool name_ok = allow_reserved_prefix
-                             ? detail::IsValidIdentifier(method_name, detail::kMaxIdentifierLen)
-                             : detail::IsValidUserSymbol(method_name, detail::kMaxIdentifierLen);
-    if (!name_ok || !dispatcher) {
+    if (!detail::IsValidUserSymbol(method_name, detail::kMaxIdentifierLen) || !dispatcher) {
         return axon::core::Result<void>::Err(
             MakeSoaError(axon::core::StatusCode::kInvalidArgument));
     }
@@ -441,7 +534,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+                MakeSoaError(axon::core::StatusCode::kInternalError));
         }
 #endif
         ++impl_->active_registrations;
@@ -522,7 +615,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(
             --impl_->active_registrations;
         }
         impl_->state_cv.NotifyAll();
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -579,10 +672,10 @@ axon::core::Result<void> ServiceSkeleton::RegisterRawMethod(
         };
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
-    return RegisterTypedRpcInternal(method_name, false, std::move(dispatcher));
+    return RegisterTypedRpcInternal(method_name, std::move(dispatcher));
 }
 
 axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
@@ -628,7 +721,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
         effective_qos.dispatch_mode = impl_->rpc_qos.dispatch_mode;
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -653,7 +746,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+                MakeSoaError(axon::core::StatusCode::kInternalError));
         }
 #endif
         ++impl_->active_registrations;
@@ -722,7 +815,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
             --impl_->active_registrations;
         }
         impl_->state_cv.NotifyAll();
-        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+        return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -748,7 +841,7 @@ axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
             } catch (const std::bad_alloc&) {
                 EraseName(impl_->registered_oneway_methods, method_name);
                 rollback_sub = std::move(sub_res.Value());
-                commit_err = axon::core::StatusCode::kBufferTooSmall;
+                commit_err = axon::core::StatusCode::kInternalError;
             }
 #endif
         }
@@ -777,14 +870,17 @@ void ServiceSkeleton::SetE2EErrorHandler(E2EErrorCallback cb) noexcept {
         });
         return;
     }
-    const bool had_prev = impl_->e2e_error_cb.IsValid();
-    impl_->e2e_error_cb = cb;
-    if (had_prev) {
-        // 同步排空原回调在途调用（支持回调内自重入修改/清除而不死锁），履行 user_data 生命周期契约
+    if (impl_->e2e_error_cb.IsValid() || impl_->inflight_e2e_callbacks > self_e2e) {
+        // 先撤下旧回调并同步排空在途调用（含外部并发或自重入清除后的残留调用），再安装新回调
+        impl_->e2e_error_cb = {};
         impl_->drain_cv.Wait(lock, [this, self_e2e]() noexcept {
             return impl_->inflight_e2e_callbacks <= self_e2e;
         });
+        if (impl_->state == SkeletonState::kStopping || impl_->state == SkeletonState::kStopped) {
+            return;
+        }
     }
+    impl_->e2e_error_cb = cb;
 }
 
 axon::core::Result<ServiceOpStatus> ServiceSkeleton::OfferService() noexcept {
@@ -803,7 +899,7 @@ axon::core::Result<ServiceOpStatus> ServiceSkeleton::OfferService() noexcept {
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
         return axon::core::Result<ServiceOpStatus>::Err(
-            MakeSoaError(axon::core::StatusCode::kBufferTooSmall));
+            MakeSoaError(axon::core::StatusCode::kInternalError));
     }
 #endif
 
@@ -1029,6 +1125,10 @@ bool ServiceSkeleton::IsOffered() const noexcept {
 const ServiceInstanceId& ServiceSkeleton::Id() const noexcept {
     static const ServiceInstanceId kEmptyId{};
     return (impl_ != nullptr) ? impl_->id : kEmptyId;
+}
+
+std::uint64_t ServiceSkeleton::ReplyErrorCount() const noexcept {
+    return (impl_ != nullptr) ? impl_->reply_errors.load(std::memory_order_relaxed) : 0U;
 }
 
 }  // namespace axon::soa

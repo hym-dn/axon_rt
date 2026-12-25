@@ -5,6 +5,7 @@
 #include <axon/osal/thread.h>
 #include <axon/serde/reflect.h>
 #include <axon/soa/access_control.h>
+#include <axon/soa/proxy.h>
 #include <axon/soa/service_discovery.h>
 #include <axon/soa/skeleton.h>
 #include <axon/soa/types.h>
@@ -72,6 +73,27 @@ template <typename Fn>
     cb.fn = [](void* user_data, axon::soa::ServiceAvailability avail,
                const axon::soa::DiscoveredServiceView& info) {
         (*static_cast<Fn*>(user_data))(avail, info);
+    };
+    cb.user_data = &fn;
+    return cb;
+}
+
+template <typename Fn>
+[[nodiscard]] axon::soa::AvailabilityCallback WrapAvailCallback(Fn& fn) noexcept {
+    axon::soa::AvailabilityCallback cb{};
+    cb.fn = [](void* user_data, axon::soa::ServiceAvailability avail,
+               const axon::soa::DiscoveredServiceView& info) {
+        (*static_cast<Fn*>(user_data))(avail, info);
+    };
+    cb.user_data = &fn;
+    return cb;
+}
+
+template <typename Fn>
+[[nodiscard]] axon::soa::SubscriptionStateCallback WrapSubStateCallback(Fn& fn) noexcept {
+    axon::soa::SubscriptionStateCallback cb{};
+    cb.fn = [](void* user_data, axon::soa::SubscriptionState state) {
+        (*static_cast<Fn*>(user_data))(state);
     };
     cb.user_data = &fn;
     return cb;
@@ -2820,6 +2842,1333 @@ void TestSkeletonRedTeamConcurrencyAndDrainHardening() {
     runtime.Stop();
 }
 
+struct Batch3BEventSample {
+    std::uint32_t seq{0U};
+    std::int32_t value{0};
+    AXON_SERDE_FIELDS(seq, value)
+};
+
+struct Batch3BLargeEvent {
+    std::uint32_t tag{0U};
+    std::array<std::uint8_t, 5120U> bytes{};
+    AXON_SERDE_FIELDS(tag, bytes)
+};
+
+class Batch3BIamController final : public axon::soa::IServiceAccessController {
+public:
+    bool IsAuthMethod(std::string_view method_name) const noexcept override {
+        return method_name == "login";
+    }
+
+    axon::soa::AuthDecision Authorize(const axon::soa::AccessRequest& req) noexcept override {
+        if (req.method_name == "need_token") {
+            return axon::soa::AuthDecision::kTokenExpired;
+        }
+        if (req.method_name == "admin_only") {
+            return axon::soa::AuthDecision::kNoPermission;
+        }
+        return axon::soa::AuthDecision::kAllow;
+    }
+};
+
+void TestProxyCreationValidationAndDiscoveryBinding() {
+    using namespace axon::soa;
+
+    axon::comm::CommRuntime runtime{};
+    ServiceDiscovery sd{};
+    const ServiceInstanceId valid_id{"ChassisProxySvc", 1U, {1U, 2U}};
+
+    // 1. 未运行与非法参数校验
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, valid_id).Error().code ==
+                axon::core::StatusCode::kUnavailable);
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, valid_id).Error().code ==
+                axon::core::StatusCode::kUnavailable);
+
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 240U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, ServiceInstanceId{"", 1U, {1U, 0U}})
+                    .Error()
+                    .code == axon::core::StatusCode::kInvalidArgument);
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, ServiceInstanceId{"BadSvc", 0U, {1U, 0U}})
+                    .Error()
+                    .code == axon::core::StatusCode::kInvalidArgument);
+    AXON_EXPECT(
+        ServiceProxy::Create(runtime, sd, ServiceInstanceId{"BadSvc", kAnyInstanceId, {1U, 0U}})
+            .Error()
+            .code == axon::core::StatusCode::kInvalidArgument);
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, ServiceInstanceId{"BadSvc", 1U, {0U, 0U}})
+                    .Error()
+                    .code == axon::core::StatusCode::kInvalidArgument);
+
+    ProxyOptions bad_opt{};
+    bad_opt.default_rpc_timeout_ms = 0U;
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, valid_id, bad_opt).Error().code ==
+                axon::core::StatusCode::kInvalidArgument);
+
+    ProxyOptions bad_tr{};
+    bad_tr.rpc_qos.transport_name = "no_such_bus";
+    AXON_EXPECT(ServiceProxy::Create(runtime, sd, valid_id, bad_tr).Error().code ==
+                axon::core::StatusCode::kNotFound);
+
+    // 2. 先建 Proxy 后建 Skeleton：初始快照 kUnavailable → Offer 后 kAvailable → 重启 kRestarted
+    auto proxy_res = ServiceProxy::Create(runtime, sd, valid_id);
+    AXON_EXPECT(proxy_res.HasValue());
+    ServiceProxy proxy = std::move(proxy_res.Value());
+    AXON_EXPECT(proxy.Availability() == ServiceAvailability::kUnavailable);
+    AXON_EXPECT(proxy.Id() == valid_id);
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(0)).Error().code ==
+                axon::core::StatusCode::kTimeout);
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(25)).Error().code ==
+                axon::core::StatusCode::kTimeout);
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(-1)).Error().code ==
+                axon::core::StatusCode::kInvalidArgument);
+
+    axon::osal::Mutex mtx{};
+    axon::osal::ConditionVariable cv{};
+    std::vector<ServiceAvailability> events{};
+    auto avail_fn = [&](ServiceAvailability avail, const DiscoveredServiceView& view) {
+        AXON_EXPECT(view.service_name == valid_id.service_name);
+        AXON_EXPECT(view.instance_id == valid_id.instance_id);
+        {
+            axon::osal::LockGuard lock(mtx);
+            events.push_back(avail);
+        }
+        cv.NotifyAll();
+    };
+    proxy.SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+
+    {
+        axon::osal::UniqueLock lock(mtx);
+        AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                               [&events]() noexcept { return !events.empty(); }));
+        AXON_EXPECT(events[0] == ServiceAvailability::kUnavailable);
+    }
+
+    // 3. 线格式不匹配（SomeIp vs CompactBinary）不触发 kAvailable
+    ProxyOptions someip_opt{};
+    someip_opt.rpc_qos.codec = axon::serde::CodecConfig::SomeIp();
+    ServiceProxy someip_proxy = ServiceProxy::Create(runtime, sd, valid_id, someip_opt).Value();
+
+    ServiceSkeleton skel =
+        ServiceSkeleton::Create(runtime, sd, ServiceInstanceId{"ChassisProxySvc", 1U, {1U, 3U}})
+            .Value();
+    AXON_EXPECT(skel.OfferService().HasValue());
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+    AXON_EXPECT(proxy.Availability() == ServiceAvailability::kAvailable);
+
+    {
+        axon::osal::UniqueLock lock(mtx);
+        AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                               [&events]() noexcept { return events.size() >= 2U; }));
+        AXON_EXPECT(events[1] == ServiceAvailability::kAvailable);
+    }
+    AXON_EXPECT(someip_proxy.Availability() == ServiceAvailability::kUnavailable);
+    AXON_EXPECT(sd.SnapshotDiagnostics().codec_mismatch_drops >= 1U);
+
+    // 4. 模拟服务原地重启（直接发布更高 epoch Offer）：回调收 kRestarted，快照仍为 kAvailable
+    detail::SdPacketView restart_pkt{};
+    restart_pkt.kind = static_cast<std::uint8_t>(detail::SdMessageKind::kOffer);
+    restart_pkt.wire_codec = static_cast<std::uint8_t>(axon::serde::WireFormat::kCompactBinary);
+    restart_pkt.instance_id = 1U;
+    restart_pkt.major_version = 1U;
+    restart_pkt.minor_version = 3U;
+    restart_pkt.ttl_ms = 500U;
+    restart_pkt.heartbeat_hint_ms = 60U;
+    restart_pkt.offer_seq = 1U;
+    restart_pkt.provider_pid = 88888U;
+    restart_pkt.provider_epoch = (std::numeric_limits<std::uint64_t>::max)() - 10U;
+    restart_pkt.service_name = valid_id.service_name;
+    std::array<std::uint8_t, detail::kSdMaxPacketBytes> wire{};
+    const auto enc = detail::EncodeSdPacket(
+        restart_pkt, axon::core::ByteSpan(wire.data(), wire.size()));
+    AXON_EXPECT(enc.HasValue());
+    auto announce_pub = runtime.CreatePublisher(detail::kSdAnnounceTopic).Value();
+    AXON_EXPECT(announce_pub
+                    .Publish(axon::core::ConstByteSpan(wire.data(), enc.Value()))
+                    .HasValue());
+
+    {
+        axon::osal::UniqueLock lock(mtx);
+        AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                               [&events]() noexcept { return events.size() >= 3U; }));
+        AXON_EXPECT(events[2] == ServiceAvailability::kRestarted);
+    }
+    AXON_EXPECT(proxy.Availability() == ServiceAvailability::kAvailable);
+
+    // 5. 清除回调与异常隔离
+    auto throwing_cb = [](ServiceAvailability, const DiscoveredServiceView&) {
+        throw std::runtime_error("availability cb exception must be isolated");
+    };
+    proxy.SetAvailabilityCallback(WrapAvailCallback(throwing_cb));
+    axon::osal::SleepFor(axon::osal::Milliseconds(25));
+    proxy.SetAvailabilityCallback({});
+
+    announce_pub.Stop();
+    someip_proxy.Stop();
+    proxy.Stop();
+    skel.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestProxyRpcSyncAsyncOneWayAndManagedThreadGuard() {
+    using namespace axon::soa;
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    const ServiceInstanceId id{"RpcProxySvc", 2U, {1U, 0U}};
+    auto iam = std::make_shared<Batch3BIamController>();
+    ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id, iam).Value();
+
+    ProxyOptions opt{};
+    opt.default_rpc_timeout_ms = 400U;
+    ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id, opt).Value();
+
+    // 离线状态：Call/AsyncCall 返回 kUnavailable，CallOneWay 静默丢弃返回 Ok
+    std::atomic<std::uint32_t> ow_count{0U};
+    std::atomic<std::uint32_t> async_cb_count{0U};
+    const auto offline_call =
+        proxy.Call<SkeletonAddReq, SkeletonAddResp>("add", SkeletonAddReq{1, 2});
+    AXON_EXPECT(offline_call.Error().code == axon::core::StatusCode::kUnavailable);
+    const auto offline_async = proxy.AsyncCall<SkeletonAddReq, SkeletonAddResp>(
+        "add", SkeletonAddReq{1, 2}, [&async_cb_count](axon::core::Result<SkeletonAddResp>) {
+            async_cb_count.fetch_add(1U, std::memory_order_relaxed);
+        });
+    AXON_EXPECT(offline_async.Error().code == axon::core::StatusCode::kUnavailable);
+    AXON_EXPECT(async_cb_count.load() == 0U);
+    AXON_EXPECT(proxy.CallOneWay<SkeletonPing>("notify", SkeletonPing{1U, 10U}).HasValue());
+
+    // 在 ThreadPool Handler 内尝试调用 proxy.Call / proxy.WaitForAvailable → 必须被拦截防死锁
+    std::atomic<bool> tp_call_blocked{false};
+    std::atomic<bool> tp_wait_blocked{false};
+    const auto reg_add = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "add", [&](const CallContext&, const SkeletonAddReq& req) {
+            const auto self_call = proxy.Call<SkeletonAddReq, SkeletonAddResp>(
+                "add", req, axon::osal::Milliseconds(100));
+            if (!self_call.HasValue() &&
+                self_call.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                tp_call_blocked.store(true, std::memory_order_release);
+            }
+            const auto self_wait = proxy.WaitForAvailable(axon::osal::Milliseconds(50));
+            if (!self_wait.HasValue() &&
+                self_wait.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                tp_wait_blocked.store(true, std::memory_order_release);
+            }
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_add.HasValue());
+    const auto reg_slow = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "slow", [](const CallContext&, const SkeletonAddReq& req) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(120));
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+        });
+    AXON_EXPECT(reg_slow.HasValue());
+    const auto reg_tok = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "need_token", [](const CallContext&, const SkeletonAddReq&) {
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{0});
+        });
+    AXON_EXPECT(reg_tok.HasValue());
+    const auto reg_adm = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+        "admin_only", [](const CallContext&, const SkeletonAddReq&) {
+            return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{0});
+        });
+    AXON_EXPECT(reg_adm.HasValue());
+
+    axon::comm::QosPolicy ow_e2e_qos{};
+    ow_e2e_qos.e2e.enabled = true;
+    ow_e2e_qos.e2e.data_id = 0x7788U;
+    ow_e2e_qos.e2e.max_delta_counter = 2U;
+    std::atomic<std::uint64_t> ow_last_val{0U};
+    AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                        "notify",
+                        [&](const SkeletonPing& p) {
+                            ow_last_val.store(p.value, std::memory_order_release);
+                            ow_count.fetch_add(1U, std::memory_order_release);
+                        },
+                        ow_e2e_qos)
+                    .HasValue());
+
+    AXON_EXPECT(skel.OfferService().HasValue());
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+    AXON_EXPECT(ow_count.load() == 0U);
+
+    // 1. 同步 Call + 默认超时 + ThreadPool 受管线程防死锁验证
+    const auto sum_res = proxy.Call<SkeletonAddReq, SkeletonAddResp>("add", SkeletonAddReq{19, 23});
+    AXON_EXPECT(sum_res.HasValue() && sum_res.Value().sum == 42);
+    AXON_EXPECT(skel.ReplyErrorCount() == 0U);
+    AXON_EXPECT(tp_call_blocked.load(std::memory_order_acquire));
+    AXON_EXPECT(tp_wait_blocked.load(std::memory_order_acquire));
+
+    // 2. 非法参数与超时、IAM 401/403 透传
+    const auto bad_name_call =
+        proxy.Call<SkeletonAddReq, SkeletonAddResp>("__reserved", SkeletonAddReq{1, 2});
+    AXON_EXPECT(bad_name_call.Error().code == axon::core::StatusCode::kInvalidArgument);
+    const auto neg_to_call = proxy.Call<SkeletonAddReq, SkeletonAddResp>(
+        "add", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(-5));
+    AXON_EXPECT(neg_to_call.Error().code == axon::core::StatusCode::kInvalidArgument);
+    const auto slow_call = proxy.Call<SkeletonAddReq, SkeletonAddResp>(
+        "slow", SkeletonAddReq{1, 2}, axon::osal::Milliseconds(25));
+    AXON_EXPECT(slow_call.Error().code == axon::core::StatusCode::kTimeout);
+    const auto unauth_call =
+        proxy.Call<SkeletonAddReq, SkeletonAddResp>("need_token", SkeletonAddReq{1, 2});
+    AXON_EXPECT(unauth_call.Error().code == axon::core::StatusCode::kUnauthorized);
+    const auto denied_call =
+        proxy.Call<SkeletonAddReq, SkeletonAddResp>("admin_only", SkeletonAddReq{1, 2});
+    AXON_EXPECT(denied_call.Error().code == axon::core::StatusCode::kPermissionDenied);
+
+    // 3. 异步 AsyncCall + EventLoop 受管线程防死锁验证 + 回调异常隔离
+    axon::osal::Mutex amtx{};
+    axon::osal::ConditionVariable acv{};
+    bool async_done = false;
+    std::int32_t async_sum = 0;
+    std::atomic<bool> el_call_blocked{false};
+    std::atomic<bool> el_wait_blocked{false};
+    const auto async_req = proxy.AsyncCall<SkeletonAddReq, SkeletonAddResp>(
+        "add", SkeletonAddReq{30, 12}, [&](axon::core::Result<SkeletonAddResp> r) {
+            const auto el_c = proxy.Call<SkeletonAddReq, SkeletonAddResp>(
+                "add", SkeletonAddReq{1, 1}, axon::osal::Milliseconds(50));
+            if (!el_c.HasValue() &&
+                el_c.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                el_call_blocked.store(true, std::memory_order_release);
+            }
+            const auto el_w = proxy.WaitForAvailable(axon::osal::Milliseconds(50));
+            if (!el_w.HasValue() &&
+                el_w.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                el_wait_blocked.store(true, std::memory_order_release);
+            }
+            {
+                axon::osal::LockGuard lock(amtx);
+                if (r.HasValue()) {
+                    async_sum = r.Value().sum;
+                }
+                async_done = true;
+            }
+            acv.NotifyAll();
+            throw std::runtime_error("async cb exception must be isolated");
+        });
+    AXON_EXPECT(async_req.HasValue());
+    {
+        axon::osal::UniqueLock lock(amtx);
+        AXON_EXPECT(acv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                [&async_done]() noexcept { return async_done; }));
+    }
+    AXON_EXPECT(async_sum == 42);
+    AXON_EXPECT(el_call_blocked.load(std::memory_order_acquire));
+    AXON_EXPECT(el_wait_blocked.load(std::memory_order_acquire));
+
+    // 4. 在线 CallOneWay（带 E2E）与非法传输域拦截
+    axon::comm::QosPolicy bad_ow_qos{};
+    bad_ow_qos.transport_name = "other_bus";
+    AXON_EXPECT(proxy.CallOneWay<SkeletonPing>("notify", SkeletonPing{1U, 1U}, bad_ow_qos)
+                    .Error()
+                    .code == axon::core::StatusCode::kInvalidArgument);
+
+    AXON_EXPECT(
+        proxy.CallOneWay<SkeletonPing>("notify", SkeletonPing{7U, 999U}, ow_e2e_qos).HasValue());
+    for (std::uint32_t i = 0U; i < 60U && ow_count.load(std::memory_order_acquire) < 1U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(ow_count.load(std::memory_order_acquire) == 1U);
+    AXON_EXPECT(ow_last_val.load(std::memory_order_acquire) == 999U);
+
+    // 5. 外部阻塞 WaitForAvailable 在并发 proxy.Stop() 时立即被唤醒并返回 kUnavailable
+    AXON_EXPECT(skel.StopOfferService().HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && proxy.Availability() != ServiceAvailability::kUnavailable; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(proxy.Availability() == ServiceAvailability::kUnavailable);
+
+    axon::core::StatusCode wait_status = axon::core::StatusCode::kOk;
+    axon::osal::Thread waiter{};
+    axon::osal::ThreadConfig tcfg{};
+    tcfg.name = "wait_avail";
+    AXON_EXPECT(waiter
+                    .Start(tcfg,
+                           [&proxy, &wait_status]() noexcept {
+                               const auto wr =
+                                   proxy.WaitForAvailable(axon::osal::Milliseconds(2000));
+                               wait_status = wr.HasValue() ? axon::core::StatusCode::kOk
+                                                           : wr.Error().code;
+                           })
+                    .HasValue());
+    axon::osal::SleepFor(axon::osal::Milliseconds(30));
+    proxy.Stop();
+    waiter.Join();
+    AXON_EXPECT(wait_status == axon::core::StatusCode::kUnavailable);
+
+    skel.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestEventPublisherAndProxyEventSampleE2E() {
+    using namespace axon::soa;
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    const ServiceInstanceId id{"VehicleSpeedSvc", 1U, {1U, 0U}};
+    ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+    ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+
+    // 1. CreateEvent 参数与重名校验
+    AXON_EXPECT(skel.CreateEvent<Batch3BEventSample>("__bad_evt").Error().code ==
+                axon::core::StatusCode::kInvalidArgument);
+    axon::comm::QosPolicy bad_dom{};
+    bad_dom.transport_name = "mismatch_bus";
+    AXON_EXPECT(skel.CreateEvent<Batch3BEventSample>("speed", bad_dom).Error().code ==
+                axon::core::StatusCode::kInvalidArgument);
+
+    axon::comm::QosPolicy e2e_qos{};
+    e2e_qos.e2e.enabled = true;
+    e2e_qos.e2e.data_id = 0x5A5AU;
+    e2e_qos.e2e.max_delta_counter = 1U;
+
+    auto pub_res = skel.CreateEvent<Batch3BEventSample>("speed", e2e_qos);
+    AXON_EXPECT(pub_res.HasValue());
+    EventPublisher<Batch3BEventSample> ev_pub = std::move(pub_res.Value());
+    AXON_EXPECT(skel.CreateEvent<Batch3BEventSample>("speed", e2e_qos).Error().code ==
+                axon::core::StatusCode::kAlreadyExists);
+
+    detail::RouteStackBuf tbuf{};
+    AXON_EXPECT(ev_pub.Topic() == detail::FormatEventTopic(id, "speed", tbuf));
+
+    // 未 Offer 前不可发布
+    AXON_EXPECT(!ev_pub.IsReady());
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{1U, 10}).Error().code ==
+                axon::core::StatusCode::kUnavailable);
+
+    // 2. 非法 E2ESmConfig 校验
+    E2ESmConfig bad_sm{};
+    bad_sm.window_size = 0U;
+    AXON_EXPECT(proxy
+                    .SubscribeEventSample<Batch3BEventSample>(
+                        "speed", [](const Sample<Batch3BEventSample>&) {}, e2e_qos, bad_sm)
+                    .Error()
+                    .code == axon::core::StatusCode::kInvalidArgument);
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kNoData);
+
+    // 3. 离线期订阅：SubscribeEvent（值回调）+ SubscribeEventSample（E2E 状态机）
+    axon::osal::Mutex smtx{};
+    axon::osal::ConditionVariable scv{};
+    std::vector<SubscriptionState> state_trace{};
+    auto state_fn = [&](SubscriptionState st) {
+        AXON_EXPECT(st != SubscriptionState::kNotSubscribed);
+        {
+            axon::osal::LockGuard lock(smtx);
+            state_trace.push_back(st);
+        }
+        scv.NotifyAll();
+    };
+
+    std::vector<Batch3BEventSample> val_received{};
+    auto val_sub_res = proxy.SubscribeEvent<Batch3BEventSample>(
+        "speed",
+        [&](const Batch3BEventSample& sample) {
+            {
+                axon::osal::LockGuard lock(smtx);
+                val_received.push_back(sample);
+            }
+            scv.NotifyAll();
+        },
+        e2e_qos, WrapSubStateCallback(state_fn));
+    AXON_EXPECT(val_sub_res.HasValue());
+    EventSubscription val_sub = std::move(val_sub_res.Value());
+    AXON_EXPECT(val_sub.State() == SubscriptionState::kSubscribing);
+    AXON_EXPECT(val_sub.EventName() == "speed");
+
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                [&state_trace]() noexcept { return !state_trace.empty(); }));
+        AXON_EXPECT(state_trace[0] == SubscriptionState::kSubscribing);
+    }
+
+    E2ESmConfig sm_cfg{};
+    sm_cfg.min_ok_state_init = 2U;
+    sm_cfg.max_error_state_valid = 1U;
+    sm_cfg.min_ok_state_invalid = 2U;
+    sm_cfg.window_size = 4U;
+
+    std::vector<Sample<Batch3BEventSample>> samples{};
+    auto sample_sub_res = proxy.SubscribeEventSample<Batch3BEventSample>(
+        "speed",
+        [&](const Sample<Batch3BEventSample>& s) {
+            {
+                axon::osal::LockGuard lock(smtx);
+                samples.push_back(s);
+            }
+            scv.NotifyAll();
+        },
+        e2e_qos, sm_cfg);
+    AXON_EXPECT(sample_sub_res.HasValue());
+    EventSubscription sample_sub = std::move(sample_sub_res.Value());
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kNoData);
+
+    // 4. 上线后状态跃迁 kSubscribing -> kSubscribed，已上线禁止继续 CreateEvent
+    AXON_EXPECT(skel.OfferService().HasValue());
+    AXON_EXPECT(skel.CreateEvent<Batch3BEventSample>("late_evt").Error().code ==
+                axon::core::StatusCode::kInvalidArgument);
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+    AXON_EXPECT(ev_pub.IsReady());
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500), [&state_trace]() noexcept {
+            return state_trace.size() >= 2U;
+        }));
+        AXON_EXPECT(state_trace[1] == SubscriptionState::kSubscribed);
+    }
+    AXON_EXPECT(val_sub.State() == SubscriptionState::kSubscribed);
+
+    // 5. 连续 2 帧正常事件：E2E SM 经 kNoData -> kInit -> kValid，值回调与 Sample 均收到
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{1U, 100}).HasValue());
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{2U, 120}).HasValue());
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500), [&]() noexcept {
+            return val_received.size() >= 2U && samples.size() >= 2U;
+        }));
+        AXON_EXPECT(val_received[0].value == 100 && val_received[1].value == 120);
+        AXON_EXPECT(samples[0].value_valid && samples[0].sm_state == E2ESmState::kInit);
+        AXON_EXPECT(samples[1].value_valid && samples[1].sm_state == E2ESmState::kValid &&
+                    samples[1].value.value == 120 && samples[1].timestamp_ns > 0U);
+    }
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kValid);
+
+    // 6. 注入 2 帧错误 DataID 异常帧：简洁值回调过滤丢弃，Sample 回调收到 value_valid=false 且转
+    // kInvalid
+    axon::comm::QosPolicy bad_e2e_qos = e2e_qos;
+    bad_e2e_qos.e2e.data_id = 0xDEADU;
+    auto bad_pub = runtime.CreateTypedPublisher<Batch3BEventSample>(ev_pub.Topic(), bad_e2e_qos)
+                       .Value();
+    AXON_EXPECT(bad_pub.Publish(Batch3BEventSample{99U, -1}).HasValue());
+    AXON_EXPECT(bad_pub.Publish(Batch3BEventSample{100U, -2}).HasValue());
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                [&samples]() noexcept { return samples.size() >= 4U; }));
+        AXON_EXPECT(val_received.size() == 2U);
+        AXON_EXPECT(!samples[2].value_valid && samples[2].value.seq == 0U &&
+                    samples[2].check_status == axon::comm::E2ECheckStatus::kError &&
+                    samples[2].sm_state == E2ESmState::kValid);
+        AXON_EXPECT(!samples[3].value_valid &&
+                    samples[3].check_status == axon::comm::E2ECheckStatus::kError &&
+                    samples[3].sm_state == E2ESmState::kInvalid);
+    }
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kInvalid);
+
+    // 7. 连续 2 帧正常事件：状态机自愈恢复至 kValid
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{3U, 130}).HasValue());
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{4U, 140}).HasValue());
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500), [&]() noexcept {
+            return val_received.size() >= 4U && samples.size() >= 6U;
+        }));
+        AXON_EXPECT(samples[4].value_valid && samples[4].sm_state == E2ESmState::kInvalid);
+        AXON_EXPECT(samples[5].value_valid && samples[5].sm_state == E2ESmState::kValid &&
+                    samples[5].value.value == 140);
+    }
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kValid);
+
+    // 8. StopOfferService 后订阅回调收到 kSubscribing，EventPublisher 暂不可发；再 Offer 后恢复
+    AXON_EXPECT(skel.StopOfferService().HasValue());
+    AXON_EXPECT(!ev_pub.IsReady());
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{5U, 150}).Error().code ==
+                axon::core::StatusCode::kUnavailable);
+    {
+        axon::osal::UniqueLock lock(smtx);
+        AXON_EXPECT(scv.WaitFor(lock, axon::osal::Milliseconds(500), [&state_trace]() noexcept {
+            return state_trace.size() >= 3U;
+        }));
+        AXON_EXPECT(state_trace[2] == SubscriptionState::kSubscribing);
+    }
+
+    // 9. 退订后 State() == kNotSubscribed 且 GetE2EState 回归 kNoData
+    sample_sub.Stop();
+    AXON_EXPECT(sample_sub.State() == SubscriptionState::kNotSubscribed);
+    AXON_EXPECT(proxy.GetE2EState("speed") == E2ESmState::kNoData);
+    val_sub.Stop();
+    AXON_EXPECT(val_sub.State() == SubscriptionState::kNotSubscribed);
+    AXON_EXPECT(state_trace.size() == 3U);
+
+    // 10. EventPublisher 存活期长于 ServiceSkeleton 时安全返回 kUnavailable（无悬垂）
+    skel.Stop();
+    AXON_EXPECT(!ev_pub.IsReady());
+    AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{6U, 160}).Error().code ==
+                axon::core::StatusCode::kUnavailable);
+    ev_pub.Stop();
+
+    bad_pub.Stop();
+    proxy.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestProxyAndEventHotPathZeroHeapGuard() {
+    using namespace axon::soa;
+
+    const std::string long_bus = "domain_zero_heap_transport_bus_12345678901234567890";
+    const std::string long_svc = "LongZeroHeapProxyServiceName_12345678901234567890";
+    const std::string long_rpc = "long_zero_heap_rpc_method_12345678901234567890";
+    const std::string long_ow = "long_zero_heap_oneway_method_123456789012345678";
+    const std::string long_evt = "long_zero_heap_event_signal_1234567890123456789";
+    AXON_EXPECT(long_bus.size() > 32U && long_svc.size() > 32U && long_rpc.size() > 32U &&
+                long_ow.size() > 32U && long_evt.size() > 32U);
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+    AXON_EXPECT(runtime.AddTransport(long_bus, axon::comm::TransportKind::kInProc).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.sd_transport_name = long_bus;
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    const ServiceInstanceId id{long_svc, 7U, {1U, 0U}};
+    SkeletonOptions skel_opt{};
+    skel_opt.rpc_qos.transport_name = long_bus;
+    ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id, nullptr, skel_opt).Value();
+
+    const auto reg_large = skel.RegisterMethod<SkeletonAddReq, LargeZeroHeapResp>(
+        long_rpc, [](const CallContext&, const SkeletonAddReq& req) {
+            LargeZeroHeapResp resp{};
+            resp.tag = static_cast<std::uint32_t>(req.lhs + req.rhs);
+            resp.payload[0] = 0xABU;
+            resp.payload[8191U] = 0xCDU;
+            return axon::core::Result<LargeZeroHeapResp>::Ok(resp);
+        });
+    AXON_EXPECT(reg_large.HasValue());
+
+    std::atomic<std::uint32_t> ow_rx{0U};
+    AXON_EXPECT(skel.RegisterOneWayMethod<SkeletonPing>(
+                        long_ow, [&](const SkeletonPing&) {
+                            ow_rx.fetch_add(1U, std::memory_order_release);
+                        })
+                    .HasValue());
+
+    axon::comm::QosPolicy ev_qos{};
+    ev_qos.transport_name = long_bus;
+    ev_qos.e2e.enabled = true;
+    ev_qos.e2e.data_id = 0xCAFEU;
+    ev_qos.e2e.max_delta_counter = 2U;
+    auto ev_pub = skel.CreateEvent<Batch3BLargeEvent>(long_evt, ev_qos).Value();
+
+    ProxyOptions proxy_opt{};
+    proxy_opt.rpc_qos.transport_name = long_bus;
+    ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id, proxy_opt).Value();
+
+    std::atomic<std::uint32_t> avail_hits{0U};
+    auto avail_fn = [&](ServiceAvailability, const DiscoveredServiceView&) {
+        avail_hits.fetch_add(1U, std::memory_order_release);
+    };
+    proxy.SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+
+    std::atomic<std::uint32_t> state_hits{0U};
+    auto state_fn = [&](SubscriptionState) {
+        state_hits.fetch_add(1U, std::memory_order_release);
+    };
+
+    std::atomic<std::uint32_t> evt_rx{0U};
+    auto sample_sub = proxy
+                          .SubscribeEventSample<Batch3BLargeEvent>(
+                              long_evt,
+                              [&](const Sample<Batch3BLargeEvent>& s) {
+                                  if (s.value_valid && s.value.bytes[5119U] == 0x7EU) {
+                                      evt_rx.fetch_add(1U, std::memory_order_release);
+                                  }
+                              },
+                              ev_qos, E2ESmConfig{}, WrapSubStateCallback(state_fn))
+                          .Value();
+
+    AXON_EXPECT(skel.OfferService().HasValue());
+    AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+    // 预热 OneWay 缓存、RPC、Event 与 EventLoop 队列首个 chunk
+    AXON_EXPECT(proxy.CallOneWay<SkeletonPing>(long_ow, SkeletonPing{1U, 1U}).HasValue());
+    const auto warm_rpc = proxy.Call<SkeletonAddReq, LargeZeroHeapResp>(
+        long_rpc, SkeletonAddReq{10, 20}, axon::osal::Milliseconds(500));
+    AXON_EXPECT(warm_rpc.HasValue() && warm_rpc.Value().tag == 30U);
+
+    Batch3BLargeEvent warm_evt{};
+    warm_evt.tag = 1U;
+    warm_evt.bytes[5119U] = 0x7EU;
+    AXON_EXPECT(ev_pub.Publish(warm_evt).HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && (ow_rx.load(std::memory_order_acquire) < 1U ||
+                     evt_rx.load(std::memory_order_acquire) < 1U ||
+                     avail_hits.load(std::memory_order_acquire) < 1U ||
+                     state_hits.load(std::memory_order_acquire) < 1U);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    AXON_EXPECT(ow_rx.load() >= 1U && evt_rx.load() >= 1U);
+
+    // 开启全局 operator new 计数守卫：大载荷 RPC + 稳态 OneWay + 大载荷 Event + GetE2EState +
+    // 服务下线/上线状态跃迁与回调派发全程 0 次堆分配！
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+
+    for (std::uint32_t i = 0U; i < 6U; ++i) {
+        const auto r = proxy.Call<SkeletonAddReq, LargeZeroHeapResp>(
+            long_rpc, SkeletonAddReq{static_cast<std::int32_t>(i), 50},
+            axon::osal::Milliseconds(500));
+        AXON_EXPECT(r.HasValue() && r.Value().tag == 50U + i && r.Value().payload[8191U] == 0xCDU);
+
+        AXON_EXPECT(proxy.CallOneWay<SkeletonPing>(long_ow, SkeletonPing{i, i}).HasValue());
+
+        warm_evt.tag = 10U + i;
+        AXON_EXPECT(ev_pub.Publish(warm_evt).HasValue());
+        AXON_EXPECT(proxy.GetE2EState(long_evt) == E2ESmState::kValid);
+    }
+
+    for (std::uint32_t i = 0U;
+         i < 80U && (ow_rx.load(std::memory_order_acquire) < 7U ||
+                     evt_rx.load(std::memory_order_acquire) < 7U);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+
+    // 触发下线再上线：验证 AvailabilityCallback + SubscriptionStateCallback 跃迁派发 0 堆分配
+    const std::uint32_t avail_before = avail_hits.load(std::memory_order_acquire);
+    const std::uint32_t state_before = state_hits.load(std::memory_order_acquire);
+    AXON_EXPECT(skel.StopOfferService().HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && (avail_hits.load(std::memory_order_acquire) <= avail_before ||
+                     state_hits.load(std::memory_order_acquire) <= state_before);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    const std::uint32_t avail_mid = avail_hits.load(std::memory_order_acquire);
+    const std::uint32_t state_mid = state_hits.load(std::memory_order_acquire);
+    AXON_EXPECT(proxy.Availability() == ServiceAvailability::kUnavailable);
+    AXON_EXPECT(sample_sub.State() == SubscriptionState::kSubscribing);
+
+    g_track_global_allocs.store(false, std::memory_order_release);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+    AXON_EXPECT(avail_mid > avail_before && state_mid > state_before);
+
+    // P2-5 补齐：在全局零堆守卫下覆盖 kUnavailable -> kAvailable、kRestarted 与
+    // SubscriptionStateCallback 跃迁派发（预编码 SD 帧发包，全程 0 堆分配）
+    axon::comm::QosPolicy sd_pub_qos{};
+    sd_pub_qos.transport_name = long_bus;
+    auto sd_pub = runtime.CreatePublisher(detail::kSdAnnounceTopic, sd_pub_qos).Value();
+    detail::SdPacketView offer_pkt{};
+    offer_pkt.kind = static_cast<std::uint8_t>(detail::SdMessageKind::kOffer);
+    offer_pkt.wire_codec = static_cast<std::uint8_t>(axon::serde::WireFormat::kCompactBinary);
+    offer_pkt.instance_id = id.instance_id;
+    offer_pkt.major_version = id.version.major;
+    offer_pkt.minor_version = id.version.minor;
+    offer_pkt.ttl_ms = 500U;
+    offer_pkt.heartbeat_hint_ms = 60U;
+    offer_pkt.offer_seq = 1U;
+    offer_pkt.provider_pid = 91001U;
+    offer_pkt.provider_epoch = (std::numeric_limits<std::uint64_t>::max)() - 20U;
+    offer_pkt.service_name = id.service_name;
+    offer_pkt.transport_name = long_bus;
+    std::array<std::uint8_t, detail::kSdMaxPacketBytes> avail_wire{};
+    const auto enc_avail = detail::EncodeSdPacket(
+        offer_pkt, axon::core::ByteSpan(avail_wire.data(), avail_wire.size()));
+    AXON_EXPECT(enc_avail.HasValue());
+
+    offer_pkt.provider_pid = 91002U;
+    offer_pkt.provider_epoch = (std::numeric_limits<std::uint64_t>::max)() - 10U;
+    std::array<std::uint8_t, detail::kSdMaxPacketBytes> restart_wire{};
+    const auto enc_restart = detail::EncodeSdPacket(
+        offer_pkt, axon::core::ByteSpan(restart_wire.data(), restart_wire.size()));
+    AXON_EXPECT(enc_restart.HasValue());
+
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+    AXON_EXPECT(sd_pub
+                    .Publish(axon::core::ConstByteSpan(avail_wire.data(), enc_avail.Value()))
+                    .HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && (avail_hits.load(std::memory_order_acquire) <= avail_mid ||
+                     state_hits.load(std::memory_order_acquire) <= state_mid);
+         ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    const std::uint32_t avail_after_up = avail_hits.load(std::memory_order_acquire);
+    AXON_EXPECT(sd_pub
+                    .Publish(axon::core::ConstByteSpan(restart_wire.data(), enc_restart.Value()))
+                    .HasValue());
+    for (std::uint32_t i = 0U;
+         i < 60U && avail_hits.load(std::memory_order_acquire) <= avail_after_up; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    g_track_global_allocs.store(false, std::memory_order_release);
+    AXON_EXPECT(avail_hits.load(std::memory_order_acquire) > avail_after_up);
+    AXON_EXPECT(sample_sub.State() == SubscriptionState::kSubscribed);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+    sd_pub.Stop();
+
+    // 单独验证 SetAvailabilityCallback 异步初始快照投递零堆
+    std::atomic<std::uint32_t> snap_hits{0U};
+    auto snap_fn = [&](ServiceAvailability, const DiscoveredServiceView&) {
+        snap_hits.fetch_add(1U, std::memory_order_release);
+    };
+    g_global_alloc_count.store(0U, std::memory_order_release);
+    g_track_global_allocs.store(true, std::memory_order_release);
+    proxy.SetAvailabilityCallback(WrapAvailCallback(snap_fn));
+    for (std::uint32_t i = 0U; i < 60U && snap_hits.load(std::memory_order_acquire) == 0U; ++i) {
+        axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    }
+    g_track_global_allocs.store(false, std::memory_order_release);
+    AXON_EXPECT(snap_hits.load(std::memory_order_acquire) == 1U);
+    AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+
+    // 单独验证初始订阅状态快照（SubStateSnapshotTask / DeliverInitialStateSnapshot）全程 0 堆分配：
+    // 先用 EventLoop 屏障暂停派发线程，在外部完成冷路径 SubscribeEvent 注册后开启全局零堆守卫并
+    // 放行屏障，机械证明初始订阅状态快照任务执行与 SubscriptionStateCallback 派发严格 0 堆分配
+    {
+        axon::osal::Mutex bmtx{};
+        axon::osal::ConditionVariable bcv{};
+        bool barrier_entered = false;
+        bool barrier_release = false;
+        auto loop = runtime.EventLoop().lock();
+        AXON_EXPECT(loop != nullptr);
+        AXON_EXPECT(loop->Post([&]() noexcept {
+                            axon::osal::UniqueLock lock(bmtx);
+                            barrier_entered = true;
+                            bcv.NotifyAll();
+                            bcv.Wait(lock, [&barrier_release]() noexcept {
+                                return barrier_release;
+                            });
+                        })
+                        .HasValue());
+        {
+            axon::osal::UniqueLock lock(bmtx);
+            AXON_EXPECT(bcv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                    [&barrier_entered]() noexcept { return barrier_entered; }));
+        }
+
+        std::atomic<std::uint32_t> init_sub_hits{0U};
+        std::atomic<SubscriptionState> init_sub_state{SubscriptionState::kNotSubscribed};
+        auto init_sub_fn = [&](SubscriptionState st) {
+            init_sub_state.store(st, std::memory_order_release);
+            init_sub_hits.fetch_add(1U, std::memory_order_release);
+        };
+        auto init_sub =
+            proxy
+                .SubscribeEvent<Batch3BEventSample>(
+                    long_evt, [](const Batch3BEventSample&) {}, ev_qos,
+                    WrapSubStateCallback(init_sub_fn))
+                .Value();
+
+        g_global_alloc_count.store(0U, std::memory_order_release);
+        g_track_global_allocs.store(true, std::memory_order_release);
+        {
+            axon::osal::LockGuard lock(bmtx);
+            barrier_release = true;
+        }
+        bcv.NotifyAll();
+        for (std::uint32_t i = 0U;
+             i < 60U && init_sub_hits.load(std::memory_order_acquire) == 0U; ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        g_track_global_allocs.store(false, std::memory_order_release);
+        AXON_EXPECT(init_sub_hits.load(std::memory_order_acquire) == 1U);
+        AXON_EXPECT(init_sub_state.load(std::memory_order_acquire) ==
+                    SubscriptionState::kSubscribed);
+        AXON_EXPECT(g_global_alloc_count.load(std::memory_order_acquire) == 0U);
+        init_sub.Stop();
+    }
+
+    sample_sub.Stop();
+    ev_pub.Stop();
+    proxy.Stop();
+    skel.Stop();
+    sd.Stop();
+    runtime.Stop();
+}
+
+void TestProxyAndEventRedTeamConcurrencyDrainAndSelfReentrantStop() {
+    using namespace axon::soa;
+
+    axon::comm::CommConfig cfg{};
+    cfg.io.worker_threads = 2U;
+    axon::comm::CommRuntime runtime{};
+    AXON_EXPECT(runtime.Start(cfg).HasValue());
+
+    ServiceDiscovery sd{};
+    DiscoveryConfig sd_cfg{};
+    sd_cfg.offer_interval_ms = 60U;
+    sd_cfg.offer_ttl_ms = 300U;
+    sd_cfg.ttl_check_interval_ms = 25U;
+    AXON_EXPECT(sd.Start(runtime, sd_cfg).HasValue());
+
+    // 1. 事件回调内自重入 sub.Stop() + 外部并发 sub.Stop()：外部必等回调真正退出（0 UAF）
+    {
+        const ServiceInstanceId id{"SubSelfStopSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        auto ev_pub = skel.CreateEvent<Batch3BEventSample>("tick").Value();
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+        axon::osal::Mutex mtx{};
+        axon::osal::ConditionVariable cv{};
+        bool after_self_stop = false;
+        bool release_cb = false;
+        std::atomic<bool> cb_exited{false};
+        EventSubscription sub{};
+        sub = proxy
+                  .SubscribeEvent<Batch3BEventSample>(
+                      "tick",
+                      [&](const Batch3BEventSample&) {
+                          sub.Stop();
+                          {
+                              axon::osal::UniqueLock lock(mtx);
+                              after_self_stop = true;
+                              cv.NotifyAll();
+                              cv.Wait(lock, [&release_cb]() noexcept { return release_cb; });
+                          }
+                          cb_exited.store(true, std::memory_order_release);
+                      })
+                  .Value();
+
+        AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{1U, 7}).HasValue());
+        {
+            axon::osal::UniqueLock lock(mtx);
+            AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                   [&after_self_stop]() noexcept { return after_self_stop; }));
+        }
+
+        std::atomic<bool> ext_stop_done{false};
+        axon::osal::Thread ext_stopper{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "sub_ext_stop";
+        AXON_EXPECT(ext_stopper
+                        .Start(tcfg,
+                               [&sub, &ext_stop_done]() noexcept {
+                                   sub.Stop();
+                                   ext_stop_done.store(true, std::memory_order_release);
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(35));
+        AXON_EXPECT(!ext_stop_done.load(std::memory_order_acquire));
+
+        {
+            axon::osal::LockGuard lock(mtx);
+            release_cb = true;
+        }
+        cv.NotifyAll();
+        ext_stopper.Join();
+        AXON_EXPECT(ext_stop_done.load(std::memory_order_acquire));
+        AXON_EXPECT(cb_exited.load(std::memory_order_acquire));
+        AXON_EXPECT(sub.State() == SubscriptionState::kNotSubscribed);
+
+        proxy.Stop();
+        ev_pub.Stop();
+        skel.Stop();
+    }
+
+    // 2. AvailabilityCallback 内自重入 proxy.Stop() + 外部并发 proxy.Stop()（0 死锁、0 UAF）
+    {
+        const ServiceInstanceId id{"ProxySelfStopAvailSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+        axon::osal::Mutex mtx{};
+        axon::osal::ConditionVariable cv{};
+        bool entered = false;
+        bool release = false;
+        std::atomic<bool> cb_exited{false};
+        auto avail_fn = [&](ServiceAvailability, const DiscoveredServiceView&) {
+            proxy.Stop();
+            {
+                axon::osal::UniqueLock lock(mtx);
+                entered = true;
+                cv.NotifyAll();
+                cv.Wait(lock, [&release]() noexcept { return release; });
+            }
+            cb_exited.store(true, std::memory_order_release);
+        };
+        proxy.SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+
+        {
+            axon::osal::UniqueLock lock(mtx);
+            AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                   [&entered]() noexcept { return entered; }));
+        }
+
+        std::atomic<bool> ext_done{false};
+        axon::osal::Thread ext_t{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "proxy_ext_stop";
+        AXON_EXPECT(ext_t
+                        .Start(tcfg,
+                               [&proxy, &ext_done]() noexcept {
+                                   proxy.Stop();
+                                   ext_done.store(true, std::memory_order_release);
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(35));
+        AXON_EXPECT(!ext_done.load(std::memory_order_acquire));
+
+        {
+            axon::osal::LockGuard lock(mtx);
+            release = true;
+        }
+        cv.NotifyAll();
+        ext_t.Join();
+        AXON_EXPECT(ext_done.load(std::memory_order_acquire));
+        AXON_EXPECT(cb_exited.load(std::memory_order_acquire));
+        AXON_EXPECT(proxy.Availability() == ServiceAvailability::kUnavailable);
+        skel.Stop();
+    }
+
+    // 3. proxy.Stop() 联动停掉全部 EventSubscription 并以 kUnavailable 取消挂起 AsyncCall
+    {
+        const ServiceInstanceId id{"ProxyCascadeStopSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        auto ev_pub = skel.CreateEvent<Batch3BEventSample>("pulse").Value();
+        const auto reg_hang = skel.RegisterMethod<SkeletonAddReq, SkeletonAddResp>(
+            "hang", [](const CallContext&, const SkeletonAddReq& req) {
+                axon::osal::SleepFor(axon::osal::Milliseconds(200));
+                return axon::core::Result<SkeletonAddResp>::Ok(SkeletonAddResp{req.lhs + req.rhs});
+            });
+        AXON_EXPECT(reg_hang.HasValue());
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+
+        std::atomic<std::uint32_t> pulse_rx{0U};
+        EventSubscription sub =
+            proxy
+                .SubscribeEvent<Batch3BEventSample>(
+                    "pulse",
+                    [&pulse_rx](const Batch3BEventSample&) {
+                        pulse_rx.fetch_add(1U, std::memory_order_release);
+                    })
+                .Value();
+        AXON_EXPECT(sub.State() == SubscriptionState::kSubscribed);
+
+        std::atomic<axon::core::StatusCode> cancelled_code{axon::core::StatusCode::kOk};
+        const auto hang_async = proxy.AsyncCall<SkeletonAddReq, SkeletonAddResp>(
+            "hang", SkeletonAddReq{1, 2},
+            [&cancelled_code](axon::core::Result<SkeletonAddResp> r) {
+                cancelled_code.store(r.HasValue() ? axon::core::StatusCode::kOk : r.Error().code,
+                                     std::memory_order_release);
+            },
+            axon::osal::Milliseconds(1000));
+        AXON_EXPECT(hang_async.HasValue());
+
+        proxy.Stop();
+        AXON_EXPECT(sub.State() == SubscriptionState::kNotSubscribed);
+        AXON_EXPECT(cancelled_code.load(std::memory_order_acquire) ==
+                    axon::core::StatusCode::kUnavailable);
+
+        // 停机后再发事件，严禁幽灵回调进入
+        AXON_EXPECT(ev_pub.Publish(Batch3BEventSample{1U, 99}).HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(30));
+        AXON_EXPECT(pulse_rx.load(std::memory_order_acquire) == 0U);
+
+        // 移动赋值清理旧句柄
+        ServiceProxy replacement =
+            ServiceProxy::Create(runtime, sd, ServiceInstanceId{"ReplaceProxySvc", 1U, {1U, 0U}})
+                .Value();
+        proxy = std::move(replacement);
+        AXON_EXPECT(proxy.Id().service_name == "ReplaceProxySvc");
+        proxy.Stop();
+        ev_pub.Stop();
+        skel.Stop();
+    }
+
+    // 4. P0-1 回归：同注册 AvailabilityCallback + SubscriptionStateCallback，在
+    //    SubscriptionStateCallback 内自重入 proxy.Stop() / SetAvailabilityCallback({}) 零死锁且
+    //    旧 AvailabilityCallback 严禁滞后触发
+    {
+        const ServiceInstanceId id{"P01SubStopsProxySvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+
+        std::atomic<std::uint32_t> stale_avail_after_stop{0U};
+        std::atomic<bool> sub_triggered_stop{false};
+        auto avail_fn = [&](ServiceAvailability avail, const DiscoveredServiceView&) {
+            if (avail == ServiceAvailability::kAvailable) {
+                stale_avail_after_stop.fetch_add(1U, std::memory_order_release);
+            }
+        };
+        proxy.SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+
+        auto sub_state_fn = [&](SubscriptionState st) {
+            if (st == SubscriptionState::kSubscribed) {
+                proxy.Stop();
+                sub_triggered_stop.store(true, std::memory_order_release);
+            }
+        };
+        auto sub = proxy
+                       .SubscribeEvent<Batch3BEventSample>(
+                           "evt", [](const Batch3BEventSample&) {}, {},
+                           WrapSubStateCallback(sub_state_fn))
+                       .Value();
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        AXON_EXPECT(skel.OfferService().HasValue());
+        for (std::uint32_t i = 0U;
+             i < 60U && !sub_triggered_stop.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(sub_triggered_stop.load(std::memory_order_acquire));
+        AXON_EXPECT(stale_avail_after_stop.load(std::memory_order_acquire) == 0U);
+        sub.Stop();
+        skel.Stop();
+    }
+    {
+        const ServiceInstanceId id{"P01SubClearsAvailSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+
+        std::atomic<std::uint32_t> stale_avail_after_clear{0U};
+        std::atomic<bool> sub_cleared_avail{false};
+        auto avail_fn = [&](ServiceAvailability avail, const DiscoveredServiceView&) {
+            if (avail == ServiceAvailability::kAvailable) {
+                stale_avail_after_clear.fetch_add(1U, std::memory_order_release);
+            }
+        };
+        proxy.SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+
+        auto sub_state_fn = [&](SubscriptionState st) {
+            if (st == SubscriptionState::kSubscribed) {
+                proxy.SetAvailabilityCallback({});
+                sub_cleared_avail.store(true, std::memory_order_release);
+            }
+        };
+        auto sub = proxy
+                       .SubscribeEvent<Batch3BEventSample>(
+                           "evt", [](const Batch3BEventSample&) {}, {},
+                           WrapSubStateCallback(sub_state_fn))
+                       .Value();
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        AXON_EXPECT(skel.OfferService().HasValue());
+        for (std::uint32_t i = 0U;
+             i < 60U && !sub_cleared_avail.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(sub_cleared_avail.load(std::memory_order_acquire));
+        AXON_EXPECT(stale_avail_after_clear.load(std::memory_order_acquire) == 0U);
+        sub.Stop();
+        proxy.Stop();
+        skel.Stop();
+    }
+
+    // 5. P0-2 + P1-1 回归：真实 OnDiscoveryEvent 回调内自重入清空 + 外部并发清空必须等待排空，
+    //    以及自重入 Stop() 后外部立即析构 ServiceProxy 零 UAF
+    {
+        const ServiceInstanceId id{"P02P11DrainAndDtorSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        auto proxy_ptr = std::make_unique<ServiceProxy>(
+            ServiceProxy::Create(runtime, sd, id).Value());
+
+        axon::osal::Mutex mtx{};
+        axon::osal::ConditionVariable cv{};
+        bool after_self_clear = false;
+        bool release = false;
+        std::atomic<bool> cb_done{false};
+        auto avail_fn = [&](ServiceAvailability avail, const DiscoveredServiceView&) {
+            if (avail == ServiceAvailability::kAvailable) {
+                proxy_ptr->SetAvailabilityCallback({});
+                {
+                    axon::osal::UniqueLock lock(mtx);
+                    after_self_clear = true;
+                    cv.NotifyAll();
+                    cv.Wait(lock, [&release]() noexcept { return release; });
+                }
+                cb_done.store(true, std::memory_order_release);
+            }
+        };
+        proxy_ptr->SetAvailabilityCallback(WrapAvailCallback(avail_fn));
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        {
+            axon::osal::UniqueLock lock(mtx);
+            AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                   [&after_self_clear]() noexcept { return after_self_clear; }));
+        }
+
+        // P1-1：即便回调内已将 avail_cb 清空，外部 SetAvailabilityCallback({}) 仍须等到回调真正退出
+        std::atomic<bool> ext_clear_done{false};
+        axon::osal::Thread clearer{};
+        axon::osal::ThreadConfig tcfg{};
+        tcfg.name = "avail_clear";
+        AXON_EXPECT(clearer
+                        .Start(tcfg,
+                               [&proxy_ptr, &ext_clear_done]() noexcept {
+                                   proxy_ptr->SetAvailabilityCallback({});
+                                   ext_clear_done.store(true, std::memory_order_release);
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(30));
+        AXON_EXPECT(!ext_clear_done.load(std::memory_order_acquire));
+
+        {
+            axon::osal::LockGuard lock(mtx);
+            release = true;
+        }
+        cv.NotifyAll();
+        clearer.Join();
+        AXON_EXPECT(ext_clear_done.load(std::memory_order_acquire));
+        AXON_EXPECT(cb_done.load(std::memory_order_acquire));
+
+        // P0-2：真实 OnDiscoveryEvent 触发 kUnavailable 时回调内自重入 Stop()，外部同时析构对象
+        bool dtor_entered = false;
+        bool dtor_release = false;
+        auto stop_on_unavail = [&](ServiceAvailability avail, const DiscoveredServiceView&) {
+            if (avail == ServiceAvailability::kUnavailable) {
+                proxy_ptr->Stop();
+                axon::osal::UniqueLock lock(mtx);
+                dtor_entered = true;
+                cv.NotifyAll();
+                cv.Wait(lock, [&dtor_release]() noexcept { return dtor_release; });
+            }
+        };
+        proxy_ptr->SetAvailabilityCallback(WrapAvailCallback(stop_on_unavail));
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        AXON_EXPECT(skel.StopOfferService().HasValue());
+        {
+            axon::osal::UniqueLock lock(mtx);
+            AXON_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(500),
+                                   [&dtor_entered]() noexcept { return dtor_entered; }));
+        }
+        axon::osal::Thread destroyer{};
+        axon::osal::ThreadConfig dcfg{};
+        dcfg.name = "proxy_dtor";
+        AXON_EXPECT(destroyer.Start(dcfg, [&proxy_ptr]() noexcept { proxy_ptr.reset(); })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(25));
+        {
+            axon::osal::LockGuard lock(mtx);
+            dtor_release = true;
+        }
+        cv.NotifyAll();
+        destroyer.Join();
+        skel.Stop();
+    }
+
+    // 6. P1-2 + P1-3 + P2-3 回归：EventPublisher 并发 Publish/Stop、无 state_cb 订阅与上下线
+    //    并发收敛一致、截断载荷反序列化失败复位 Sample::value 为默认值
+    {
+        const ServiceInstanceId id{"P12P13P23HardeningSvc", 1U, {1U, 0U}};
+        ServiceSkeleton skel = ServiceSkeleton::Create(runtime, sd, id).Value();
+        auto ev_pub = skel.CreateEvent<Batch3BEventSample>("sig").Value();
+        AXON_EXPECT(skel.OfferService().HasValue());
+
+        // P1-2：多线程并发 Publish 与 Stop 零数据竞争
+        std::atomic<bool> stop_pub_loop{false};
+        axon::osal::Thread pub_worker{};
+        axon::osal::ThreadConfig pcfg{};
+        pcfg.name = "pub_race";
+        AXON_EXPECT(pub_worker
+                        .Start(pcfg,
+                               [&ev_pub, &stop_pub_loop]() noexcept {
+                                   std::uint32_t n = 0U;
+                                   while (!stop_pub_loop.load(std::memory_order_acquire)) {
+                                       const auto r = ev_pub.Publish(Batch3BEventSample{++n, 1});
+                                       AXON_EXPECT(
+                                           r.HasValue() ||
+                                           r.Error().code == axon::core::StatusCode::kUnavailable);
+                                   }
+                               })
+                        .HasValue());
+        axon::osal::SleepFor(axon::osal::Milliseconds(15));
+        ev_pub.Stop();
+        axon::osal::SleepFor(axon::osal::Milliseconds(15));
+        stop_pub_loop.store(true, std::memory_order_release);
+        pub_worker.Join();
+        AXON_EXPECT(!ev_pub.IsReady());
+
+        // P2-3：截断载荷触发反序列化中途失败时 sample.value 必须复位为默认构造值
+        ServiceProxy proxy = ServiceProxy::Create(runtime, sd, id).Value();
+        AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+        std::atomic<bool> trunc_checked{false};
+        auto trunc_sub =
+            proxy
+                .SubscribeEventSample<Batch3BEventSample>(
+                    "sig",
+                    [&trunc_checked](const Sample<Batch3BEventSample>& s) {
+                        AXON_EXPECT(!s.value_valid);
+                        AXON_EXPECT(s.value.seq == 0U && s.value.value == 0);
+                        trunc_checked.store(true, std::memory_order_release);
+                    })
+                .Value();
+        detail::RouteStackBuf tbuf{};
+        auto raw_pub = runtime.CreatePublisher(detail::FormatEventTopic(id, "sig", tbuf)).Value();
+        // 仅发送前 4B（seq=0x12345678）截断后 4B，使 DeserializeFrom 在第 2 字段失败
+        const std::array<std::uint8_t, 4U> truncated = {0x78U, 0x56U, 0x34U, 0x12U};
+        AXON_EXPECT(
+            raw_pub.Publish(axon::core::ConstByteSpan(truncated.data(), truncated.size()))
+                .HasValue());
+        for (std::uint32_t i = 0U; i < 60U && !trunc_checked.load(std::memory_order_acquire); ++i) {
+            axon::osal::SleepFor(axon::osal::Milliseconds(5));
+        }
+        AXON_EXPECT(trunc_checked.load(std::memory_order_acquire));
+        trunc_sub.Stop();
+        raw_pub.Stop();
+
+        // P1-3：无 state_cb 的 SubscribeEvent 与高频上下线并发，收敛后状态严格与 Availability 一致
+        for (std::uint32_t round = 0U; round < 6U; ++round) {
+            AXON_EXPECT(skel.StopOfferService().HasValue());
+            auto no_cb_sub =
+                proxy
+                    .SubscribeEvent<Batch3BEventSample>("sig", [](const Batch3BEventSample&) {})
+                    .Value();
+            AXON_EXPECT(skel.OfferService().HasValue());
+            AXON_EXPECT(proxy.WaitForAvailable(axon::osal::Milliseconds(500)).HasValue());
+            for (std::uint32_t w = 0U;
+                 w < 40U && no_cb_sub.State() != SubscriptionState::kSubscribed; ++w) {
+                axon::osal::SleepFor(axon::osal::Milliseconds(5));
+            }
+            AXON_EXPECT(no_cb_sub.State() == SubscriptionState::kSubscribed);
+            no_cb_sub.Stop();
+        }
+
+        proxy.Stop();
+        skel.Stop();
+    }
+
+    sd.Stop();
+    runtime.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2840,10 +4189,16 @@ int main() {
     TestSkeletonHotPathZeroHeapGuard();
     TestSkeletonLargePayloadZeroHeapAndEdgeCases();
     TestSkeletonRedTeamConcurrencyAndDrainHardening();
+    TestProxyCreationValidationAndDiscoveryBinding();
+    TestProxyRpcSyncAsyncOneWayAndManagedThreadGuard();
+    TestEventPublisherAndProxyEventSampleE2E();
+    TestProxyAndEventHotPathZeroHeapGuard();
+    TestProxyAndEventRedTeamConcurrencyDrainAndSelfReentrantStop();
 
     if (g_failures == 0) {
         std::printf(
-            "[PASS] axon_soa_test (Batch 1 + 2 + 3A ServiceSkeleton) all checks passed.\n");
+            "[PASS] axon_soa_test (Batch 1 + 2 + 3A + 3B EventPublisher & ServiceProxy) all "
+            "checks passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] axon_soa_test failed with %d error(s).\n", g_failures);

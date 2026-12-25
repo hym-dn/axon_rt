@@ -26,12 +26,13 @@ ctest --test-dir build --output-on-failure -C Release
 
 1. **洁净室合规扫描**：运行 [scripts/check_cleanroom.py](scripts/check_cleanroom.py) 扫描 `axon_rt/`，确保源码、头文件、CMake、`conanfile.py` 与文档中 0 原厂标识违规。
 2. **车载编码红线机械扫描（强制，不依赖本机安装 `clang-format`）**：
-   - 对本次新增或修改的目标模块与测试运行 [scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)（或传入 `--changed` 扫描 Git 变更文件），机械拦截以下 5 类高频逃逸缺陷（任一违规返回非 0 退出码，必须清零）：
+   - 对本次新增或修改的目标模块与测试运行 [scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)（或传入 `--changed` 扫描 Git 变更文件），机械拦截以下 6 类高频逃逸缺陷（任一违规返回非 0 退出码，必须清零）：
      1. **格式与列宽**：`.hpp` 禁用、头文件缺 `#pragma once` 或含 `using namespace`、Tab 字符、行尾空白、超 `100` 列宽、Doxygen 块内 `*` 缩进错位；
      2. **`Result` 返回值丢弃**：`modules/` 与 `runtime/` 中出现 `static_cast<void>(...)` 或 `(void)...` 强转丢弃返回值；
-     3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*Frame` / `*Task` 等热路径结构体混入 `std::string` / `std::vector` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
+     3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*TickTask` / `*SnapshotTask` / `*SdFrame` 等热路径结构体混入 `std::string` / `std::vector` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
      4. **空壳公开类型拦截**：`include/axon/**` 中定义的公开 `struct` / `class` / `enum` 在 `modules/**/src/` 与 `runtime/**` 生产实现中 0 引用（仅单测引用将被直接揪出）；
-     5. **公开头文件 Doxygen `@return` 完整性**：`include/axon/**` 中所有非 `void` 公开函数、单行 `constexpr` 内联方法及 `operator==`/`!=`/`<` 缺失 `@brief`、`@param` 或 `@return`。
+     5. **公开头文件 Doxygen 完整性**：`include/axon/**` 中所有非 `void` 公开函数、单行 `constexpr` 内联方法、`operator==`/`!=`/`<`、以及公开移动构造/移动赋值缺失 `@brief`、`@param` 或 `@return`；
+     6. **OOM 错误码口径一致性**：生产代码中 `catch (const std::bad_alloc&)` 误返回 `kBufferTooSmall`（须统一映射为 `kInternalError`）。
 3. **代码格式与静态分析（可选增强）**：若本机额外安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对目标模块执行二次校验。
 4. **Conan + CMake 高严格告警编译**：执行 `conan install` 与 `cmake --build`（或 `tools/build_win.ps1 -RedlineTarget modules/<target_module>`），确认目标模块 0 Error、0 Warning。
 5. **运行单元测试（核查全路径零堆守卫）**：执行 `ctest --output-on-failure`（并发模块建议加 `--repeat until-fail:5`），并核对单测中的 `operator new` 计数守卫已同时使用 `> 32B` 长字符串覆盖：**编解码/路由 + 稳态心跳/续租/巡检 + 查询回播 + 初始快照回调 + 状态跃迁回调**。

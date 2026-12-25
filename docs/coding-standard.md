@@ -32,7 +32,8 @@
 - **禁止**裸 `new` / `delete`、`malloc` / `free`；所有资源（内存、锁、FD、线程）必须由 RAII 对象持有。
 - **热路径零堆分配（类型级 + 运行期双门禁）**：
   - **路径覆盖**：所有高频与周期路径（`Encode`/`Decode`、消息收发、心跳/巡检定时器、查询回播、路由拼接、表查询/续租、**初始快照及状态跃迁回调分发**）均视为热路径，不得因“属于控制面”或“短串走 SSO”而豁免。
-  - **结构体成员硬禁令**：协议视图、**回调交付视图（`*View`）**、收发帧、预分配表槽位、定时器/异步投递任务体等热路径结构体**严禁持有拥有型动态成员**（`std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`），必须改用 `std::string_view`、`axon::core::Span`、定长字符槽、`axon::core::StaticVector<T, N>`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)` 在编译期锁死。**严禁在代码注释中自行宣布豁免动态成员**；任何例外必须经用户评审明确批准并写入本规范。
+  - **结构体成员硬禁令**：协议视图、**回调交付视图（`*View`）**、收发帧、预分配表槽位（`*Slot`）、定时器/异步投递任务体等热路径结构体**严禁持有拥有型动态成员**（`std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`），必须改用 `std::string_view`、`axon::core::Span`、定长字符槽、`axon::core::StaticVector<T, N>`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)` 在编译期锁死。**严禁在代码注释中自行宣布豁免动态成员**；任何例外必须经用户评审明确批准并写入本规范。
+  - **正式明确的非拥有弱引用路由例外**：供 `<= 16B` 平凡 SBO `EventLoop` 任务体寻址运行期对象的进程级定长弱引用路由表条目（如 `TimerRegistry::Entry`、`ProxyRegistry::Entry`）允许持有非拥有 `std::weak_ptr<Impl>`（运行期查找仅做原子引用计数加减、0 次堆分配，用于防滞留异步任务 UAF）；同样，与平凡查找槽位 `*Slot` 按同下标分离的独立定长拥有数组（如 `std::array<std::shared_ptr<T>, N>`）仅负责对象生命周期托管，不参与热路径槽位拷贝。
   - **禁止动态扩容回退**：热路径不得隐式构造临时 `std::string`（含回调快照 `std::string::assign`）或触发 `std::vector` 扩容；所有定长容器与槽位表必须在 `Start()`/初始化期一次性预分配完成。
   - **单测机械验证**：宣称热路径零堆的组件，单元测试必须使用 `operator new` 计数守卫（所有变长名称/传输名字段均传入 `> 32B` 长字符串绕过全平台 SSO），**同时覆盖稳态心跳/续租/巡检、查询回播、初始快照回调与全部状态边沿跃迁回调**，断言堆分配次数严格为 `0`。
 - **显式所有权**：类若管理独占资源，显式 `= delete` 拷贝构造与拷贝赋值，按需提供移动语义（遵循 Rule of Five / Rule of Zero）。

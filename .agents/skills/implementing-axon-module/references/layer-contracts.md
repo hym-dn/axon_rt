@@ -3,6 +3,7 @@
 ## 1. 错误处理契约（`axon::core`）
 
 - 所有可能失败的公开 API 统一标记 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T, axon::core::ErrorCode>`（无返回值时用 `Result<void>`）。
+- 内部 `catch (const std::bad_alloc&)` 统一映射为所属错误域的 `StatusCode::kInternalError`（禁止映射为 `kBufferTooSmall`），并在公开 API 的 `@return` 中同步说明。
 - 调用返回 `Result` / `ErrorCode` 的函数必须显式检查，**严禁使用 `static_cast<void>(...)` 或 `(void)...` 丢弃返回值**；已由前置边界保证必成功的内部调用统一经 `AXON_ASSERT(res.HasValue())` 或 `*Checked` 辅助函数校验。
 - 各分层使用独立的错误域 `ErrorDomain`：
   - `ErrorDomain::kCore`：基础容器、断言与通用工具错误。
