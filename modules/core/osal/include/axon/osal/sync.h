@@ -45,7 +45,11 @@ public:
     /// @brief 解锁。
     void Unlock() noexcept;
 
-    /// @brief 获取底层标准库互斥锁引用（仅供 `UniqueLock` 与 `ConditionVariable` 使用）。
+    /**
+     * @brief 获取底层标准库互斥锁引用（仅供 `UniqueLock` 与 `ConditionVariable` 使用）。
+     *
+     * @return 底层 `std::mutex` 引用。
+     */
     [[nodiscard]] std::mutex& NativeHandle() noexcept { return mutex_; }
 
 private:
@@ -131,10 +135,18 @@ public:
     /// @brief 手动解锁（常用于触发外部回调前主动释放锁）。
     void Unlock() noexcept { lock_.unlock(); }
 
-    /// @brief 查询当前是否持有锁。
+    /**
+     * @brief 查询当前是否持有锁。
+     *
+     * @return 当前处于持锁状态返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool OwnsLock() const noexcept { return lock_.owns_lock(); }
 
-    /// @brief 获取底层标准库锁对象引用（供 `ConditionVariable` 内部使用）。
+    /**
+     * @brief 获取底层标准库锁对象引用（供 `ConditionVariable` 内部使用）。
+     *
+     * @return 底层 `std::unique_lock<std::mutex>` 引用。
+     */
     [[nodiscard]] std::unique_lock<std::mutex>& NativeLock() noexcept { return lock_; }
 
 private:

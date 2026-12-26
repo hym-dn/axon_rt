@@ -1,3 +1,8 @@
+/**
+ * @file clock.cpp
+ * @brief 实现跨平台高精度单调/实时时钟读取、休眠与日历时间格式化接口。
+ */
+
 #include <axon/osal/clock.h>
 
 #include <cstdio>
@@ -27,6 +32,12 @@ using axon::core::Result;
 using axon::core::StatusCode;
 
 #if !defined(_WIN32)
+/**
+ * @brief 将 POSIX `timespec` 结构体转换为无符号纳秒时间戳。
+ *
+ * @param ts 待转换的 POSIX 时间结构体。
+ * @return 对应的纳秒值；若秒或纳秒字段为负则返回 `0`。
+ */
 [[nodiscard]] std::uint64_t TimespecToNs(const struct timespec& ts) noexcept {
     if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
         return 0ULL;
@@ -35,6 +46,12 @@ using axon::core::StatusCode;
            static_cast<std::uint64_t>(ts.tv_nsec);
 }
 
+/**
+ * @brief 将无符号纳秒值转换为 POSIX `timespec` 结构体。
+ *
+ * @param ns 待转换的纳秒数。
+ * @return 包含对应秒数与余数纳秒数的 `timespec` 结构体。
+ */
 [[nodiscard]] struct timespec NsToTimespec(std::uint64_t ns) noexcept {
     struct timespec ts {};
     ts.tv_sec = static_cast<time_t>(ns / kNsPerSecond);
@@ -42,6 +59,13 @@ using axon::core::StatusCode;
     return ts;
 }
 
+/**
+ * @brief 将 AxonRT 抽象时钟标识映射为底层 POSIX `clockid_t`。
+ *
+ * @param id 待映射的抽象时钟源标识。
+ * @param out 输出参数，映射成功时写入对应的 POSIX 时钟标识。
+ * @return 映射成功返回 `true`，遇到未知时钟标识返回 `false`。
+ */
 [[nodiscard]] bool ToPosixClockId(ClockId id, clockid_t& out) noexcept {
     switch (id) {
         case ClockId::kMonotonic:
@@ -70,6 +94,13 @@ using axon::core::StatusCode;
 }
 #endif
 
+/**
+ * @brief 将 Unix Epoch 纳秒时间戳转换为 UTC 或本地时区的日历时间。
+ *
+ * @param epoch_ns 自 Unix Epoch（1970-01-01T00:00:00Z）起的纳秒数。
+ * @param local 为 `true` 时按本地时区转换并填充 `utc_offset_sec`；为 `false` 时按 UTC 转换。
+ * @return 成功返回填充完整的 `CalendarTime`；系统时间转换失败时返回 `kInternalError`。
+ */
 [[nodiscard]] Result<CalendarTime> ConvertEpochToCalendar(std::uint64_t epoch_ns,
                                                           bool local) noexcept {
     const std::time_t sec = static_cast<std::time_t>(epoch_ns / kNsPerSecond);

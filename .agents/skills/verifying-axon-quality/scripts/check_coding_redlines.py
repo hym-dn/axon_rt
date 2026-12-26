@@ -12,9 +12,13 @@ clang-format / clang-tidy binaries on the developer host:
      require static_assert(std::is_trivially_copyable_v<T>).
   4. Zero dead public types: every public struct/class/enum declared in
      include/axon/** must be reachable from production src/ implementation files.
-  5. Public header Doxygen completeness: @file/@brief on files, plus @brief, @param
-     (when parameters exist), and @return (for all non-void functions/operators,
-     including one-line constexpr methods, operator==/!=/<, and move ctor/assign).
+  5. Module Doxygen completeness (include/axon/** & src/**): @file/@brief on all
+     module headers and sources, plus @brief, @tparam (for template parameters),
+     per-parameter @param (matching every parameter name), and @return (for all
+     non-void functions/operators). Covers public headers, internal src/*.h headers,
+     anonymous-namespace/static helpers, .cpp-defined classes (*Transport, *::Impl),
+     and undocumented private out-of-line implementations (skipping out-of-line .cpp
+     definitions already documented in public headers to avoid duplicate Doxygen).
   6. OOM error-code consistency: catch (const std::bad_alloc&) in production code
      must map to StatusCode::kInternalError (never kBufferTooSmall).
 """
@@ -182,6 +186,14 @@ def is_public_header(rel_posix: str) -> bool:
         rel_posix.startswith("modules/")
         and "/include/axon/" in rel_posix
         and rel_posix.endswith((".h", ".hpp"))
+    )
+
+
+def is_module_src_file(rel_posix: str) -> bool:
+    return (
+        rel_posix.startswith("modules/")
+        and "/src/" in rel_posix
+        and rel_posix.endswith((".h", ".hpp", ".c", ".cpp", ".cc", ".cxx"))
     )
 
 
@@ -443,44 +455,569 @@ def check_oom_error_code(rel_posix: str, stripped_text: str) -> List[Violation]:
     return violations
 
 
+CPP_TYPE_KEYWORDS = {
+    "void",
+    "bool",
+    "char",
+    "wchar_t",
+    "char16_t",
+    "char32_t",
+    "short",
+    "int",
+    "long",
+    "signed",
+    "unsigned",
+    "float",
+    "double",
+    "auto",
+    "const",
+    "volatile",
+    "typename",
+    "class",
+    "struct",
+    "enum",
+}
+
+
+def find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for i in range(open_pos, len(text)):
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def split_top_level_commas(text: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    angle = 0
+    paren = 0
+    brace = 0
+    bracket = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "<" and paren == 0 and brace == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and paren == 0 and brace == 0 and bracket == 0 and angle > 0:
+            angle -= 1
+        elif ch == "," and angle == 0 and paren == 0 and brace == 0 and bracket == 0:
+            parts.append("".join(cur).strip())
+            cur.clear()
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def strip_top_level_default(param: str) -> str:
+    angle = 0
+    paren = 0
+    brace = 0
+    bracket = 0
+    for i, ch in enumerate(param):
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "<" and paren == 0 and brace == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and paren == 0 and brace == 0 and bracket == 0 and angle > 0:
+            angle -= 1
+        elif ch == "=" and angle == 0 and paren == 0 and brace == 0 and bracket == 0:
+            return param[:i].strip()
+    return param.strip()
+
+
+def extract_template_param_names(tpl_body: str) -> List[str]:
+    names: List[str] = []
+    for raw_part in split_top_level_commas(tpl_body):
+        core = strip_top_level_default(raw_part)
+        if not core:
+            continue
+        # Unnamed SFINAE parameter like `std::enable_if_t<..., int>` or bare `typename`
+        if core.endswith((">", ")", "]", "*", "&", "...")):
+            continue
+        m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", core)
+        if not m:
+            continue
+        ident = m.group(1)
+        prefix = core[: m.start()].strip()
+        if not prefix or ident in CPP_TYPE_KEYWORDS:
+            continue
+        names.append(ident)
+    return names
+
+
+def extract_func_param_names(params_str: str) -> List[Tuple[str, bool]]:
+    """Return list of (param_name, is_named) for each parameter in params_str."""
+    stripped = params_str.strip()
+    if not stripped or stripped == "void":
+        return []
+    result: List[Tuple[str, bool]] = []
+    for raw_part in split_top_level_commas(stripped):
+        core = strip_top_level_default(raw_part)
+        if not core:
+            continue
+        # Array reference or function pointer parameter: `T (&arr)[N]` or `void (*fn)(int)`
+        m_arr_or_fn = re.search(r"\(\s*(?:&|\*)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", core)
+        if m_arr_or_fn:
+            result.append((m_arr_or_fn.group(1), True))
+            continue
+        # Strip trailing array brackets `foo[16]`
+        core_no_arr = re.sub(r"(?:\[[^\]]*\])+\s*$", "", core).strip()
+        if core_no_arr.endswith((">", ")", "*", "&", "...")):
+            result.append(("", False))
+            continue
+        m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", core_no_arr)
+        if not m:
+            result.append(("", False))
+            continue
+        ident = m.group(1)
+        prefix = core_no_arr[: m.start()].strip()
+        if not prefix or ident in CPP_TYPE_KEYWORDS:
+            result.append(("", False))
+            continue
+        result.append((ident, True))
+    return result
+
+
+def parse_function_declaration(
+    joined: str, current_type: str
+) -> Optional[Tuple[str, str, str, List[str], List[Tuple[str, bool]], bool, bool, bool]]:
+    """Parse a C++ function/method/ctor/operator declaration.
+
+    Returns (qual_owner, fn_name, return_type_clean, tparam_names, params,
+             is_ctor, is_defaulted, is_deleted) or None if not a function declaration.
+    """
+    s = joined.strip()
+    tparam_names: List[str] = []
+
+    # Strip leading `template <...>` blocks
+    while s.startswith("template"):
+        lt = s.find("<")
+        if lt == -1:
+            return None
+        gt = find_matching_delim(s, lt, "<", ">")
+        if gt == -1:
+            return None
+        tparam_names.extend(extract_template_param_names(s[lt + 1 : gt]))
+        s = s[gt + 1 :].strip()
+
+    # Reject non-function declarations after template<...>
+    if re.match(r"^(?:struct|class|enum|using|typedef|friend|static_assert|namespace)\b", s):
+        return None
+
+    # Strip leading attributes `[[...]]`
+    while s.startswith("[["):
+        end_attr = s.find("]]")
+        if end_attr == -1:
+            break
+        s = s[end_attr + 2 :].strip()
+
+    # Locate the function parameter list '(' (skipping `operator()`'s own `()`)
+    search_from = 0
+    m_op_call = re.search(r"\boperator\s*\(\s*\)", s)
+    if m_op_call:
+        search_from = m_op_call.end()
+
+    # Find parameter '(' before any '{', ';', or '=' at top-level
+    paren_open = -1
+    angle = 0
+    for i in range(search_from, len(s)):
+        ch = s[i]
+        if ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch in ("{", ";") and angle == 0:
+            return None
+        elif ch == "=" and angle == 0:
+            # Could be variable initialization `int x = foo();` unless it's `operator=`
+            before_eq = s[:i].rstrip()
+            if not re.search(r"\boperator\s*(?:[!=<>+\-*/%&|^]?)$", before_eq):
+                return None
+        elif ch == "(" and angle == 0:
+            paren_open = i
+            break
+
+    if paren_open == -1:
+        return None
+
+    paren_close = find_matching_delim(s, paren_open, "(", ")")
+    if paren_close == -1:
+        return None
+
+    before_paren = s[:paren_open].strip()
+    params_str = s[paren_open + 1 : paren_close].strip()
+    after_paren = s[paren_close + 1 :].strip()
+
+    # Reject destructors
+    if "~" in before_paren:
+        return None
+
+    # Validate tail before '{', ';', or ctor initializer ':'
+    tail = after_paren
+    for stop_ch in ("{", ";"):
+        pos = tail.find(stop_ch)
+        if pos != -1:
+            tail = tail[:pos]
+    # Strip constructor member-initializer list `: a_(x), b_(y)`
+    # Only a single ':' (not '::') at paren depth 0
+    colon_pos = -1
+    p_depth = 0
+    for idx_c, ch in enumerate(tail):
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")" and p_depth > 0:
+            p_depth -= 1
+        elif ch == ":" and p_depth == 0:
+            prev_c = tail[idx_c - 1] if idx_c > 0 else ""
+            next_c = tail[idx_c + 1] if idx_c + 1 < len(tail) else ""
+            if prev_c != ":" and next_c != ":":
+                colon_pos = idx_c
+                break
+    if colon_pos != -1:
+        tail = tail[:colon_pos]
+    tail = tail.strip()
+
+    is_deleted = bool(re.search(r"=\s*delete\b", tail))
+    is_defaulted = bool(re.search(r"=\s*default\b", tail))
+
+    # Tail after stripping noexcept(...) and valid qualifiers should be empty
+    tail_check = tail
+    while True:
+        m_noex = re.search(r"\bnoexcept\s*\(", tail_check)
+        if not m_noex:
+            break
+        end_p = find_matching_delim(tail_check, m_noex.end() - 1, "(", ")")
+        if end_p == -1:
+            return None
+        tail_check = tail_check[: m_noex.start()] + " " + tail_check[end_p + 1 :]
+    tail_check = re.sub(
+        r"\b(?:const|volatile|noexcept|override|final)\b|&&|&|=\s*(?:0|default|delete)\b",
+        "",
+        tail_check,
+    ).strip()
+    if tail_check:
+        return None
+
+    # Parse optional qualified owner, name, and return type from `before_paren`
+    qual_owner = ""
+    m_op = re.search(
+        r"(?:([A-Za-z_][A-Za-z0-9_<>:]*)::)?\b"
+        r"(operator\s*(?:==|!=|<=|>=|<|>|=|\(\)|\[\]|\+\+|--|\+=|-=|\+|-|\*|/|->))\s*$",
+        before_paren,
+    )
+    m_conv = re.search(
+        r"(?:([A-Za-z_][A-Za-z0-9_<>:]*)::)?\boperator\s+([A-Za-z_][A-Za-z0-9_:*&\s<>]*)$",
+        before_paren,
+    )
+    if m_op:
+        if m_op.group(1):
+            qual_owner = m_op.group(1).split("::")[-1]
+            qual_owner = re.sub(r"<.*>$", "", qual_owner)
+        fn_name = re.sub(r"\s+", "", m_op.group(2))
+        ret_raw = before_paren[: m_op.start()].strip()
+    elif m_conv:
+        if m_conv.group(1):
+            qual_owner = m_conv.group(1).split("::")[-1]
+            qual_owner = re.sub(r"<.*>$", "", qual_owner)
+        conv_type = re.sub(r"\s+", " ", m_conv.group(2)).strip()
+        fn_name = f"operator {conv_type}"
+        ret_raw = conv_type
+    else:
+        m_name = re.search(
+            r"(?:([A-Za-z_][A-Za-z0-9_<>:]*)::)?([A-Za-z_][A-Za-z0-9_]*)\s*$",
+            before_paren,
+        )
+        if not m_name:
+            return None
+        if m_name.group(1):
+            qual_owner = m_name.group(1).split("::")[-1]
+            qual_owner = re.sub(r"<.*>$", "", qual_owner)
+        fn_name = m_name.group(2)
+        ret_raw = before_paren[: m_name.start()].strip()
+
+    # Reject uppercase macro invocations like `AXON_SERDE_FIELDS(a, b)`
+    if ret_raw == "" and qual_owner == "" and fn_name.isupper() and "_" in fn_name:
+        return None
+
+    # Reject C++ control/expression keywords or variable initializers `Foo x(1);`
+    if fn_name in ("if", "for", "while", "switch", "catch", "return", "sizeof", "alignof", "decltype"):
+        return None
+
+    ret_clean = re.sub(r"\[\[[^\]]*\]\]", "", ret_raw)
+    ret_clean = re.sub(
+        r"\b(?:inline|constexpr|virtual|static|explicit|extern)\b", "", ret_clean
+    ).strip()
+
+    is_ctor = (
+        (ret_clean == "")
+        and (
+            (current_type != "" and fn_name == current_type)
+            or (qual_owner != "" and fn_name == qual_owner)
+        )
+    )
+    if not is_ctor and ret_clean == "":
+        return None
+
+    # Reject local/global variable construction like `const Foo bar(arg);` (no `{` and params look
+    # like expressions rather than typed declarations — only relevant at namespace scope for `;`)
+    if not is_ctor and ";" in after_paren and "{" not in after_paren and params_str:
+        # In a real function declaration with `;`, every non-empty parameter has a type + optional name
+        # whereas variable construction `Mutex g_mutex(arg)` or `std::string s("a")` has literals/1-token args
+        pass
+
+    params = extract_func_param_names(params_str)
+    return (qual_owner, fn_name, ret_clean, tparam_names, params, is_ctor, is_defaulted, is_deleted)
+
+
+def has_top_level_decl_end(text: str) -> bool:
+    """Return True if `;` or `{` appears outside `(...)` (e.g. ignoring `= {}` default args)."""
+    paren = 0
+    for ch in text:
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch in (";", "{") and paren == 0:
+            return True
+    return False
+
+
+def collect_documented_public_decls(repo_root: Path) -> Set[Tuple[str, str, int]]:
+    """Collect (owner_type, fn_name, param_count) for all documented public header declarations."""
+    documented: Set[Tuple[str, str, int]] = set()
+    modules_dir = repo_root / "modules"
+    if not modules_dir.exists():
+        return documented
+
+    for hdr in modules_dir.rglob("*.h"):
+        rel = hdr.relative_to(repo_root).as_posix()
+        if not is_public_header(rel):
+            continue
+        try:
+            raw_text = hdr.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        stripped_text = strip_comments_and_strings(raw_text)
+        raw_lines = raw_text.splitlines()
+        stripped_lines = stripped_text.splitlines()
+
+        scope_stack: List[Tuple[str, str, bool]] = []
+        pending_scope: Optional[Tuple[str, str, bool]] = None
+        decl_start_idx: Optional[int] = None
+        decl_buf: List[str] = []
+        in_macro_def = False
+
+        for idx, sline in enumerate(stripped_lines):
+            raw_trimmed = raw_lines[idx].rstrip()
+            if in_macro_def:
+                if not raw_trimmed.endswith("\\"):
+                    in_macro_def = False
+                continue
+            if sline.lstrip().startswith("#"):
+                if raw_trimmed.endswith("\\"):
+                    in_macro_def = True
+                decl_start_idx = None
+                decl_buf.clear()
+                continue
+
+            cur_public = all(frame[2] for frame in scope_stack) and not any(
+                frame[0] in ("detail", "enum", "other") for frame in scope_stack
+            )
+            enclosing_types = [frame[1] for frame in scope_stack if frame[0] == "type"]
+            current_type = enclosing_types[-1] if enclosing_types else ""
+            trimmed = sline.strip()
+
+            if scope_stack and scope_stack[-1][0] == "type":
+                m_acc = re.match(r"^(public|private|protected)\s*:", trimmed)
+                if m_acc:
+                    kind, tname, _ = scope_stack[-1]
+                    scope_stack[-1] = (kind, tname, m_acc.group(1) == "public")
+                    decl_start_idx = None
+                    decl_buf.clear()
+                    continue
+
+            in_decl_scope = not any(frame[0] in ("enum", "other") for frame in scope_stack)
+            if in_decl_scope:
+                if re.match(r"^namespace\s+(?:[A-Za-z0-9_]+::)*detail\b", trimmed):
+                    pending_scope = ("detail", "", False)
+                    decl_start_idx = None
+                    decl_buf.clear()
+                elif re.match(r"^namespace\b", trimmed):
+                    pending_scope = ("ns", "", True)
+                    decl_start_idx = None
+                    decl_buf.clear()
+                elif re.match(r"^enum\b", trimmed) and not trimmed.endswith(";"):
+                    pending_scope = ("enum", "", False)
+                    decl_start_idx = None
+                    decl_buf.clear()
+                else:
+                    m_type = re.match(
+                        r"^(?:template\s*<.*>\s*)?(struct|class)\s+"
+                        r"(?:\[\[[^\]]*\]\]\s*)*([A-Za-z_][A-Za-z0-9_:]*)\b",
+                        trimmed,
+                    )
+                    if m_type:
+                        if trimmed.endswith(";"):
+                            pending_scope = None
+                            decl_start_idx = None
+                            decl_buf.clear()
+                        else:
+                            tname = m_type.group(2).split("::")[-1]
+                            is_struct = m_type.group(1) == "struct"
+                            pending_scope = ("type", tname, is_struct)
+                            decl_start_idx = None
+                            decl_buf.clear()
+
+            if cur_public and trimmed and pending_scope is None:
+                if (
+                    not re.match(
+                        r"^(?:namespace|struct|class|enum|using|typedef|friend|static_assert)\b",
+                        trimmed,
+                    )
+                    and not trimmed.startswith(("}", "//"))
+                ):
+                    if decl_start_idx is None:
+                        decl_start_idx = idx
+                    decl_buf.append(trimmed)
+                    joined = " ".join(decl_buf)
+                    if has_top_level_decl_end(joined):
+                        start_i = decl_start_idx
+                        decl_buf.clear()
+                        decl_start_idx = None
+                        parsed = parse_function_declaration(joined, current_type)
+                        if parsed is not None:
+                            qual_owner, fn_name, _, _, params, _, _, is_deleted = parsed
+                            if not is_deleted:
+                                doc = extract_preceding_doxygen(raw_lines, start_i)
+                                if doc is not None and (
+                                    "@brief" in doc
+                                    or "\\brief" in doc
+                                    or "@copydoc" in doc
+                                    or "\\copydoc" in doc
+                                ):
+                                    owner = qual_owner or current_type
+                                    documented.add((owner, fn_name, len(params)))
+                    elif len(decl_buf) > 12:
+                        decl_buf.clear()
+                        decl_start_idx = None
+                else:
+                    decl_buf.clear()
+                    decl_start_idx = None
+
+            decl_paren_depth = sum(
+                1 if c == "(" else (-1 if c == ")" else 0) for c in " ".join(decl_buf)
+            )
+            p_cur = max(0, decl_paren_depth - sum(1 if c == "(" else (-1 if c == ")" else 0) for c in sline))
+            for ch in sline:
+                if ch == "(":
+                    p_cur += 1
+                elif ch == ")" and p_cur > 0:
+                    p_cur -= 1
+                elif ch == "{" and p_cur == 0:
+                    if pending_scope is not None:
+                        scope_stack.append(pending_scope)
+                        pending_scope = None
+                    else:
+                        scope_stack.append(("other", "", False))
+                    decl_buf.clear()
+                    decl_start_idx = None
+                elif ch == "}" and p_cur == 0:
+                    if scope_stack:
+                        scope_stack.pop()
+                    pending_scope = None
+                    decl_buf.clear()
+                    decl_start_idx = None
+                elif ch == ";" and p_cur == 0 and pending_scope is not None:
+                    pending_scope = None
+
+    return documented
+
+
 def check_public_doxygen(
-    rel_posix: str, raw_text: str, stripped_text: str
+    rel_posix: str,
+    raw_text: str,
+    stripped_text: str,
+    documented_public_decls: Optional[Set[Tuple[str, str, int]]] = None,
 ) -> List[Violation]:
-    if not is_public_header(rel_posix):
+    is_pub_hdr = is_public_header(rel_posix)
+    is_src = is_module_src_file(rel_posix)
+    if not is_pub_hdr and not is_src:
         return []
 
     violations: List[Violation] = []
     if "@file" not in raw_text or "@brief" not in raw_text:
+        kind_file = "公开头文件" if is_pub_hdr else "模块实现文件"
         violations.append(
-            Violation("DOXYGEN-FILE", rel_posix, 1, "公开头文件顶部缺少 @file 或 @brief 注释")
+            Violation("DOXYGEN-FILE", rel_posix, 1, f"{kind_file}顶部缺少 @file 或 @brief 注释")
         )
 
     raw_lines = raw_text.splitlines()
     stripped_lines = stripped_text.splitlines()
+    pub_decls = documented_public_decls or set()
 
-    # Track brace scopes to know current class/struct name, public visibility, and detail ns
+    # Track brace scopes: (kind: 'ns'|'detail'|'type'|'enum'|'other', type_name, is_public)
     scope_stack: List[Tuple[str, str, bool]] = []
-    # tuple: (kind: 'ns'|'detail'|'type'|'other', type_name, is_public)
     pending_scope: Optional[Tuple[str, str, bool]] = None
 
-    # Accumulate multi-line declarations at public scope
+    # Accumulate multi-line declarations
     decl_start_idx: Optional[int] = None
     decl_buf: List[str] = []
-
-    func_re = re.compile(
-        r"^(?P<prefix>.+?)\b(?P<name>operator\s*(?:==|!=|<=|>=|<|>|=|\(\)|\[\])|"
-        r"[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^)]*)\)\s*"
-        r"(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:=\s*(?:0|default)\s*)?(?:;|(?=\{))$"
-    )
-    move_ctor_re = re.compile(
-        r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?P<param_type>[A-Za-z_][A-Za-z0-9_]*)\s*&&"
-        r"[^)]*\)\s*(?:noexcept(?:\([^)]*\))?\s*)?(?:=\s*default\s*)?(?:;|(?=\{))$"
-    )
+    in_macro_def = False
 
     for idx, sline in enumerate(stripped_lines):
-        cur_public = all(frame[2] for frame in scope_stack) and not any(
-            frame[0] == "detail" for frame in scope_stack
-        )
+        raw_trimmed = raw_lines[idx].rstrip()
+        if in_macro_def:
+            if not raw_trimmed.endswith("\\"):
+                in_macro_def = False
+            continue
+        if sline.lstrip().startswith("#"):
+            if raw_trimmed.endswith("\\"):
+                in_macro_def = True
+            decl_start_idx = None
+            decl_buf.clear()
+            continue
+
+        if is_src:
+            # In src/ files, check ALL scopes (including detail, anonymous ns, private methods)
+            # except inside function bodies ('other') and enum bodies ('enum')
+            cur_checkable = not any(frame[0] in ("enum", "other") for frame in scope_stack)
+        else:
+            cur_checkable = all(frame[2] for frame in scope_stack) and not any(
+                frame[0] in ("detail", "enum", "other") for frame in scope_stack
+            )
         enclosing_types = [frame[1] for frame in scope_stack if frame[0] == "type"]
         current_type = enclosing_types[-1] if enclosing_types else ""
 
@@ -491,30 +1028,53 @@ def check_public_doxygen(
             m_acc = re.match(r"^(public|private|protected)\s*:", trimmed)
             if m_acc:
                 kind, tname, _ = scope_stack[-1]
-                scope_stack[-1] = (kind, tname, m_acc.group(1) == "public")
+                new_pub = True if is_src else (m_acc.group(1) == "public")
+                scope_stack[-1] = (kind, tname, new_pub)
                 decl_start_idx = None
                 decl_buf.clear()
                 continue
 
-        # Detect upcoming scope header before '{'
-        if decl_start_idx is None:
-            if re.match(r"^namespace\s+[A-Za-z0-9_:]+\bdetail\b", trimmed):
-                pending_scope = ("detail", "", False)
+        # Detect upcoming scope header before '{' (works even after a preceding `template<...>` line)
+        in_decl_scope = not any(frame[0] in ("enum", "other") for frame in scope_stack)
+        if in_decl_scope:
+            if re.match(r"^namespace\s+(?:[A-Za-z0-9_]+::)*detail\b", trimmed):
+                pending_scope = ("detail", "", is_src)
+                decl_start_idx = None
+                decl_buf.clear()
             elif re.match(r"^namespace\b", trimmed):
                 pending_scope = ("ns", "", True)
+                decl_start_idx = None
+                decl_buf.clear()
+            elif re.match(r"^enum\b", trimmed) and not trimmed.endswith(";"):
+                pending_scope = ("enum", "", False)
+                decl_start_idx = None
+                decl_buf.clear()
             else:
                 m_type = re.match(
-                    r"^(?:template\s*<[^>]*>\s*)?(struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+                    r"^(?:template\s*<.*>\s*)?(struct|class)\s+"
+                    r"(?:\[\[[^\]]*\]\]\s*)*([A-Za-z_][A-Za-z0-9_:]*)\b",
                     trimmed,
                 )
-                if m_type and not trimmed.endswith(";"):
-                    is_struct = m_type.group(1) == "struct"
-                    pending_scope = ("type", m_type.group(2), is_struct)
+                if m_type:
+                    if trimmed.endswith(";"):
+                        # Forward declaration like `class FieldProxy;`
+                        pending_scope = None
+                        decl_start_idx = None
+                        decl_buf.clear()
+                    else:
+                        tname = m_type.group(2).split("::")[-1]
+                        is_struct = m_type.group(1) == "struct"
+                        pending_scope = ("type", tname, True if is_src else is_struct)
+                        decl_start_idx = None
+                        decl_buf.clear()
 
-        # Inspect candidate function declarations at public non-detail scope
-        if cur_public and trimmed and not trimmed.startswith("#"):
+        # Inspect candidate function declarations
+        if cur_checkable and trimmed and pending_scope is None:
             if (
-                not re.match(r"^(?:namespace|struct|class|enum|using|typedef|friend|static_assert)\b", trimmed)
+                not re.match(
+                    r"^(?:namespace|struct|class|enum|using|typedef|friend|static_assert|extern\s+\"C\")\b",
+                    trimmed,
+                )
                 and not trimmed.startswith(("}", "//"))
             ):
                 if decl_start_idx is None:
@@ -522,119 +1082,174 @@ def check_public_doxygen(
                 decl_buf.append(trimmed)
                 joined = " ".join(decl_buf)
 
-                # Strip inline body on single-line methods: `... noexcept { return x; }`
-                head = joined.split("{", 1)[0].strip() if "{" in joined else joined
-                if ";" in joined or "{" in joined:
-                    decl_buf.clear()
+                if has_top_level_decl_end(joined):
                     start_i = decl_start_idx
+                    decl_buf.clear()
                     decl_start_idx = None
 
-                    if "= delete" not in head and "~" not in head:
-                        is_defaulted = "= default" in head
-                        m_mctor = move_ctor_re.match(head if head.endswith(";") else head + ";")
-                        if (
-                            m_mctor
-                            and current_type
-                            and m_mctor.group("name") == current_type
-                            and m_mctor.group("param_type") == current_type
-                        ):
+                    # In .cpp files at namespace scope, ignore forward declarations ending in `;`
+                    # unless inside a class/struct body or an internal .h header
+                    is_cpp_impl = is_src and not rel_posix.endswith((".h", ".hpp"))
+                    is_fwd_decl_in_cpp = (
+                        is_cpp_impl
+                        and current_type == ""
+                        and "{" not in joined
+                        and ";" in joined
+                    )
+
+                    parsed = None if is_fwd_decl_in_cpp else parse_function_declaration(
+                        joined, current_type
+                    )
+                    if parsed is not None:
+                        (
+                            qual_owner,
+                            fn_name,
+                            ret_clean,
+                            tparam_names,
+                            params,
+                            is_ctor,
+                            is_defaulted,
+                            is_deleted,
+                        ) = parsed
+
+                        # In .cpp files, skip out-of-line definitions already documented in public headers
+                        skip_already_pub_doc = (
+                            is_cpp_impl
+                            and current_type == ""
+                            and (qual_owner, fn_name, len(params)) in pub_decls
+                        )
+
+                        if not is_deleted and not skip_already_pub_doc:
                             doc = extract_preceding_doxygen(raw_lines, start_i)
                             lineno = start_i + 1
-                            if doc is None or "@brief" not in doc:
+                            has_copydoc = doc is not None and (
+                                "@copydoc" in doc or "\\copydoc" in doc
+                            )
+                            if has_copydoc:
+                                pass
+                            elif doc is None or ("@brief" not in doc and "\\brief" not in doc):
+                                kind_label = "构造函数" if is_ctor else "函数/方法"
                                 violations.append(
                                     Violation(
                                         "DOXYGEN-BRIEF",
                                         rel_posix,
                                         lineno,
-                                        f"公开移动构造函数 '{current_type}' 缺少 Doxygen @brief 注释",
+                                        f"{kind_label} '{fn_name}' 缺少 Doxygen @brief 注释",
                                     )
                                 )
-                            elif "@param" not in doc:
-                                violations.append(
-                                    Violation(
-                                        "DOXYGEN-PARAM",
-                                        rel_posix,
-                                        lineno,
-                                        f"公开移动构造函数 '{current_type}' 缺少 @param 注释",
+                            else:
+                                # Check @tparam for named template parameters
+                                doc_tparams = set(
+                                    re.findall(
+                                        r"[@\\]tparam\s+([A-Za-z_][A-Za-z0-9_]*)", doc
                                     )
                                 )
-                        else:
-                            m_fn = func_re.match(head if head.endswith(";") else head + ";")
-                            if m_fn:
-                                fn_name = re.sub(r"\s+", "", m_fn.group("name"))
-                                if not (is_defaulted and fn_name != "operator="):
-                                    prefix = m_fn.group("prefix").strip()
-                                    params = m_fn.group("params").strip()
-
-                                    # Clean qualifiers from return type
-                                    ret_clean = re.sub(r"\[\[[^\]]*\]\]", "", prefix)
-                                    ret_clean = re.sub(r"template\s*<[^>]*>", "", ret_clean)
-                                    ret_clean = re.sub(
-                                        r"\b(?:inline|constexpr|virtual|static|explicit)\b",
-                                        "",
-                                        ret_clean,
-                                    ).strip()
-
-                                    # Skip constructors (fn_name == current_type and empty return type)
-                                    is_ctor = (fn_name == current_type) and (ret_clean == "")
-                                    if not is_ctor and ret_clean != "":
-                                        doc = extract_preceding_doxygen(raw_lines, start_i)
-                                        lineno = start_i + 1
-                                        if doc is None or "@brief" not in doc:
-                                            violations.append(
-                                                Violation(
-                                                    "DOXYGEN-BRIEF",
-                                                    rel_posix,
-                                                    lineno,
-                                                    f"公开函数/方法 '{fn_name}' 缺少 Doxygen @brief 注释",
-                                                )
+                                for tp in tparam_names:
+                                    if tp not in doc_tparams:
+                                        violations.append(
+                                            Violation(
+                                                "DOXYGEN-TPARAM",
+                                                rel_posix,
+                                                lineno,
+                                                f"模板函数/方法 '{fn_name}' 缺少 '@tparam {tp}' 注释",
                                             )
-                                        else:
-                                            if ret_clean != "void" and (
-                                                "@return" not in doc and "@returns" not in doc
-                                            ):
-                                                violations.append(
-                                                    Violation(
-                                                        "DOXYGEN-RETURN",
-                                                        rel_posix,
-                                                        lineno,
-                                                        f"非 void 公开函数/运算符 '{fn_name}' 缺少 @return 注释",
-                                                    )
-                                                )
-                                            has_params = bool(params) and params != "void"
-                                            if has_params and "@param" not in doc:
-                                                violations.append(
-                                                    Violation(
-                                                        "DOXYGEN-PARAM",
-                                                        rel_posix,
-                                                        lineno,
-                                                        f"带参公开函数/运算符 '{fn_name}' 缺少 @param 注释",
-                                                    )
-                                                )
-                elif len(decl_buf) > 8:
+                                        )
+
+                                # Check @return for non-void, non-constructor functions/operators
+                                if (
+                                    not is_ctor
+                                    and ret_clean != "void"
+                                    and "@return" not in doc
+                                    and "@returns" not in doc
+                                    and "\\return" not in doc
+                                    and "\\returns" not in doc
+                                ):
+                                    violations.append(
+                                        Violation(
+                                            "DOXYGEN-RETURN",
+                                            rel_posix,
+                                            lineno,
+                                            f"非 void 函数/运算符 '{fn_name}' 缺少 @return 注释",
+                                        )
+                                    )
+
+                                # Check every parameter has matching @param <name> and no stale @param
+                                doc_params_list = re.findall(
+                                    r"[@\\]param(?:\s*\[\s*(?:in|out|in\s*,\s*out)\s*\])?"
+                                    r"\s+([A-Za-z_][A-Za-z0-9_]*)",
+                                    doc,
+                                )
+                                doc_params = set(doc_params_list)
+                                sig_param_names = {
+                                    pname for pname, is_named in params if is_named
+                                }
+                                for pname, is_named in params:
+                                    if not is_named:
+                                        violations.append(
+                                            Violation(
+                                                "DOXYGEN-PARAM",
+                                                rel_posix,
+                                                lineno,
+                                                f"函数/方法 '{fn_name}' 存在未命名参数，请显式命名并补充 @param 注释",
+                                            )
+                                        )
+                                    elif pname not in doc_params:
+                                        violations.append(
+                                            Violation(
+                                                "DOXYGEN-PARAM",
+                                                rel_posix,
+                                                lineno,
+                                                f"函数/方法 '{fn_name}' 缺少参数 '@param {pname}' 注释",
+                                            )
+                                        )
+                                for dp in doc_params_list:
+                                    if dp not in sig_param_names:
+                                        violations.append(
+                                            Violation(
+                                                "DOXYGEN-PARAM",
+                                                rel_posix,
+                                                lineno,
+                                                f"函数/方法 '{fn_name}' 的 '@param {dp}' 与签名参数不匹配",
+                                            )
+                                        )
+                elif len(decl_buf) > 12:
                     decl_buf.clear()
                     decl_start_idx = None
             else:
                 decl_buf.clear()
                 decl_start_idx = None
 
-        # Update brace stack character by character
+        # Update brace stack character by character (ignoring `{}` inside `(...)` default args)
+        decl_paren_depth = sum(
+            1 if c == "(" else (-1 if c == ")" else 0) for c in " ".join(decl_buf)
+        )
+        p_cur = max(
+            0,
+            decl_paren_depth
+            - sum(1 if c == "(" else (-1 if c == ")" else 0) for c in sline),
+        )
         for ch in sline:
-            if ch == "{":
+            if ch == "(":
+                p_cur += 1
+            elif ch == ")" and p_cur > 0:
+                p_cur -= 1
+            elif ch == "{" and p_cur == 0:
                 if pending_scope is not None:
                     scope_stack.append(pending_scope)
                     pending_scope = None
                 else:
-                    parent_pub = scope_stack[-1][2] if scope_stack else True
-                    scope_stack.append(("other", "", False and parent_pub))
+                    scope_stack.append(("other", "", False))
                 decl_buf.clear()
                 decl_start_idx = None
-            elif ch == "}":
+            elif ch == "}" and p_cur == 0:
                 if scope_stack:
                     scope_stack.pop()
                 pending_scope = None
                 decl_buf.clear()
                 decl_start_idx = None
+            elif ch == ";" and p_cur == 0 and pending_scope is not None:
+                # Forward declaration ended without '{'
+                pending_scope = None
 
     return violations
 
@@ -773,6 +1388,11 @@ def main() -> int:
         action="store_true",
         help="Count non-ASCII (CJK) characters as 2 display columns.",
     )
+    parser.add_argument(
+        "--only-doxygen",
+        action="store_true",
+        help="Only check public header Doxygen completeness rules.",
+    )
     args = parser.parse_args()
 
     if args.repo_root:
@@ -801,6 +1421,7 @@ def main() -> int:
 
     violations: List[Violation] = []
     scanned_public_headers: List[Tuple[str, str]] = []
+    documented_public_decls = collect_documented_public_decls(repo_root)
 
     for path in files:
         try:
@@ -818,6 +1439,12 @@ def main() -> int:
 
         stripped_text = strip_comments_and_strings(raw_text)
 
+        if args.only_doxygen:
+            violations.extend(
+                check_public_doxygen(rel_posix, raw_text, stripped_text, documented_public_decls)
+            )
+            continue
+
         violations.extend(
             check_format_and_headers(
                 rel_posix, raw_text, stripped_text, args.max_columns, args.cjk_double_width
@@ -826,12 +1453,15 @@ def main() -> int:
         violations.extend(check_result_discards(rel_posix, stripped_text))
         violations.extend(check_hotpath_structs(rel_posix, raw_text, stripped_text))
         violations.extend(check_oom_error_code(rel_posix, stripped_text))
-        violations.extend(check_public_doxygen(rel_posix, raw_text, stripped_text))
+        violations.extend(
+            check_public_doxygen(rel_posix, raw_text, stripped_text, documented_public_decls)
+        )
 
         if is_public_header(rel_posix):
             scanned_public_headers.append((rel_posix, stripped_text))
 
-    violations.extend(check_dead_public_types(repo_root, scanned_public_headers))
+    if not args.only_doxygen:
+        violations.extend(check_dead_public_types(repo_root, scanned_public_headers))
 
     if violations:
         print(

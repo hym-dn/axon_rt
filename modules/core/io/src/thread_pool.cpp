@@ -1,3 +1,8 @@
+/**
+ * @file thread_pool.cpp
+ * @brief 实现支持优先级调度与队列背压控制的确定性线程池 `ThreadPool`。
+ */
+
 #include <axon/io/thread_pool.h>
 
 #include <algorithm>
@@ -11,13 +16,22 @@ namespace {
 
 thread_local const ThreadPool* g_current_thread_pool = nullptr;
 
+/**
+ * @brief 维护当前线程所属 `ThreadPool` 实例指针的 RAII 作用域守卫。
+ */
 struct CurrentPoolGuard {
-    const ThreadPool* prev{nullptr};
+    const ThreadPool* prev{nullptr};  ///< 进入当前作用域前保存的上一个线程池指针
 
+    /**
+     * @brief 将当前线程的线程池指针切换为指定 `ThreadPool` 实例。
+     *
+     * @param self 当前正在运行的工作线程池对象指针。
+     */
     explicit CurrentPoolGuard(const ThreadPool* self) noexcept : prev(g_current_thread_pool) {
         g_current_thread_pool = self;
     }
 
+    /// @brief 析构时恢复当前线程此前保存的线程池指针。
     ~CurrentPoolGuard() noexcept { g_current_thread_pool = prev; }
 };
 
@@ -225,6 +239,9 @@ bool ThreadPool::IsRunning() const noexcept {
     return running_ && !stop_requested_;
 }
 
+/**
+ * @brief 线程池工作线程主循环，按优先级顺序取出待执行任务并在锁外安全调用。
+ */
 void ThreadPool::WorkerLoop() noexcept {
     CurrentPoolGuard pool_guard(this);
 

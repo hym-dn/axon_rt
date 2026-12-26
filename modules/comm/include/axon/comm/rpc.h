@@ -70,13 +70,25 @@ public:
                std::function<axon::core::Result<void>(axon::core::ErrorCode)> direct_reply_err,
                std::uint64_t peer_client_id = 0U) noexcept;
 
-    /// @brief 获取请求帧头元数据。
+    /**
+     * @brief 获取请求帧头元数据。
+     *
+     * @return 入站请求的 `FrameHeader` 只读引用。
+     */
     [[nodiscard]] const FrameHeader& RequestHeader() const noexcept { return header_; }
 
-    /// @brief 获取纯业务请求载荷只读视图。
+    /**
+     * @brief 获取纯业务请求载荷只读视图。
+     *
+     * @return 剥离内部路由头后的请求载荷 `ConstByteSpan`。
+     */
     [[nodiscard]] axon::core::ConstByteSpan RequestPayload() const noexcept { return payload_; }
 
-    /// @brief 获取发起本次请求的远端客户端跨进程唯一 ID（0 表示未提供）。
+    /**
+     * @brief 获取发起本次请求的远端客户端跨进程唯一 ID（0 表示未提供）。
+     *
+     * @return 64 位无符号远端客户端唯一标识。
+     */
     [[nodiscard]] std::uint64_t PeerClientId() const noexcept { return peer_client_id_; }
 
     /**
@@ -126,7 +138,11 @@ public:
      */
     [[nodiscard]] axon::core::Result<void> ReplyError(axon::core::ErrorCode error) noexcept;
 
-    /// @brief 查询本次请求是否已发送过响应。
+    /**
+     * @brief 查询本次请求是否已发送过响应。
+     *
+     * @return 已成功发送正常或错误响应返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool HasReplied() const noexcept { return replied_; }
 
 private:
@@ -162,10 +178,19 @@ public:
     /// @brief 构造空 RPC 服务端。
     RpcServer() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源 RPC 服务端所有权。
+     *
+     * @param other 待转移所有权的源 `RpcServer` 对象。
+     */
     RpcServer(RpcServer&& other) noexcept;
 
-    /// @brief 移动赋值运算符。
+    /**
+     * @brief 移动赋值运算符，先停止当前服务端再接管源对象。
+     *
+     * @param other 待转移所有权的源 `RpcServer` 对象。
+     * @return 当前对象自身引用。
+     */
     RpcServer& operator=(RpcServer&& other) noexcept;
 
     /// @brief 析构函数，自动调用 `Stop()` 注销全部方法。
@@ -193,13 +218,25 @@ public:
     /// @brief 停止服务端并注销全部已注册方法（幂等）。
     void Stop() noexcept;
 
-    /// @brief 获取绑定的服务名称。
+    /**
+     * @brief 获取绑定的服务名称。
+     *
+     * @return 绑定的服务名只读视图；空服务端返回空视图。
+     */
     [[nodiscard]] std::string_view ServiceName() const noexcept;
 
-    /// @brief 获取当前端点状态。
+    /**
+     * @brief 获取当前端点状态。
+     *
+     * @return 当前 `EndpointState` 枚举值（`kReady`/`kDegraded`/`kStopped`）。
+     */
     [[nodiscard]] EndpointState State() const noexcept;
 
-    /// @brief 查询服务端是否就绪。
+    /**
+     * @brief 查询服务端是否就绪。
+     *
+     * @return 状态为 `EndpointState::kReady` 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
 private:
@@ -228,10 +265,19 @@ public:
     /// @brief 构造空 RPC 客户端。
     RpcClient() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源 RPC 客户端所有权。
+     *
+     * @param other 待转移所有权的源 `RpcClient` 对象。
+     */
     RpcClient(RpcClient&& other) noexcept;
 
-    /// @brief 移动赋值运算符。
+    /**
+     * @brief 移动赋值运算符，先停止当前客户端再接管源对象。
+     *
+     * @param other 待转移所有权的源 `RpcClient` 对象。
+     * @return 当前对象自身引用。
+     */
     RpcClient& operator=(RpcClient&& other) noexcept;
 
     /// @brief 析构函数，自动调用 `Stop()` 取消在途请求并退订响应通道。
@@ -456,13 +502,25 @@ public:
      */
     void Stop() noexcept;
 
-    /// @brief 获取当前端点状态。
+    /**
+     * @brief 获取当前端点状态。
+     *
+     * @return 当前 `EndpointState` 枚举值（`kReady`/`kDegraded`/`kStopped`）。
+     */
     [[nodiscard]] EndpointState State() const noexcept;
 
-    /// @brief 查询客户端是否就绪。
+    /**
+     * @brief 查询客户端是否就绪。
+     *
+     * @return 状态为 `EndpointState::kReady` 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
-    /// @brief 获取客户端 QoS 策略。
+    /**
+     * @brief 获取客户端 QoS 策略。
+     *
+     * @return 当前生效的 `QosPolicy` 只读引用。
+     */
     [[nodiscard]] const QosPolicy& Qos() const noexcept;
 
     /// @brief 记录一次序列化错误计数。

@@ -68,6 +68,12 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 
 /**
  * @brief 将字符串视图安全拷贝追加到定长缓冲区（先判 `pos > cap` 再判余量，杜绝溢出与下溢）。
+ *
+ * @param buf 目标字符缓冲区首地址。
+ * @param cap 目标缓冲区总字节容量。
+ * @param pos 当前写入游标（成功后自动推进）。
+ * @param sv 待追加的只读字符串视图。
+ * @return 缓冲区空间足够并追加成功返回 `true`，空间不足返回 `false`。
  */
 [[nodiscard]] inline bool AppendView(char* buf, std::size_t cap, std::size_t& pos,
                                      std::string_view sv) noexcept {
@@ -108,6 +114,13 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 
 /**
  * @brief 通用子主题拼装辅助：`soa/<service>/<instance>/v<major>/<kind>/<name>`。
+ *
+ * @param id 具体服务实例身份四元组。
+ * @param kind_seg 主题类别段（如 `"ow"`、`"evt"`、`"fld"`）。
+ * @param symbol_name 方法、事件或字段符号名。
+ * @param max_symbol_len 允许的最大符号字节长度。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的子主题只读视图；入参非法或缓冲不足返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatServiceSubTopic(const ServiceInstanceId& id,
                                                             std::string_view kind_seg,
@@ -134,6 +147,11 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 /**
  * @brief 格式化单向（OneWay）Method 底层 Pub/Sub 主题：
  *        `soa/<service>/<instance>/v<major>/ow/<method>`。
+ *
+ * @param id 具体服务实例身份四元组。
+ * @param method_name 单向方法名（`1..64B`，禁止 `__` 前缀）。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的主题视图；入参非法返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatOneWayTopic(const ServiceInstanceId& id,
                                                         std::string_view method_name,
@@ -143,6 +161,11 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 
 /**
  * @brief 格式化 Event 底层 Pub/Sub 主题：`soa/<service>/<instance>/v<major>/evt/<event>`。
+ *
+ * @param id 具体服务实例身份四元组。
+ * @param event_name 事件名（`1..64B`，禁止 `__` 前缀）。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的主题视图；入参非法返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatEventTopic(const ServiceInstanceId& id,
                                                        std::string_view event_name,
@@ -153,6 +176,11 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 /**
  * @brief 格式化 Field Notifier 底层 Pub/Sub 主题：
  *        `soa/<service>/<instance>/v<major>/fld/<field>`。
+ *
+ * @param id 具体服务实例身份四元组。
+ * @param field_name 字段名（`1..58B`，禁止 `__` 前缀）。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的主题视图；入参非法返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatFieldNotifierTopic(const ServiceInstanceId& id,
                                                                std::string_view field_name,
@@ -162,6 +190,10 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 
 /**
  * @brief 格式化 Field Getter 内部 RPC 方法名：`__get_<field>`（总长严格 `<= 64B`）。
+ *
+ * @param field_name 字段名（`1..58B`，禁止 `__` 前缀）。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的内部 Getter 方法名视图；字段名非法返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatFieldGetterMethod(std::string_view field_name,
                                                               RouteStackBuf& buf) noexcept {
@@ -178,6 +210,10 @@ using RouteStackBuf = std::array<char, kRouteStackBufSize>;
 
 /**
  * @brief 格式化 Field Setter 内部 RPC 方法名：`__set_<field>`（总长严格 `<= 64B`）。
+ *
+ * @param field_name 字段名（`1..58B`，禁止 `__` 前缀）。
+ * @param buf 调用方栈缓冲（返回视图指向此缓冲）。
+ * @return 成功返回格式化后的内部 Setter 方法名视图；字段名非法返回空视图。
  */
 [[nodiscard]] inline std::string_view FormatFieldSetterMethod(std::string_view field_name,
                                                               RouteStackBuf& buf) noexcept {

@@ -58,6 +58,12 @@ enum class SkeletonState : std::uint8_t {
 struct FixedSymbolName {
     std::array<char, detail::kMaxIdentifierLen> data{};
     std::uint8_t len{0U};
+
+    /**
+     * @brief 将字符串视图安全拷贝至定长符号槽（超长截断至槽位上限）。
+     *
+     * @param sv 待拷贝的符号名视图。
+     */
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -65,6 +71,12 @@ struct FixedSymbolName {
         }
         len = static_cast<std::uint8_t>(n);
     }
+
+    /**
+     * @brief 返回当前定长符号槽的只读字符串视图（零拷贝）。
+     *
+     * @return 指向内部定长缓冲的 `std::string_view`。
+     */
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -76,6 +88,12 @@ static_assert(std::is_trivially_copyable_v<FixedSymbolName>,
 struct FixedTopicName {
     std::array<char, detail::kRouteStackBufSize> data{};
     std::uint16_t len{0U};
+
+    /**
+     * @brief 将字符串视图安全拷贝至定长主题槽（超长截断至槽位上限）。
+     *
+     * @param sv 待拷贝的主题名视图。
+     */
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -83,6 +101,12 @@ struct FixedTopicName {
         }
         len = static_cast<std::uint16_t>(n);
     }
+
+    /**
+     * @brief 返回当前定长主题槽的只读字符串视图（零拷贝）。
+     *
+     * @return 指向内部定长缓冲的 `std::string_view`。
+     */
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -98,6 +122,13 @@ struct ActiveSkeletonCallbackFrame {
 thread_local ActiveSkeletonCallbackFrame* g_active_skeleton_cb = nullptr;
 thread_local ActiveSkeletonCallbackFrame* g_active_e2e_cb = nullptr;
 
+/**
+ * @brief 统计指定线程局部回调链表中属于目标 `Impl` 的在途帧深度。
+ *
+ * @param head 线程局部回调链表头指针。
+ * @param impl_ptr 目标 `ServiceSkeleton::Impl` 实例地址。
+ * @return 当前线程匹配的活跃回调帧层数。
+ */
 [[nodiscard]] std::size_t CountActiveFramesOnCurrentThread(const ActiveSkeletonCallbackFrame* head,
                                                            const void* impl_ptr) noexcept {
     std::size_t count = 0U;
@@ -109,29 +140,66 @@ thread_local ActiveSkeletonCallbackFrame* g_active_e2e_cb = nullptr;
     return count;
 }
 
+/**
+ * @brief 统计当前线程正在执行目标骨架通用业务回调的自重入深度。
+ *
+ * @param impl_ptr 目标 `ServiceSkeleton::Impl` 实例地址。
+ * @return 当前线程匹配的通用回调重入层数。
+ */
 [[nodiscard]] std::size_t CountActiveCallbacksOnCurrentThread(const void* impl_ptr) noexcept {
     return CountActiveFramesOnCurrentThread(g_active_skeleton_cb, impl_ptr);
 }
 
+/**
+ * @brief 统计当前线程正在执行目标骨架 E2E 异常回调的自重入深度。
+ *
+ * @param impl_ptr 目标 `ServiceSkeleton::Impl` 实例地址。
+ * @return 当前线程匹配的 E2E 回调重入层数。
+ */
 [[nodiscard]] std::size_t CountActiveE2ECallbacksOnCurrentThread(const void* impl_ptr) noexcept {
     return CountActiveFramesOnCurrentThread(g_active_e2e_cb, impl_ptr);
 }
 
+/**
+ * @brief 将传输后端名称归一化（将默认传输别名折叠为空字符串视图）。
+ *
+ * @param name 原始传输后端名称视图。
+ * @return 若等于默认传输名返回空视图，否则原样返回 `name`。
+ */
 [[nodiscard]] std::string_view NormalizeTransportName(std::string_view name) noexcept {
     return (name == axon::comm::CommRuntime::kDefaultTransportName) ? std::string_view{} : name;
 }
 
+/**
+ * @brief 校验业务线格式枚举值是否落入已知支持的协议范围。
+ *
+ * @param fmt 待校验的 `axon::serde::WireFormat` 枚举值。
+ * @return 枚举值合法返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidWireFormat(axon::serde::WireFormat fmt) noexcept {
     return static_cast<std::uint8_t>(fmt) <=
            static_cast<std::uint8_t>(axon::serde::WireFormat::kSomeIpTlv);
 }
 
+/**
+ * @brief 校验动态调整的周期 Offer 广播间隔是否位于合法闭区间。
+ *
+ * @param interval 待校验的心跳周期（毫秒）。
+ * @return 落入 `[kMinOfferIntervalMs, kMaxOfferIntervalMs]` 返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidOfferInterval(axon::osal::Milliseconds interval) noexcept {
     const auto ms = interval.count();
     return ms >= static_cast<std::int64_t>(detail::kMinOfferIntervalMs) &&
            ms <= static_cast<std::int64_t>(detail::kMaxOfferIntervalMs);
 }
 
+/**
+ * @brief 检查已注册符号名列表中是否已包含指定名称（用于注册去重）。
+ *
+ * @param list 已注册符号名列表只读引用。
+ * @param name 待检索的符号名视图。
+ * @return 存在同名条目返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool ContainsName(const std::vector<FixedSymbolName>& list,
                                 std::string_view name) noexcept {
     for (const auto& item : list) {
@@ -142,6 +210,12 @@ thread_local ActiveSkeletonCallbackFrame* g_active_e2e_cb = nullptr;
     return false;
 }
 
+/**
+ * @brief 从已注册符号名列表中以 swap-pop 方式移除指定名称（用于注册失败回滚）。
+ *
+ * @param list 已注册符号名列表可变引用。
+ * @param name 待移除的符号名视图。
+ */
 void EraseName(std::vector<FixedSymbolName>& list, std::string_view name) noexcept {
     for (std::size_t i = 0U; i < list.size(); ++i) {
         if (list[i].View() == name) {
@@ -187,6 +261,11 @@ struct ServiceSkeleton::Impl {
     /// @brief RAII 回调门卫：入口检查停机态并登记在途深度，析构时精确出栈并唤醒 `drain_cv`。
     class ScopedCallbackGuard : private axon::core::NonMovable {
     public:
+        /**
+         * @brief 尝试进入骨架通用回调作用域并在未停机时递增在途计数。
+         *
+         * @param impl 所属 `ServiceSkeleton::Impl` 强引用。
+         */
         explicit ScopedCallbackGuard(const std::shared_ptr<Impl>& impl) noexcept : impl_(impl) {
             if (impl_ == nullptr) {
                 return;
@@ -226,6 +305,11 @@ struct ServiceSkeleton::Impl {
             }
         }
 
+        /**
+         * @brief 查询是否成功通过门卫进入回调执行期。
+         *
+         * @return 骨架处于可回调态且已登记在途计数返回 `true`，否则返回 `false`。
+         */
         [[nodiscard]] bool Entered() const noexcept { return entered_; }
 
     private:
@@ -237,6 +321,11 @@ struct ServiceSkeleton::Impl {
     /// @brief RAII E2E 回调门卫：保证 `SetE2EErrorHandler()` 清除/替换前同步排空在途调用。
     class ScopedE2ECallbackGuard : private axon::core::NonMovable {
     public:
+        /**
+         * @brief 尝试快照当前 E2E 异常回调描述符并递增 E2E 在途计数。
+         *
+         * @param impl 所属 `ServiceSkeleton::Impl` 强引用。
+         */
         explicit ScopedE2ECallbackGuard(const std::shared_ptr<Impl>& impl) noexcept : impl_(impl) {
             if (impl_ == nullptr) {
                 return;
@@ -270,7 +359,18 @@ struct ServiceSkeleton::Impl {
             impl_->drain_cv.NotifyAll();
         }
 
+        /**
+         * @brief 查询是否成功获取有效 E2E 回调并进入作用域。
+         *
+         * @return 已登记 E2E 在途计数返回 `true`，否则返回 `false`。
+         */
         [[nodiscard]] bool Entered() const noexcept { return entered_; }
+
+        /**
+         * @brief 获取门卫入口快照的非拥有 E2E 异常回调描述符。
+         *
+         * @return 快照的 `E2EErrorCallback` 描述符。
+         */
         [[nodiscard]] E2EErrorCallback Callback() const noexcept { return cb_; }
 
     private:
@@ -283,6 +383,12 @@ struct ServiceSkeleton::Impl {
 
 namespace {
 
+/**
+ * @brief 尽力向 `ServiceDiscovery` 下线指定 Offer 句柄（停机竞态仅允许 `kUnavailable`/`kNotFound`）。
+ *
+ * @param discovery 服务发现引擎引用。
+ * @param handle 待下线的本地发布句柄。
+ */
 void StopOfferBestEffort(ServiceDiscovery& discovery, OfferHandle handle) noexcept {
     if (!handle.IsValid()) {
         return;
@@ -295,6 +401,12 @@ void StopOfferBestEffort(ServiceDiscovery& discovery, OfferHandle handle) noexce
     }
 }
 
+/**
+ * @brief 尽力从 `RpcServer` 注销指定方法名（回滚或停机竞态仅允许 `kUnavailable`/`kNotFound`）。
+ *
+ * @param server 底层 RPC 服务端句柄引用。
+ * @param method_name 待注销的 RPC 方法名视图。
+ */
 void UnregisterRpcMethodBestEffort(axon::comm::RpcServer& server,
                                    std::string_view method_name) noexcept {
     const auto res = server.UnregisterMethod(method_name);
@@ -386,11 +498,23 @@ axon::core::Result<ServiceSkeleton> ServiceSkeleton::Create(
     return axon::core::Result<ServiceSkeleton>::Ok(ServiceSkeleton(std::move(impl)));
 }
 
+/**
+ * @brief 获取当前骨架生效的序列化编解码配置（空句柄回退默认紧凑二进制配置）。
+ *
+ * @return 生效的 `axon::serde::CodecConfig` 只读引用。
+ */
 const axon::serde::CodecConfig& ServiceSkeleton::ActiveCodecConfig() const noexcept {
     static const axon::serde::CodecConfig kDefaultCodec = axon::serde::CodecConfig::CompactBinary();
     return (impl_ != nullptr) ? impl_->rpc_qos.codec : kDefaultCodec;
 }
 
+/**
+ * @brief 向客户端回传 RPC 错误码，并在应答发送失败时累计骨架诊断计数。
+ *
+ * @param weak_impl 所属 `ServiceSkeleton::Impl` 弱引用。
+ * @param ctx 当前入站 RPC 上下文引用。
+ * @param error 待回传的错误码。
+ */
 void ServiceSkeleton::ReplyErrorFor(const std::weak_ptr<Impl>& weak_impl,
                                     axon::comm::RpcContext& ctx,
                                     axon::core::ErrorCode error) noexcept {
@@ -400,22 +524,46 @@ void ServiceSkeleton::ReplyErrorFor(const std::weak_ptr<Impl>& weak_impl,
     }
 }
 
+/**
+ * @brief 原子递增所属骨架的 RPC 应答失败黑匣子诊断计数。
+ *
+ * @param weak_impl 所属 `ServiceSkeleton::Impl` 弱引用。
+ */
 void ServiceSkeleton::RecordReplyFailureFor(const std::weak_ptr<Impl>& weak_impl) noexcept {
     if (const auto impl = weak_impl.lock()) {
         impl->reply_errors.fetch_add(1U, std::memory_order_relaxed);
     }
 }
 
+/**
+ * @brief 无锁查询弱引用指向的服务骨架是否仍存活且处于已上线态。
+ *
+ * @param weak_impl 目标 `ServiceSkeleton::Impl` 弱引用。
+ * @return 骨架存活且处于已 `OfferService()` 在线态返回 `true`，否则返回 `false`。
+ */
 bool ServiceSkeleton::IsSkeletonOffered(const std::weak_ptr<Impl>& weak_impl) noexcept {
     const auto impl = weak_impl.lock();
     return impl != nullptr && impl->offered_atomic.load(std::memory_order_acquire);
 }
 
+/**
+ * @brief 无锁读取弱引用指向的服务骨架当前 `OfferService()` 分配的单调发布代次。
+ *
+ * @param weak_impl 目标 `ServiceSkeleton::Impl` 弱引用。
+ * @return 当前有效发布代次；骨架已销毁或未上线返回 `0`。
+ */
 std::uint64_t ServiceSkeleton::CurrentOfferEpoch(const std::weak_ptr<Impl>& weak_impl) noexcept {
     const auto impl = weak_impl.lock();
     return (impl != nullptr) ? impl->offer_epoch_atomic.load(std::memory_order_acquire) : 0U;
 }
 
+/**
+ * @brief 校验事件名与通信域、占位去重并创建底层 Event `Publisher`。
+ *
+ * @param event_name 事件逻辑名（`1..64B`，禁止 `__` 前缀）。
+ * @param qos 事件发布 QoS 配置（`transport_name` 与 `codec` 对齐骨架服务域）。
+ * @return 成功返回底层 `axon::comm::Publisher`；失败返回对应 `ErrorCode`。
+ */
 axon::core::Result<axon::comm::Publisher> ServiceSkeleton::CreateEventPublisherInternal(
     std::string_view event_name, const axon::comm::QosPolicy& qos) noexcept {
     if (impl_ == nullptr) {
@@ -507,6 +655,16 @@ axon::core::Result<axon::comm::Publisher> ServiceSkeleton::CreateEventPublisherI
     return pub_res;
 }
 
+/**
+ * @brief 事务性注册 Field 的 Notifier 发布器及 `__get_`/`__set_` RPC 端点（任一步失败全量回滚）。
+ *
+ * @param field_name 字段逻辑名（`1..58B`，禁止 `__` 前缀）。
+ * @param notifier_qos 字段 Notifier 主题发布 QoS 配置。
+ * @param bind_notifier 将创建好的底层 Notifier 发布器绑定到 `FieldSkeleton` 状态的回调。
+ * @param get_dispatcher 内部 `__get_<field>` 强类型派发回调。
+ * @param set_dispatcher 内部 `__set_<field>` 强类型派发回调。
+ * @return 成功返回 `Result<void>::Ok()`；失败回滚已注册资源并返回对应 `ErrorCode`。
+ */
 axon::core::Result<void> ServiceSkeleton::RegisterFieldInternal(
     std::string_view field_name, const axon::comm::QosPolicy& notifier_qos,
     FieldNotifierBindFn bind_notifier, TypedRpcDispatchFn get_dispatcher,
@@ -750,6 +908,13 @@ axon::core::Result<void> ServiceSkeleton::RegisterFieldInternal(
     return axon::core::Result<void>::Ok();
 }
 
+/**
+ * @brief 登记去重并向 `RpcServer` 注册带门卫、在线态短路与前置鉴权包装的 RPC 方法。
+ *
+ * @param method_name 方法逻辑名（`1..64B`，禁止 `__` 前缀）。
+ * @param dispatcher 强类型或原始字节派发回调。
+ * @return 成功返回 `Result<void>::Ok()`；失败回滚占位并返回对应 `ErrorCode`。
+ */
 axon::core::Result<void> ServiceSkeleton::RegisterTypedRpcInternal(
     std::string_view method_name, TypedRpcDispatchFn dispatcher) noexcept {
     if (impl_ == nullptr) {
@@ -928,6 +1093,14 @@ axon::core::Result<void> ServiceSkeleton::RegisterRawMethod(
     return RegisterTypedRpcInternal(method_name, std::move(dispatcher));
 }
 
+/**
+ * @brief 登记去重并创建单向 OneWay 方法底层订阅（含在线态门控与 E2E 异常上报包装）。
+ *
+ * @param method_name 单向方法逻辑名（`1..64B`，禁止 `__` 前缀）。
+ * @param qos 订阅 QoS 配置（通信域、线格式与派发模式统一对齐骨架）。
+ * @param dispatcher 反序列化与业务执行派发回调。
+ * @return 成功返回 `Result<void>::Ok()`；失败回滚占位并返回对应 `ErrorCode`。
+ */
 axon::core::Result<void> ServiceSkeleton::RegisterOneWayInternal(
     std::string_view method_name, const axon::comm::QosPolicy& qos,
     OneWayDispatchFn dispatcher) noexcept {

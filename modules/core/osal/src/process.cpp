@@ -1,3 +1,8 @@
+/**
+ * @file process.cpp
+ * @brief 实现跨平台进程/线程标识查询与优雅停机信号等待机制。
+ */
+
 #include <axon/osal/process.h>
 
 #include <atomic>
@@ -26,6 +31,12 @@ namespace axon::osal {
 
 namespace {
 
+/**
+ * @brief 构造 `ErrorDomain::kOsal` 域的统一错误码对象。
+ *
+ * @param code OSAL 状态码枚举值。
+ * @return 对应的 `axon::core::ErrorCode` 实例。
+ */
 [[nodiscard]] constexpr axon::core::ErrorCode MakeOsalError(axon::core::StatusCode code) noexcept {
     return axon::core::MakeError(axon::core::ErrorDomain::kOsal, code);
 }
@@ -38,6 +49,11 @@ std::atomic<bool> g_shutdown_requested{false};
 std::atomic<void*> g_shutdown_event{nullptr};
 std::atomic<bool> g_console_handler_installed{false};
 
+/**
+ * @brief 懒初始化并获取进程级手动重置停机事件句柄（线程安全）。
+ *
+ * @return 有效的 Win32 `HANDLE`；创建内核事件失败时返回 `nullptr`。
+ */
 [[nodiscard]] HANDLE EnsureShutdownEvent() noexcept {
     void* existing = g_shutdown_event.load(std::memory_order_acquire);
     if (existing != nullptr) {
@@ -63,6 +79,9 @@ std::atomic<bool> g_console_handler_installed{false};
     return created;
 }
 
+/**
+ * @brief 若停机事件句柄已初始化，则将其置为有信号状态以唤醒所有等待者。
+ */
 void SignalShutdownEvent() noexcept {
     void* ev = g_shutdown_event.load(std::memory_order_acquire);
     if (ev != nullptr) {
@@ -70,6 +89,11 @@ void SignalShutdownEvent() noexcept {
     }
 }
 
+/**
+ * @brief Windows CRT 停机信号回调，置位停机标志并触发停机事件。
+ *
+ * @param signum 收到的 POSIX/CRT 信号编号（如 `SIGINT`、`SIGTERM`）。
+ */
 void OnShutdownSignal(int signum) noexcept {
     // Windows CRT 触发信号后会复位为 SIG_DFL，重新挂载防连续信号直接强杀进程
     (void)std::signal(signum, OnShutdownSignal);
@@ -77,6 +101,12 @@ void OnShutdownSignal(int signum) noexcept {
     SignalShutdownEvent();
 }
 
+/**
+ * @brief Windows 控制台控制事件回调，拦截中断/关闭类事件并转为优雅停机请求。
+ *
+ * @param ctrl_type Win32 控制台控制事件类型编码。
+ * @return 已拦截并转为优雅停机返回 `TRUE`，其他事件返回 `FALSE` 交由默认处理。
+ */
 BOOL WINAPI OnConsoleCtrlEvent(DWORD ctrl_type) noexcept {
     switch (ctrl_type) {
         case CTRL_C_EVENT:
@@ -98,6 +128,11 @@ std::mutex g_pipe_init_mutex{};
 std::atomic<int> g_pipe_read_fd{-1};
 std::atomic<int> g_pipe_write_fd{-1};
 
+/**
+ * @brief 为指定文件描述符设置 `O_NONBLOCK` 与 `FD_CLOEXEC` 标志。
+ *
+ * @param fd 待配置文件状态与执行时关闭标志的文件描述符。
+ */
 void SetNonBlockAndCloexec(int fd) noexcept {
     const int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -109,6 +144,11 @@ void SetNonBlockAndCloexec(int fd) noexcept {
     }
 }
 
+/**
+ * @brief 向自唤醒管道写端非阻塞写入单个唤醒字节（async-signal-safe）。
+ *
+ * @param wr_fd 停机自唤醒管道的写端文件描述符；小于 0 时直接返回。
+ */
 void WriteWakeByteNonBlocking(int wr_fd) noexcept {
     if (wr_fd < 0) {
         return;
@@ -118,6 +158,11 @@ void WriteWakeByteNonBlocking(int wr_fd) noexcept {
     (void)ignored;
 }
 
+/**
+ * @brief 懒初始化用于信号唤醒的 POSIX 自管道（线程安全）。
+ *
+ * @return 管道已就绪或创建成功返回 `true`，系统调用失败返回 `false`。
+ */
 [[nodiscard]] bool EnsureShutdownPipe() noexcept {
     if (g_pipe_read_fd.load(std::memory_order_acquire) >= 0 &&
         g_pipe_write_fd.load(std::memory_order_acquire) >= 0) {
@@ -145,7 +190,12 @@ void WriteWakeByteNonBlocking(int wr_fd) noexcept {
     return true;
 }
 
-void OnShutdownSignal(int /*signum*/) noexcept {
+/**
+ * @brief POSIX/QNX 停机信号回调，以 async-signal-safe 方式置位标志并唤醒等待者。
+ *
+ * @param signum 收到的信号编号（如 `SIGINT`、`SIGTERM`，当前实现不区分具体编号）。
+ */
+void OnShutdownSignal([[maybe_unused]] int signum) noexcept {
     g_shutdown_requested.store(true, std::memory_order_release);
     const int wr_fd = g_pipe_write_fd.load(std::memory_order_acquire);
     WriteWakeByteNonBlocking(wr_fd);

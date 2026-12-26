@@ -102,7 +102,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
                   kSdFixedHeaderBytes,
               "SdPacketView 固定头字节总长与 kSdFixedHeaderBytes 不一致");
 
-/// @brief 显式检查返回值的 16 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+/**
+ * @brief 显式检查返回值的 16 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+ *
+ * @param out 目标可写字节视图。
+ * @param pos 当前写入游标（成功后递增 2 字节）。
+ * @param value 待写入的 16 位无符号整数。
+ * @return 剩余空间足够并写入成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool WriteLe16(axon::core::ByteSpan out, std::size_t& pos,
                                     std::uint16_t value) noexcept {
     const auto res = axon::core::WriteLittleEndian16(out.Subspan(pos, 2U), value);
@@ -113,7 +120,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     return true;
 }
 
-/// @brief 显式检查返回值的 32 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+/**
+ * @brief 显式检查返回值的 32 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+ *
+ * @param out 目标可写字节视图。
+ * @param pos 当前写入游标（成功后递增 4 字节）。
+ * @param value 待写入的 32 位无符号整数。
+ * @return 剩余空间足够并写入成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool WriteLe32(axon::core::ByteSpan out, std::size_t& pos,
                                     std::uint32_t value) noexcept {
     const auto res = axon::core::WriteLittleEndian32(out.Subspan(pos, 4U), value);
@@ -124,7 +138,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     return true;
 }
 
-/// @brief 显式检查返回值的 64 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+/**
+ * @brief 显式检查返回值的 64 位小端写入辅助函数（杜绝静默丢弃 `Result`）。
+ *
+ * @param out 目标可写字节视图。
+ * @param pos 当前写入游标（成功后递增 8 字节）。
+ * @param value 待写入的 64 位无符号整数。
+ * @return 剩余空间足够并写入成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool WriteLe64(axon::core::ByteSpan out, std::size_t& pos,
                                     std::uint64_t value) noexcept {
     const auto res = axon::core::WriteLittleEndian64(out.Subspan(pos, 8U), value);
@@ -135,7 +156,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     return true;
 }
 
-/// @brief 显式检查返回值的 16 位小端读取辅助函数。
+/**
+ * @brief 显式检查返回值的 16 位小端读取辅助函数。
+ *
+ * @param wire 入站只读字节流视图。
+ * @param pos 当前读取游标（成功后递增 2 字节）。
+ * @param out_value 输出解码得到的 16 位无符号整数。
+ * @return 剩余字节足够并读取成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool ReadLe16(axon::core::ConstByteSpan wire, std::size_t& pos,
                                    std::uint16_t& out_value) noexcept {
     const auto res = axon::core::ReadLittleEndian16(wire.Subspan(pos, 2U));
@@ -147,7 +175,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     return true;
 }
 
-/// @brief 显式检查返回值的 32 位小端读取辅助函数。
+/**
+ * @brief 显式检查返回值的 32 位小端读取辅助函数。
+ *
+ * @param wire 入站只读字节流视图。
+ * @param pos 当前读取游标（成功后递增 4 字节）。
+ * @param out_value 输出解码得到的 32 位无符号整数。
+ * @return 剩余字节足够并读取成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool ReadLe32(axon::core::ConstByteSpan wire, std::size_t& pos,
                                    std::uint32_t& out_value) noexcept {
     const auto res = axon::core::ReadLittleEndian32(wire.Subspan(pos, 4U));
@@ -159,7 +194,14 @@ static_assert(kSdOfferSeqWireOffset + sizeof(SdPacketView::offer_seq) +
     return true;
 }
 
-/// @brief 显式检查返回值的 64 位小端读取辅助函数。
+/**
+ * @brief 显式检查返回值的 64 位小端读取辅助函数。
+ *
+ * @param wire 入站只读字节流视图。
+ * @param pos 当前读取游标（成功后递增 8 字节）。
+ * @param out_value 输出解码得到的 64 位无符号整数。
+ * @return 剩余字节足够并读取成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] inline bool ReadLe64(axon::core::ConstByteSpan wire, std::size_t& pos,
                                    std::uint64_t& out_value) noexcept {
     const auto res = axon::core::ReadLittleEndian64(wire.Subspan(pos, 8U));

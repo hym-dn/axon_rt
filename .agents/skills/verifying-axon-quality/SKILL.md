@@ -31,7 +31,7 @@ ctest --test-dir build --output-on-failure -C Release
      2. **`Result` 返回值丢弃**：`modules/` 与 `runtime/` 中出现 `static_cast<void>(...)` 或 `(void)...` 强转丢弃返回值；
      3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*TickTask` / `*SnapshotTask` / `*SdFrame` 等热路径结构体混入 `std::string` / `std::vector` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
      4. **空壳公开类型拦截**：`include/axon/**` 中定义的公开 `struct` / `class` / `enum` 在 `modules/**/src/` 与 `runtime/**` 生产实现中 0 引用（仅单测引用将被直接揪出）；
-     5. **公开头文件 Doxygen 完整性**：`include/axon/**` 中所有非 `void` 公开函数、单行 `constexpr` 内联方法、`operator==`/`!=`/`<`、以及公开移动构造/移动赋值缺失 `@brief`、`@param` 或 `@return`；
+     5. **全仓 Doxygen 完整性**：`modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）及实现源码（`src/**`，含内部头文件、匿名命名空间辅助函数、`.cpp` 内定义类方法及未在头文件文档化的私有实现函数）均逐参数校验 `@file`、`@brief`、`@tparam`、逐名匹配的 `@param` 与 `@return`（支持 `--only-doxygen` 全仓快速专项扫描；若本机已安装 `doxygen`，亦可运行 `doxygen docs/Doxyfile` 或开启 `-DAXON_BUILD_DOCS=ON` 构建 `axon_docs` 目标执行 `WARN_NO_PARAMDOC=YES` + `WARN_AS_ERROR=YES` 严格门禁）；
      6. **OOM 错误码口径一致性**：生产代码中 `catch (const std::bad_alloc&)` 误返回 `kBufferTooSmall`（须统一映射为 `kInternalError`）。
 3. **代码格式与静态分析（可选增强）**：若本机额外安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对目标模块执行二次校验。
 4. **Conan + CMake 高严格告警编译**：执行 `conan install` 与 `cmake --build`（或 `tools/build_win.ps1 -RedlineTarget modules/<target_module>`），确认目标模块 0 Error、0 Warning。

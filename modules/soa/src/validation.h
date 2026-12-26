@@ -38,6 +38,8 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
  * @brief 校验单个字符是否属于 SOA 安全字符集 `[A-Za-z0-9_.-]`。
  *
  * @details 显式排除 `/`、空白字符及所有控制字符，从源头杜绝主题路径注入与路由歧义。
+ * @param ch 待校验的单字节 ASCII 字符。
+ * @return 属于合法字符集返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] constexpr bool IsAllowedIdentChar(char ch) noexcept {
     return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
@@ -74,6 +76,9 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 
 /**
  * @brief 判断名称是否以框架内部保留前缀 `__` 开头（如 `__get_`、`__set_`）。
+ *
+ * @param name 待检查的符号名视图。
+ * @return 若以 `__` 开头返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] constexpr bool HasReservedPrefix(std::string_view name) noexcept {
     return name.size() >= 2U && name[0] == '_' && name[1] == '_';
@@ -93,6 +98,9 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 
 /**
  * @brief 校验传输后端逻辑名（允许空串表示使用 `CommRuntime` 默认后端，非空须满足标识符规则）。
+ *
+ * @param name 待校验的传输后端逻辑名视图。
+ * @return 空串或合法标识符返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] constexpr bool IsValidTransportName(std::string_view name) noexcept {
     return name.empty() || IsValidIdentifier(name, kMaxIdentifierLen);
@@ -102,6 +110,8 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
  * @brief 校验具体服务实例身份（用于 `OfferService` 等发布入口）。
  *
  * @details 强制禁止：`instance_id == 0`、`instance_id == kAnyInstanceId` 以及 `major == 0`。
+ * @param id 待校验的服务实例身份四元组。
+ * @return 合法的具体服务实例身份返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] inline bool IsValidConcreteServiceId(const ServiceInstanceId& id) noexcept {
     return IsValidUserSymbol(id.service_name, kMaxIdentifierLen) && id.instance_id != 0U &&
@@ -110,6 +120,9 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 
 /**
  * @brief 校验 `E2ESmConfig` 各阈值是否位于 `[1, 16]` 与 `max_error <= window_size` 合法区间。
+ *
+ * @param cfg 待校验的 E2E 状态机配置。
+ * @return 所有阈值均满足约束返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] constexpr bool IsValidE2ESmConfig(const E2ESmConfig& cfg) noexcept {
     return cfg.window_size >= 1U && cfg.window_size <= E2EStateMachine::kMaxWindowSize &&
@@ -122,6 +135,9 @@ inline constexpr std::uint32_t kMinTtlCheckIntervalMs = 10U;
 
 /**
  * @brief 校验 `DiscoveryConfig` 启动配置合法性（不合法时 `Start()` 返回 `kInvalidArgument`）。
+ *
+ * @param cfg 待校验的服务发现配置。
+ * @return 各项间隔、传输名与容量上限均合法返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] inline bool IsValidDiscoveryConfig(const DiscoveryConfig& cfg) noexcept {
     return IsValidTransportName(cfg.sd_transport_name) &&

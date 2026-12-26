@@ -37,5 +37,5 @@
 - [ ] 所有文件是否严格满足 `.clang-format`：**行宽 `<= 100` 列**、4 空格无 Tab、**0 行尾空白**、Doxygen 多行段落 ` * ` 对齐？
 
 ## 6. Doxygen 文档严格完整性与测试质量（Warning）
-- [ ] 公开头文件（`include/axon/**`）中**每一个**有返回值的公开函数/方法（**特别核查单行 `constexpr` 内联方法如 `IsValid()`、比较运算符 `operator==`/`!=`/`<`、以及公开移动构造与 `= default` 移动赋值**）是否都具备 `@brief`、`@param`（如有入参）与 `@return`？
+- [ ] `modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）及 `src/**` 中所有内部头文件函数、匿名命名空间辅助函数、`.cpp` 内定义类方法及未在头文件文档化的私有实现函数（**含单行 `constexpr` 内联方法、比较运算符与移动构造/赋值**）是否都具备 `@file`、`@brief`、`@tparam`（如有模板参数）、逐名匹配的 `@param`（如有入参）与 `@return`（如非 `void`）？
 - [ ] 非拥有回调描述符与 `*View` 只读视图是否在头文件 `@warning` 中清晰声明了 `user_data` 存活契约与视图同步生命周期边界？

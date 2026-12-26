@@ -1,3 +1,8 @@
+/**
+ * @file shared_memory.cpp
+ * @brief 实现跨进程共享内存 RAII 封装 `SharedMemory`（Win32 FileMapping / POSIX shm_open）。
+ */
+
 #include <axon/osal/shared_memory.h>
 
 #include <array>
@@ -20,6 +25,12 @@ namespace axon::osal {
 
 namespace {
 
+/**
+ * @brief 校验共享内存逻辑名称是否合法（长度 1~63 且不含路径分隔符与空字符）。
+ *
+ * @param name 待校验的共享内存逻辑名称视图。
+ * @return 名称合法返回 `true`，否则返回 `false`。
+ */
 bool IsValidShmName(std::string_view name) noexcept {
     if (name.empty() || name.size() >= 64U) {
         return false;
@@ -32,6 +43,13 @@ bool IsValidShmName(std::string_view name) noexcept {
     return true;
 }
 
+/**
+ * @brief 将逻辑共享内存名称格式化为带平台前缀的底层内核对象名。
+ *
+ * @param name 已通过合法性校验的共享内存逻辑名称。
+ * @param out_buf 输出定长字符缓冲区，用于存放以 `'\0'` 结尾的平台对象名。
+ * @return 格式化成功且未截断返回 `true`，否则返回 `false`。
+ */
 bool FormatPlatformShmName(std::string_view name, std::array<char, 96U>& out_buf) noexcept {
 #if defined(_WIN32)
     const int written = std::snprintf(out_buf.data(), out_buf.size(), "Local\\axon_shm_%.*s",
@@ -45,6 +63,13 @@ bool FormatPlatformShmName(std::string_view name, std::array<char, 96U>& out_buf
 
 }  // namespace
 
+/**
+ * @brief 私有构造函数，由 `Open()` 成功后以映射地址、大小及底层句柄构造实例。
+ *
+ * @param address 已映射到当前进程地址空间的共享内存起始地址。
+ * @param size 共享内存映射区域的字节长度。
+ * @param handle 底层平台对象句柄（Win32 `HANDLE` 或 POSIX 文件描述符）。
+ */
 SharedMemory::SharedMemory(void* address, std::size_t size, std::intptr_t handle) noexcept
     : address_(address), size_(size), handle_(handle) {}
 

@@ -1,3 +1,8 @@
+/**
+ * @file file.cpp
+ * @brief 实现跨平台文件 RAII 句柄 `File` 及基础文件系统辅助接口。
+ */
+
 #include <axon/osal/file.h>
 
 #include <filesystem>
@@ -24,6 +29,12 @@ namespace axon::osal {
 namespace {
 
 #if defined(_WIN32)
+/**
+ * @brief 将 Win32 文件系统错误码映射为 `ErrorDomain::kOsal` 统一错误码。
+ *
+ * @param err `GetLastError()` 返回的 Win32 错误码。
+ * @return 映射后的 `axon::core::ErrorCode`。
+ */
 axon::core::ErrorCode MapWin32FileError(DWORD err) noexcept {
     using axon::core::ErrorDomain;
     using axon::core::MakeError;
@@ -47,6 +58,12 @@ axon::core::ErrorCode MapWin32FileError(DWORD err) noexcept {
     }
 }
 #else
+/**
+ * @brief 将 POSIX `errno` 文件错误码映射为 `ErrorDomain::kOsal` 统一错误码。
+ *
+ * @param err 系统调用失败时的 POSIX `errno` 值。
+ * @return 映射后的 `axon::core::ErrorCode`。
+ */
 axon::core::ErrorCode MapPosixFileError(int err) noexcept {
     using axon::core::ErrorDomain;
     using axon::core::MakeError;

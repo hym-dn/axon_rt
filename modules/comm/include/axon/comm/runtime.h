@@ -63,7 +63,7 @@ public:
      *          但**严禁**在受管回调线程内直接析构 `CommRuntime` 实例本身；对象析构必须在外部线程完成。
      */
     ~CommRuntime() noexcept;
-    
+
     /**
      * @brief 按指定配置启动通信运行时（启动 EventLoop、可选 ThreadPool 与目标 Transport 后端）。
      *
@@ -77,7 +77,11 @@ public:
      */
     void Stop() noexcept;
 
-    /// @brief 查询运行时是否处于运行状态。
+    /**
+     * @brief 查询运行时是否处于运行状态。
+     *
+     * @return 运行中返回 `true`，未启动或已停机返回 `false`。
+     */
     [[nodiscard]] bool IsRunning() const noexcept;
 
     /**
@@ -260,7 +264,11 @@ public:
     [[nodiscard]] axon::core::Result<CommMetrics> SnapshotTransportMetrics(
         std::string_view name) const noexcept;
 
-    /// @brief 获取默认传输后端类型。
+    /**
+     * @brief 获取默认传输后端类型。
+     *
+     * @return 默认传输后端的 `TransportKind` 枚举值。
+     */
     [[nodiscard]] TransportKind ActiveTransportKind() const noexcept;
 
     /**

@@ -1,0 +1,52 @@
+# AxonRT 全仓严格 Doxygen 配置（在 axon_rt 根目录执行：doxygen docs/Doxyfile）
+# 强制校验 modules/ 下公开头文件（include/axon/**）与实现源码（src/**）的 Doxygen 完整性。
+
+DOXYFILE_ENCODING      = UTF-8
+PROJECT_NAME           = "AxonRT"
+PROJECT_NUMBER         = "0.1.0"
+PROJECT_BRIEF          = "Open-Source Automotive SOA Middleware Runtime"
+OUTPUT_DIRECTORY       = build/docs
+OUTPUT_LANGUAGE        = Chinese
+
+INPUT                  = modules
+INPUT_ENCODING         = UTF-8
+FILE_PATTERNS          = *.h *.cpp *.c
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */tests/* */build/*
+
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = YES
+EXTRACT_PACKAGE        = NO
+EXTRACT_STATIC         = YES
+EXTRACT_LOCAL_CLASSES  = YES
+EXTRACT_ANON_NSPACES   = YES
+HIDE_UNDOC_MEMBERS     = NO
+HIDE_UNDOC_CLASSES     = NO
+
+JAVADOC_AUTOBRIEF      = NO
+QT_AUTOBRIEF           = NO
+MULTILINE_CPP_IS_BRIEF = NO
+MARKDOWN_SUPPORT       = YES
+AUTOLINK_SUPPORT       = YES
+
+# 严格文档门禁：任意函数/方法漏写文档、参数说明缺失或标签错误均视为构建失败
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = YES
+
+# 预处理配置：避免反射宏展开干扰类成员文档检查
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = AXON_SERDE_FIELDS(...)="" \
+                         AXON_SERDE_EXTERNAL_FIELDS(...)=""
+
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+GENERATE_MAN           = NO
+GENERATE_XML           = NO

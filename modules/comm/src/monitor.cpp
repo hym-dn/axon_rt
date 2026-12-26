@@ -1,3 +1,8 @@
+/**
+ * @file monitor.cpp
+ * @brief 通信指标周期性监控器 `CommMonitor` 实现。
+ */
+
 #include <axon/comm/monitor.h>
 
 #include <axon/io/event_loop.h>
@@ -17,6 +22,12 @@ struct CommMonitor::CallbackGate {
     std::size_t inflight{0U};
 };
 
+/**
+ * @brief 构造通信指标周期监控器（未自动启动定时采集）。
+ *
+ * @param loop 托管定时器的 `EventLoop` 弱引用。
+ * @param provider 周期触发时用于拉取最新 `CommMetrics` 快照的数据源回调。
+ */
 CommMonitor::CommMonitor(std::weak_ptr<axon::io::EventLoop> loop,
                          SnapshotProvider provider) noexcept
     : loop_(std::move(loop)), provider_(std::move(provider)) {}

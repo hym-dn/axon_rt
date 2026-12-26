@@ -1,3 +1,8 @@
+/**
+ * @file sync.cpp
+ * @brief 实现跨平台同步原语 `Mutex`、`TimedMutex` 与 `RwLock` 成员方法。
+ */
+
 #include <axon/osal/sync.h>
 
 namespace axon::osal {

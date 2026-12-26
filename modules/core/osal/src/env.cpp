@@ -1,3 +1,8 @@
+/**
+ * @file env.cpp
+ * @brief 实现跨平台进程环境变量读取、设置与移除接口。
+ */
+
 #include <axon/osal/env.h>
 
 #include <cstdlib>
@@ -13,6 +18,12 @@ namespace axon::osal {
 
 namespace {
 
+/**
+ * @brief 校验环境变量名称是否合法（非空且不含 `'='` 与 `'\0'` 字符）。
+ *
+ * @param name 待校验的环境变量名称视图。
+ * @return 名称合法返回 `true`，否则返回 `false`。
+ */
 bool IsValidEnvName(std::string_view name) noexcept {
     if (name.empty()) {
         return false;

@@ -130,10 +130,18 @@ public:
     explicit Serializer(IByteWriter& writer, CodecConfig config = CodecConfig::SomeIp()) noexcept
         : writer_(writer), config_(config) {}
 
-    /// @brief 获取当前编解码配置。
+    /**
+     * @brief 获取当前编解码配置。
+     *
+     * @return 当前生效的 `CodecConfig` 只读引用。
+     */
     [[nodiscard]] const CodecConfig& Config() const noexcept { return config_; }
 
-    /// @brief 获取底层写入器引用。
+    /**
+     * @brief 获取底层写入器引用。
+     *
+     * @return 绑定的底层 `IByteWriter` 可变引用。
+     */
     [[nodiscard]] IByteWriter& Writer() noexcept { return writer_; }
 
     /**
@@ -608,10 +616,18 @@ public:
     explicit Deserializer(IByteReader& reader, CodecConfig config = CodecConfig::SomeIp()) noexcept
         : reader_(reader), config_(config) {}
 
-    /// @brief 获取当前编解码配置。
+    /**
+     * @brief 获取当前编解码配置。
+     *
+     * @return 当前生效的 `CodecConfig` 只读引用。
+     */
     [[nodiscard]] const CodecConfig& Config() const noexcept { return config_; }
 
-    /// @brief 获取底层读取器引用。
+    /**
+     * @brief 获取底层读取器引用。
+     *
+     * @return 绑定的底层 `IByteReader` 可变引用。
+     */
     [[nodiscard]] IByteReader& Reader() noexcept { return reader_; }
 
     /**

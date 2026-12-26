@@ -1,3 +1,8 @@
+/**
+ * @file transport_registry.cpp
+ * @brief 传输后端工厂注册表 `TransportRegistry` 实现。
+ */
+
 #include <axon/comm/transport.h>
 
 #include <axon/osal/sync.h>
@@ -16,11 +21,22 @@ struct RegistryState {
     bool builtins_initialized{false};
 };
 
+/**
+ * @brief 获取进程级全局传输后端注册表状态单例。
+ *
+ * @return 全局 `RegistryState` 实例引用。
+ */
 RegistryState& GetRegistryState() noexcept {
     static RegistryState state{};
     return state;
 }
 
+/**
+ * @brief 在持锁状态下懒初始化内置传输后端（`kInProc` 与 `kShm`）的工厂函数。
+ *
+ * @param state 待初始化的注册表状态对象。
+ * @note 调用方须已持有 `state.mutex`。
+ */
 void EnsureBuiltinsLocked(RegistryState& state) noexcept {
     if (state.builtins_initialized) {
         return;

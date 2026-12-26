@@ -48,10 +48,19 @@ public:
     /// @brief 构造空发布者对象。
     Publisher() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源发布者所有权。
+     *
+     * @param other 待转移所有权的源 `Publisher` 对象。
+     */
     Publisher(Publisher&& other) noexcept;
 
-    /// @brief 移动赋值运算符。
+    /**
+     * @brief 移动赋值运算符，先停止当前发布者再接管源对象。
+     *
+     * @param other 待转移所有权的源 `Publisher` 对象。
+     * @return 当前对象自身引用。
+     */
     Publisher& operator=(Publisher&& other) noexcept;
 
     /// @brief 析构函数，自动切换状态为 `kStopped`。
@@ -85,16 +94,32 @@ public:
     /// @brief 显式停止发布者（幂等）。
     void Stop() noexcept;
 
-    /// @brief 获取绑定的主题名称。
+    /**
+     * @brief 获取绑定的主题名称。
+     *
+     * @return 绑定的主题名只读视图；空发布者返回空视图。
+     */
     [[nodiscard]] std::string_view Topic() const noexcept { return topic_; }
 
-    /// @brief 获取当前端点状态。
+    /**
+     * @brief 获取当前端点状态。
+     *
+     * @return 当前 `EndpointState` 枚举值（`kReady`/`kDegraded`/`kStopped`）。
+     */
     [[nodiscard]] EndpointState State() const noexcept;
 
-    /// @brief 查询发布者是否有效且处于就绪状态。
+    /**
+     * @brief 查询发布者是否有效且处于就绪状态。
+     *
+     * @return 状态为 `EndpointState::kReady` 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
-    /// @brief 获取当前配置的 QoS 策略。
+    /**
+     * @brief 获取当前配置的 QoS 策略。
+     *
+     * @return 当前生效的 `QosPolicy` 只读引用。
+     */
     [[nodiscard]] const QosPolicy& Qos() const noexcept { return qos_; }
 
     /// @brief 记录一次序列化错误计数（供 `TypedPublisher` 内部调用）。
@@ -126,10 +151,19 @@ public:
     /// @brief 构造空订阅者对象。
     Subscriber() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源订阅者所有权。
+     *
+     * @param other 待转移所有权的源 `Subscriber` 对象。
+     */
     Subscriber(Subscriber&& other) noexcept;
 
-    /// @brief 移动赋值运算符。
+    /**
+     * @brief 移动赋值运算符，先停止当前订阅再接管源对象。
+     *
+     * @param other 待转移所有权的源 `Subscriber` 对象。
+     * @return 当前对象自身引用。
+     */
     Subscriber& operator=(Subscriber&& other) noexcept;
 
     /// @brief 析构函数，自动调用 `Stop()` 退订。
@@ -138,13 +172,25 @@ public:
     /// @brief 显式停止订阅并同步等待在途回调完成（幂等）。
     void Stop() noexcept;
 
-    /// @brief 获取绑定的主题名称。
+    /**
+     * @brief 获取绑定的主题名称。
+     *
+     * @return 绑定的主题名只读视图；空订阅者返回空视图。
+     */
     [[nodiscard]] std::string_view Topic() const noexcept { return topic_; }
 
-    /// @brief 获取当前端点状态。
+    /**
+     * @brief 获取当前端点状态。
+     *
+     * @return 当前 `EndpointState` 枚举值（`kReady`/`kDegraded`/`kStopped`）。
+     */
     [[nodiscard]] EndpointState State() const noexcept;
 
-    /// @brief 查询订阅者是否处于就绪状态。
+    /**
+     * @brief 查询订阅者是否处于就绪状态。
+     *
+     * @return 状态为 `EndpointState::kReady` 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return State() == EndpointState::kReady; }
 
 private:
@@ -179,9 +225,22 @@ public:
      */
     explicit TypedPublisher(Publisher publisher) noexcept : publisher_(std::move(publisher)) {}
 
-    /// @brief 默认移动构造与移动赋值。
-    TypedPublisher(TypedPublisher&&) noexcept = default;
-    TypedPublisher& operator=(TypedPublisher&&) noexcept = default;
+    /**
+     * @brief 默认移动构造函数，接管源强类型发布者所有权。
+     *
+     * @param other 待转移所有权的源 `TypedPublisher` 对象。
+     */
+    TypedPublisher(TypedPublisher&& other) noexcept = default;
+
+    /**
+     * @brief 默认移动赋值运算符，接管源强类型发布者所有权。
+     *
+     * @param other 待转移所有权的源 `TypedPublisher` 对象。
+     * @return 当前对象自身引用。
+     */
+    TypedPublisher& operator=(TypedPublisher&& other) noexcept = default;
+
+    /// @brief 默认析构函数，自动停止底层发布者。
     ~TypedPublisher() noexcept = default;
 
     /**
@@ -222,10 +281,18 @@ public:
     /// @brief 显式停止发布者。
     void Stop() noexcept { publisher_.Stop(); }
 
-    /// @brief 获取绑定的主题名称。
+    /**
+     * @brief 获取绑定的主题名称。
+     *
+     * @return 绑定的主题名只读视图；空发布者返回空视图。
+     */
     [[nodiscard]] std::string_view Topic() const noexcept { return publisher_.Topic(); }
 
-    /// @brief 查询发布者是否就绪。
+    /**
+     * @brief 查询发布者是否就绪。
+     *
+     * @return 底层发布者处于就绪态返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return publisher_.IsReady(); }
 
 private:
@@ -250,18 +317,39 @@ public:
      */
     explicit TypedSubscriber(Subscriber subscriber) noexcept : subscriber_(std::move(subscriber)) {}
 
-    /// @brief 默认移动构造与移动赋值。
-    TypedSubscriber(TypedSubscriber&&) noexcept = default;
-    TypedSubscriber& operator=(TypedSubscriber&&) noexcept = default;
+    /**
+     * @brief 默认移动构造函数，接管源强类型订阅者所有权。
+     *
+     * @param other 待转移所有权的源 `TypedSubscriber` 对象。
+     */
+    TypedSubscriber(TypedSubscriber&& other) noexcept = default;
+
+    /**
+     * @brief 默认移动赋值运算符，接管源强类型订阅者所有权。
+     *
+     * @param other 待转移所有权的源 `TypedSubscriber` 对象。
+     * @return 当前对象自身引用。
+     */
+    TypedSubscriber& operator=(TypedSubscriber&& other) noexcept = default;
+
+    /// @brief 默认析构函数，自动停止底层订阅者。
     ~TypedSubscriber() noexcept = default;
 
     /// @brief 显式停止订阅（幂等）。
     void Stop() noexcept { subscriber_.Stop(); }
 
-    /// @brief 获取绑定的主题名称。
+    /**
+     * @brief 获取绑定的主题名称。
+     *
+     * @return 绑定的主题名只读视图；空订阅者返回空视图。
+     */
     [[nodiscard]] std::string_view Topic() const noexcept { return subscriber_.Topic(); }
 
-    /// @brief 查询订阅者是否就绪。
+    /**
+     * @brief 查询订阅者是否就绪。
+     *
+     * @return 底层订阅者处于就绪态返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsReady() const noexcept { return subscriber_.IsReady(); }
 
 private:

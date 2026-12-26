@@ -1,3 +1,8 @@
+/**
+ * @file pubsub.cpp
+ * @brief 发布者 `Publisher` 与订阅者 `Subscriber` 端点实现。
+ */
+
 #include <axon/comm/pubsub.h>
 
 #include <axon/comm/runtime.h>
@@ -10,6 +15,14 @@ namespace axon::comm {
 
 // --- Publisher ---
 
+/**
+ * @brief 构造绑定到指定传输后端与主题的发布者端点。
+ *
+ * @param transport 底层传输后端弱引用。
+ * @param metrics 运行时指标存储共享指针，用于记录序列化等错误计数。
+ * @param topic 目标发布主题名称。
+ * @param qos 该发布者使用的 QoS 策略配置。
+ */
 Publisher::Publisher(std::weak_ptr<ITransport> transport,
                      std::shared_ptr<detail::RuntimeMetricsStore> metrics, std::string topic,
                      QosPolicy qos) noexcept
@@ -205,6 +218,13 @@ void Publisher::RecordSerializeError() noexcept {
 
 // --- Subscriber ---
 
+/**
+ * @brief 构造持有传输层订阅句柄的订阅者端点。
+ *
+ * @param transport 底层传输后端弱引用。
+ * @param topic 已订阅的主题名称。
+ * @param token 底层传输后端返回的订阅句柄，用于退订。
+ */
 Subscriber::Subscriber(std::weak_ptr<ITransport> transport, std::string topic,
                        SubscriptionToken token) noexcept
     : transport_(std::move(transport)),

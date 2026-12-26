@@ -140,28 +140,66 @@ static_assert(std::atomic<std::uint32_t>::is_always_lock_free,
 // 2) ChunkHandle (32 位跨进程句柄) = [高 8 位: tier_id (0..3)] | [低 24 位: chunk_idx]
 //    作用：不同进程 mmap 的虚拟地址基址不同，不能在共享内存里存裸指针，只能传递相对句柄。
 // -------------------------------------------------------------------------------------------------
+/**
+ * @brief 将 ABA 版本号与栈顶 Chunk 索引打包为 64 位原子栈顶值。
+ *
+ * @param tag 高 32 位单调递增 ABA 版本号。
+ * @param idx 低 32 位空闲栈顶 Chunk 索引。
+ * @return 打包后的 64 位 `TaggedHead` 值。
+ */
 [[nodiscard]] constexpr std::uint64_t PackTaggedHead(std::uint32_t tag,
                                                      std::uint32_t idx) noexcept {
     return (static_cast<std::uint64_t>(tag) << 32U) | static_cast<std::uint64_t>(idx);
 }
 
+/**
+ * @brief 从 64 位 `TaggedHead` 值中解出高 32 位 ABA 版本号。
+ *
+ * @param packed 打包后的 64 位空闲栈顶值。
+ * @return 高 32 位版本号 `tag`。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackTag(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed >> 32U);
 }
 
+/**
+ * @brief 从 64 位 `TaggedHead` 值中解出低 32 位空闲栈顶 Chunk 索引。
+ *
+ * @param packed 打包后的 64 位空闲栈顶值。
+ * @return 低 32 位 Chunk 索引。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackIndex(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed & 0xFFFFFFFFULL);
 }
 
+/**
+ * @brief 将档位编号与档内索引打包为 32 位跨进程 `ChunkHandle`。
+ *
+ * @param tier_id 所属 Slab 档位编号（0..3）。
+ * @param chunk_idx 档内 24 位 Chunk 索引。
+ * @return 打包后的 32 位跨进程 Chunk 句柄。
+ */
 [[nodiscard]] constexpr std::uint32_t PackChunkHandle(std::uint8_t tier_id,
                                                       std::uint32_t chunk_idx) noexcept {
     return (static_cast<std::uint32_t>(tier_id) << 24U) | (chunk_idx & 0x00FFFFFFU);
 }
 
+/**
+ * @brief 从 32 位 `ChunkHandle` 中解出高 8 位 Slab 档位编号。
+ *
+ * @param handle 32 位跨进程 Chunk 句柄。
+ * @return 所属 Slab 档位编号。
+ */
 [[nodiscard]] constexpr std::uint8_t UnpackTierId(std::uint32_t handle) noexcept {
     return static_cast<std::uint8_t>(handle >> 24U);
 }
 
+/**
+ * @brief 从 32 位 `ChunkHandle` 中解出低 24 位档内 Chunk 索引。
+ *
+ * @param handle 32 位跨进程 Chunk 句柄。
+ * @return 档内 24 位 Chunk 索引。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackChunkIdx(std::uint32_t handle) noexcept {
     return handle & 0x00FFFFFFU;
 }
@@ -172,15 +210,35 @@ static_assert(std::atomic<std::uint32_t>::is_always_lock_free,
 constexpr std::uint32_t kRingHandleBits = 28U;
 constexpr std::uint64_t kRingHandleMask = (1ULL << kRingHandleBits) - 1ULL;
 static_assert(kMaxSlabTiers <= 15U, "Compact ring handle reserves 4 bits for tier_id");
+
+/**
+ * @brief 将单调圈次与 28 位 Chunk 句柄打包为 64 位单字原子环槽值。
+ *
+ * @param lap 环形队列单调圈次（0 表示空槽）。
+ * @param handle 关联的 Chunk 句柄。
+ * @return 打包后的 64 位原子环槽值。
+ */
 [[nodiscard]] constexpr std::uint64_t PackRingEntry(std::uint64_t lap,
                                                     std::uint32_t handle) noexcept {
     return (lap << kRingHandleBits) | (static_cast<std::uint64_t>(handle) & kRingHandleMask);
 }
 
+/**
+ * @brief 从 64 位原子环槽值中解出高 36 位单调圈次 `lap`。
+ *
+ * @param packed 打包后的 64 位原子环槽值。
+ * @return 高 36 位单调圈次（0 表示空槽）。
+ */
 [[nodiscard]] constexpr std::uint64_t UnpackRingLap(std::uint64_t packed) noexcept {
     return packed >> kRingHandleBits;
 }
 
+/**
+ * @brief 从 64 位原子环槽值中解出低 28 位 Chunk 句柄。
+ *
+ * @param packed 打包后的 64 位原子环槽值。
+ * @return 低 28 位跨进程 Chunk 句柄。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackRingHandle(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed & kRingHandleMask);
 }
@@ -199,15 +257,34 @@ static_assert(sizeof(ShmSlabTierMeta) == 64U, "ShmSlabTierMeta must be 64 bytes"
 static_assert(std::is_standard_layout_v<ShmSlabTierMeta>,
               "ShmSlabTierMeta must remain standard-layout");
 
+/**
+ * @brief 将读端槽位代数与状态打包为 64 位原子字段值。
+ *
+ * @param gen 高 32 位单调递增代数 `generation`。
+ * @param state 低 32 位槽位状态（0=空闲，1=活跃，2=过渡态）。
+ * @return 打包后的 64 位 `state_gen` 值。
+ */
 [[nodiscard]] constexpr std::uint64_t PackReaderStateGen(std::uint32_t gen,
                                                          std::uint32_t state) noexcept {
     return (static_cast<std::uint64_t>(gen) << 32U) | static_cast<std::uint64_t>(state);
 }
 
+/**
+ * @brief 从 64 位 `state_gen` 中解出高 32 位读端代数 `generation`。
+ *
+ * @param packed 打包后的 64 位 `state_gen` 值。
+ * @return 高 32 位代数值。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackReaderGen(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed >> 32U);
 }
 
+/**
+ * @brief 从 64 位 `state_gen` 中解出低 32 位读端槽位状态。
+ *
+ * @param packed 打包后的 64 位 `state_gen` 值。
+ * @return 低 32 位状态码（0=空闲，1=活跃，2=过渡态）。
+ */
 [[nodiscard]] constexpr std::uint32_t UnpackReaderState(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed & 0xFFFFFFFFULL);
 }
@@ -229,7 +306,12 @@ static_assert(sizeof(ShmReaderSlot) == 64U, "ShmReaderSlot must be 64 bytes");
 static_assert(std::is_standard_layout_v<ShmReaderSlot>,
               "ShmReaderSlot must remain standard-layout");
 
-/// @brief 计算非零 64 位无符号整数的最低置位比特索引（O(1) 无分支二分查找，零平台头依赖）。
+/**
+ * @brief 计算非零 64 位无符号整数的最低置位比特索引（O(1) 无分支二分查找，零平台头依赖）。
+ *
+ * @param v 待扫描的非零 64 位无符号位图值。
+ * @return 最低置位比特的索引（0..63）。
+ */
 [[nodiscard]] constexpr std::uint32_t CountTrailingZeros64(std::uint64_t v) noexcept {
     std::uint32_t n = 0U;
     if ((v & 0x00000000FFFFFFFFULL) == 0ULL) {
@@ -299,7 +381,12 @@ struct ShmRingEntry {
 static_assert(sizeof(ShmRingEntry) == 16U, "ShmRingEntry must be 16 bytes");
 static_assert(std::is_standard_layout_v<ShmRingEntry>, "ShmRingEntry must remain standard-layout");
 
-/// @brief 第二独立 64 位主题哈希（DJB2 变体 + 混洗），与 FNV-1a endpoint_hash + 长度构成 160 位主题指纹。
+/**
+ * @brief 计算第二独立 64 位主题哈希（DJB2 变体 + 混洗），与 FNV-1a 哈希及长度构成 160 位指纹。
+ *
+ * @param topic 待计算哈希的主题名称视图。
+ * @return 混洗后的 64 位第二主题哈希值。
+ */
 [[nodiscard]] constexpr std::uint64_t ComputeSecondaryTopicHash(std::string_view topic) noexcept {
     std::uint64_t h = 5381ULL;
     for (const char ch : topic) {
@@ -341,6 +428,14 @@ struct LocalTierView {
     std::uint32_t chunk_count{0U};
 };
 
+/**
+ * @brief 格式化指定读端槽位专属的跨进程二值通知器名称（`<channel_name>_r<slot_idx>`）。
+ *
+ * @param channel_name 共享内存通道基础名称。
+ * @param slot_idx 读端槽位索引（0..63）。
+ * @param out_buf 输出缓冲区，成功时写入以 NUL 结尾的通知器名称。
+ * @return 格式化成功且未截断返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool FormatReaderNotifierName(std::string_view channel_name, std::uint32_t slot_idx,
                                             std::array<char, 64U>& out_buf) noexcept {
     const int written = std::snprintf(out_buf.data(), out_buf.size(), "%.*s_r%u",
@@ -349,6 +444,13 @@ struct LocalTierView {
     return written > 0 && static_cast<std::size_t>(written) < out_buf.size();
 }
 
+/**
+ * @brief 格式化共享内存初始化握手二值通知器名称（`<channel_name>_init`）。
+ *
+ * @param channel_name 共享内存通道基础名称。
+ * @param out_buf 输出缓冲区，成功时写入以 NUL 结尾的通知器名称。
+ * @return 格式化成功且未截断返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool FormatInitNotifierName(std::string_view channel_name,
                                           std::array<char, 64U>& out_buf) noexcept {
     const int written = std::snprintf(out_buf.data(), out_buf.size(), "%.*s_init",
@@ -356,6 +458,11 @@ struct LocalTierView {
     return written > 0 && static_cast<std::size_t>(written) < out_buf.size();
 }
 
+/**
+ * @brief 取消链接通道关联的全部 Per-Reader 通知器与初始化握手通知器内核对象。
+ *
+ * @param channel_name 共享内存通道基础名称。
+ */
 void UnlinkAllReaderNotifiers(std::string_view channel_name) noexcept {
     std::array<char, 64U> name_buf{};
     for (std::uint32_t i = 0U; i < kMaxShmReaders; ++i) {
@@ -381,8 +488,13 @@ struct ShmRegion {
     std::uint32_t max_payload_bytes{0U};
     std::array<LocalTierView, kMaxSlabTiers> tiers{};
 
-    /// @brief 为本端接收线程认领一个独立的
-    /// `ShmReaderSlot`（优先空闲槽，满时回收超时死槽或卡死的过渡态 `state==2`）。
+    /**
+     * @brief 为本端接收线程认领一个独立的 `ShmReaderSlot`（优先空闲槽，满时回收超时死槽）。
+     *
+     * @param stale_timeout_ns 判定其他读端心跳超时或卡死过渡态 `state==2` 的阈值（纳秒）。
+     * @return 成功返回认领到的读端槽位索引（0..63）；全满且无可回收槽位返回
+     *         `kInvalidReaderSlot`。
+     */
     [[nodiscard]] std::uint32_t RegisterReaderSlot(std::uint64_t stale_timeout_ns) noexcept {
         if (ctrl == nullptr) {
             return kInvalidReaderSlot;
@@ -510,11 +622,23 @@ struct ShmRegion {
         }
     }
 
+    /**
+     * @brief 按全局写票据序号定位对应的环形索引槽位指针。
+     *
+     * @param ticket 单调递增的环形队列票据序号。
+     * @return 指向对应 `ShmRingEntry` 槽位的指针。
+     */
     [[nodiscard]] ShmRingEntry* RingAt(std::uint64_t ticket) noexcept {
         const std::uint64_t idx = ticket & static_cast<std::uint64_t>(ring_count - 1U);
         return ring_base + idx;
     }
 
+    /**
+     * @brief 校验 32 位 `ChunkHandle` 的档位编号与档内索引是否在当前共享内存布局范围内。
+     *
+     * @param handle 待校验的 32 位跨进程 Chunk 句柄。
+     * @return 句柄合法返回 `true`，无效或越界返回 `false`。
+     */
     [[nodiscard]] bool IsValidHandle(std::uint32_t handle) const noexcept {
         if (handle == kInvalidChunkHandle) {
             return false;
@@ -524,6 +648,13 @@ struct ShmRegion {
         return tid < tier_count && idx < tiers[tid].chunk_count;
     }
 
+    /**
+     * @brief 按档位编号与档内索引计算 `ShmChunkHeader` 的本进程映射地址。
+     *
+     * @param tier_id 目标 Slab 档位编号。
+     * @param chunk_idx 档内 Chunk 索引。
+     * @return 指向目标 `ShmChunkHeader` 的 64B 对齐指针。
+     */
     [[nodiscard]] ShmChunkHeader* ChunkAt(std::uint8_t tier_id, std::uint32_t chunk_idx) noexcept {
         const LocalTierView& tv = tiers[tier_id];
         std::uint8_t* ptr = tv.chunks_base + static_cast<std::size_t>(chunk_idx) * tv.chunk_stride;
@@ -531,26 +662,44 @@ struct ShmRegion {
         return reinterpret_cast<ShmChunkHeader*>(ptr);
     }
 
+    /**
+     * @brief 按 32 位 `ChunkHandle` 计算对应 `ShmChunkHeader` 的本进程映射地址。
+     *
+     * @param handle 已校验合法的 32 位跨进程 Chunk 句柄。
+     * @return 指向对应 `ShmChunkHeader` 的指针。
+     */
     [[nodiscard]] ShmChunkHeader* ChunkAtHandle(std::uint32_t handle) noexcept {
         return ChunkAt(UnpackTierId(handle), UnpackChunkIdx(handle));
     }
 
+    /**
+     * @brief 查询指定 `ChunkHandle` 所属 Slab 档位的单块最大载荷字节数。
+     *
+     * @param handle 已校验合法的 32 位跨进程 Chunk 句柄。
+     * @return 所属档位允许承载的最大载荷字节数。
+     */
     [[nodiscard]] std::uint32_t TierPayloadCapacity(std::uint32_t handle) const noexcept {
         return tiers[UnpackTierId(handle)].payload_bytes;
     }
 
+    /**
+     * @brief 计算紧随 `ShmChunkHeader` 之后的零拷贝载荷区起始地址。
+     *
+     * @param chunk 指向 Chunk 头部的指针。
+     * @return 指向载荷区首字节的指针。
+     */
     [[nodiscard]] std::uint8_t* PayloadAt(ShmChunkHeader* chunk) noexcept {
         return reinterpret_cast<std::uint8_t*>(chunk) + sizeof(ShmChunkHeader);
     }
 
-    /// @brief 从指定档位的 ABA-safe 无锁空闲栈（Treiber Stack）弹出一个 Chunk，并初始化 `ref_count
-    /// = 1`。
-    /// @note 内存序说明：
-    ///       - 读取 `free_head` 用 `acquire`，确保能看到前一个归还者写入 `chunk->next_free`
-    ///       的结果；
-    ///       - CAS 成功用 `acq_rel`，既同步前驱写入，又保证本线程后续对 Chunk 的修改不会重排到 CAS
-    ///       之前；
-    ///       - 出栈后将 `ref_count` 置为 1（代表调用方 / 环形队列持有的初始所有权）。
+    /**
+     * @brief 从指定档位的 ABA-safe 无锁空闲栈弹出一个 Chunk，并初始化 `ref_count = 1`。
+     *
+     * @param tier_id 目标 Slab 档位编号。
+     * @return 成功返回弹出的档内 Chunk 索引；本档已空或越界返回 `kInvalidChunkIdx`。
+     * @note 读取 `free_head` 用 `acquire`，CAS 成功用 `acq_rel`，出栈后以 `release` 置
+     *       `ref_count = 1`。
+     */
     [[nodiscard]] std::uint32_t PopFromTier(std::uint8_t tier_id) noexcept {
         ShmSlabTierMeta& meta = ctrl->tiers[tier_id];
         const std::uint32_t limit = tiers[tier_id].chunk_count;
@@ -575,9 +724,13 @@ struct ShmRegion {
         }
     }
 
-    /// @brief 将 `ref_count` 已归零的 Chunk 压回所属档位的无锁空闲栈。
-    /// @note 只有在 `ReleaseChunk` 确认 `fetch_sub(1) == 1` 后才会调用，
-    ///       此时没有任何写端或读端再引用该 Chunk，修改 `chunk->next_free` 完全无竞争。
+    /**
+     * @brief 将 `ref_count` 已归零的 Chunk 压回所属档位的无锁空闲栈。
+     *
+     * @param tier_id 归属的 Slab 档位编号。
+     * @param idx 待归还的档内 Chunk 索引。
+     * @note 仅在 `ReleaseChunk` 确认 `fetch_sub(1) == 1` 后调用，修改 `next_free` 无竞争。
+     */
     void PushToTier(std::uint8_t tier_id, std::uint32_t idx) noexcept {
         ShmSlabTierMeta& meta = ctrl->tiers[tier_id];
         ShmChunkHeader* chunk = ChunkAt(tier_id, idx);
@@ -592,9 +745,14 @@ struct ShmRegion {
         }
     }
 
-    /// @brief 按需分配最小匹配档位 Chunk；若该档临时耗尽则自动向上一档溢出借用。
-    /// @note 档位在初始化时保证按 `payload_bytes` 严格递增（如 256B -> 4KB -> max），
-    ///       因此顺序遍历即可天然实现“最佳匹配 + 向上借用”。
+    /**
+     * @brief 按需分配最小匹配档位 Chunk；若该档临时耗尽则自动向上一档溢出借用。
+     *
+     * @param payload_size 期望写入的载荷字节数。
+     * @return 成功返回打包后的 32 位 `ChunkHandle`；无满足容量或所有可用档位耗尽返回
+     *         `kInvalidChunkHandle`。
+     * @note 档位在初始化时按 `payload_bytes` 严格递增，顺序遍历即可实现最佳匹配与向上借用。
+     */
     [[nodiscard]] std::uint32_t AllocateChunk(std::size_t payload_size) noexcept {
         for (std::uint32_t t = 0U; t < tier_count; ++t) {
             if (tiers[t].payload_bytes < payload_size) {
@@ -609,11 +767,12 @@ struct ShmRegion {
         return kInvalidChunkHandle;
     }
 
-    /// @brief 读端原子尝试增加 Chunk 引用计数（仅当 `ref_count > 0` 时成功）。
-    /// @note 为什么不能直接用 `fetch_add(1)`？
-    ///       因为读端从环槽拿到 `handle` 到执行加引用之间，写端可能刚好套圈覆盖了该环槽并把旧 Chunk
-    ///       的 `ref_count` 减到 0（正在或已经压回空闲栈）。使用 `while (cur > 0)` + CAS，可以确保
-    ///       绝不会把一个已归零待回收的 Chunk“复活”（resurrect）。
+    /**
+     * @brief 读端原子尝试增加 Chunk 引用计数（仅当 `ref_count > 0` 时成功，防复活已回收块）。
+     *
+     * @param handle 待增加引用计数的 32 位跨进程 Chunk 句柄。
+     * @return 句柄合法且引用计数递增成功返回 `true`；句柄非法或已归零回收返回 `false`。
+     */
     [[nodiscard]] bool TryAddRef(std::uint32_t handle) noexcept {
         if (!IsValidHandle(handle)) {
             return false;
@@ -629,12 +788,11 @@ struct ShmRegion {
         return false;  // 引用计数已为 0，说明该 Chunk 已被回收或正在回收，读端放弃本帧
     }
 
-    /// @brief 原子扣减 Chunk 引用计数；归零时自动归还至对应分级 Slab 档位。
-    /// @note 完整引用计数生命周期：
-    ///       1) `PopFromTier` 分配时 ref = 1（归属 LoanedBuffer；Commit 后转交给 ShmRingEntry）；
-    ///       2) 读端 `PollLoop` 读到时 `TryAddRef` (+1)，若有 K 个异步订阅者再 `fetch_add(K)`；
-    ///       3) 环形槽位被新帧覆盖时释放旧句柄 (-1)，各读端/异步回调读完各自释放 (-1)；
-    ///       4) 最后一个持有者执行 `fetch_sub(1)` 返回 1（即减后为 0），安全压回原档位空闲栈。
+    /**
+     * @brief 原子扣减 Chunk 引用计数；归零时自动归还至对应分级 Slab 档位空闲栈。
+     *
+     * @param handle 待释放引用的 32 位跨进程 Chunk 句柄。
+     */
     void ReleaseChunk(std::uint32_t handle) noexcept {
         if (!IsValidHandle(handle)) {
             return;
@@ -655,7 +813,15 @@ struct PlannedTier {
     std::uint64_t chunks_offset{0U};
 };
 
-/// @brief 根据配置生成多档分级 Slab 布局计划（自动分级或校验用户自定义档位）。
+/**
+ * @brief 根据共享内存配置生成多档分级 Slab 布局计划（自动分级或校验用户自定义档位）。
+ *
+ * @param cfg 共享内存传输后端配置。
+ * @param ring_bytes 64B 对齐后的环形索引区总字节数。
+ * @param out_tiers 输出参数，写入规划完成的各档位布局信息。
+ * @param out_max_payload 输出参数，写入通道支持的单帧最大载荷字节数。
+ * @return 成功返回整段共享内存所需总字节数；配置非法或超出总大小上限返回 `kInvalidArgument`。
+ */
 [[nodiscard]] axon::core::Result<std::size_t> BuildSlabPlan(
     const ShmTransportConfig& cfg, std::size_t ring_bytes,
     axon::core::StaticVector<PlannedTier, kMaxSlabTiers>& out_tiers,
@@ -743,6 +909,14 @@ struct ShmSubscriptionSlot {
     std::size_t inflight_count{0U};
 };
 
+/**
+ * @brief 在在途计数与异常隔离保护下触发一次 SHM 订阅回调并累计收包统计。
+ *
+ * @param slot 目标订阅槽位共享指针。
+ * @param header 已解码校验的通信帧头。
+ * @param payload 直指共享内存物理页的只读载荷视图。
+ * @param counters 共享的传输层原子统计计数器。
+ */
 void InvokeShmSlot(const std::shared_ptr<ShmSubscriptionSlot>& slot, const FrameHeader& header,
                    axon::core::ConstByteSpan payload,
                    const std::shared_ptr<ShmCounters>& counters) noexcept {
@@ -795,11 +969,17 @@ struct ShmDispatchNode {
     std::uint32_t pool_index{0U};
     std::uint32_t next_free{kInvalidNodeIdx};
 
+    /**
+     * @brief 在调度线程上执行零拷贝订阅回调，释放派发节点与共享内存 Chunk 引用。
+     */
     void Execute() noexcept;
 };
 
 /// @brief 启动期一次性预分配的轻量异步派发节点池（帧数据留在共享内存多档 Slab 中，零拷贝）。
 struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
+    /**
+     * @brief 构造并初始化固定容量 `ShmDispatchNode` 侵入式空闲链表。
+     */
     ShmDispatchPool() noexcept {
         for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(kDispatchPoolCapacity); ++i) {
             nodes[i].pool_index = i;
@@ -810,6 +990,16 @@ struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
         free_head = 0U;
     }
 
+    /**
+     * @brief 从预分配池中借用一个异步派发节点并绑定共享内存映射与 Chunk 句柄。
+     *
+     * @param region 共享内存区域保活引用。
+     * @param chunk_handle 已递增引用计数的 32 位 Chunk 句柄。
+     * @param header 已解码校验的通信帧头。
+     * @param sub_slot 目标订阅槽位共享指针。
+     * @param counters 共享的传输层统计计数器。
+     * @return 成功返回借出的 `ShmDispatchNode*`；节点池耗尽返回 `nullptr`。
+     */
     [[nodiscard]] ShmDispatchNode* Acquire(std::shared_ptr<ShmRegion> region,
                                            std::uint32_t chunk_handle, const FrameHeader& header,
                                            std::shared_ptr<ShmSubscriptionSlot> sub_slot,
@@ -835,6 +1025,11 @@ struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
         return node;
     }
 
+    /**
+     * @brief 清空派发节点引用并将其归还至侵入式空闲链表头。
+     *
+     * @param node 待回收的派发节点指针（允许为 `nullptr`）。
+     */
     void Release(ShmDispatchNode* node) noexcept {
         if (node == nullptr) {
             return;
@@ -855,6 +1050,9 @@ struct ShmDispatchPool : public std::enable_shared_from_this<ShmDispatchPool> {
     std::array<ShmDispatchNode, kDispatchPoolCapacity> nodes{};
 };
 
+/**
+ * @brief 在调度线程上执行零拷贝交付：先归还派发节点，再回调用户并释放 SHM Chunk 引用。
+ */
 void ShmDispatchNode::Execute() noexcept {
     // 1. 先把所有共享所有权移入当前栈帧局部变量，再立刻归还派发节点本身：
     //    - 缩短 DispatchNode 占用时间，提高节点池复用率；
@@ -893,6 +1091,11 @@ thread_local const ShmTransport* g_active_shm_rx_transport = nullptr;
 
 struct ShmRxThreadGuard {
     const ShmTransport* prev{nullptr};
+    /**
+     * @brief 构造 RAII 守卫，标记当前线程为指定 `ShmTransport` 的后台接收线程。
+     *
+     * @param self 所属的 `ShmTransport` 实例指针。
+     */
     explicit ShmRxThreadGuard(const ShmTransport* self) noexcept
         : prev(g_active_shm_rx_transport) {
         g_active_shm_rx_transport = self;
@@ -933,11 +1136,15 @@ public:
 
     /**
      * @brief 返回当前传输后端类型（固定为 `TransportKind::kShm`）。
+     *
+     * @return 始终返回 `TransportKind::kShm`。
      */
     [[nodiscard]] TransportKind Kind() const noexcept override { return TransportKind::kShm; }
 
     /**
      * @brief 返回当前传输工作模式（默认 `TransportMode::kGeneral`）。
+     *
+     * @return 构造时绑定的 `TransportMode`。
      */
     [[nodiscard]] TransportMode Mode() const noexcept override { return mode_; }
 
@@ -1302,22 +1509,19 @@ public:
     }
 
     /**
-     * @brief 幂等停机：保证线程安全退出、满足“闭嘴原则”且不提前卸载仍在被异步回调引用的共享内存。
+     * @brief 判断当前线程是否为本 `ShmTransport` 的后台收包线程 `axon_shm_rx`。
      *
-     * 执行顺序（受 `lifecycle_mutex_` 保护）：
-     * 1. `running_.exchange(false)`：幂等拦截重复调用，并阻止新的 `Publish`/`Loan`/`Subscribe`；
-     * 2. 在 `region_lock_` 写锁下移出 `region_` 到局部变量 `region_ref`；
-     * 3. 立即调用 `notifier.Notify(1)` 唤醒可能正休眠在 `WaitFor(50ms)` 的 `rx_thread_`；
-     * 4. `rx_thread_.Join()` 等待接收线程彻底退出，确保不再产生新的投递任务；
-     * 5. 在 `route_lock_` 写锁下将全部订阅槽位 `active = false` 并移出路由表，放锁后逐一
-     * `WaitSlotDrain`；
-     * 6. 释放 `region_ref`，若配置了 `unlink_on_stop` 则清理命名共享内存与唤醒器，最后通知
-     * `kStopped`。
+     * @return 若当前线程为本实例的后台接收线程返回 `true`，否则返回 `false`。
      */
     [[nodiscard]] bool IsInTransportThread() const noexcept override {
         return g_active_shm_rx_transport == this;
     }
 
+    /**
+     * @brief 发起非阻塞异步停机信号，失活全部订阅槽位并唤醒休眠中的后台接收线程。
+     *
+     * @note 适用于在 `axon_shm_rx` 回调线程内触发停机，避免自汇合死锁。
+     */
     void RequestStopAsync() noexcept override {
         running_.store(false, std::memory_order_seq_cst);
         EndpointState cur = state_.load(std::memory_order_acquire);
@@ -1349,6 +1553,16 @@ public:
         }
     }
 
+    /**
+     * @brief 幂等停机：保证线程安全退出、满足闭嘴原则且不提前卸载被异步回调引用的共享内存。
+     *
+     * 执行顺序（受 `lifecycle_mutex_` 保护）：
+     * 1. `running_.exchange(false)`：幂等拦截重复调用并阻止新发包；
+     * 2. 在 `region_lock_` 写锁下移出 `region_` 至局部变量并唤醒休眠中的 `rx_thread_`；
+     * 3. `rx_thread_.Join()` 汇合接收线程并归还本端 Per-Reader 槽位；
+     * 4. 清空路由表并逐一 `WaitSlotDrain` 排空在途回调；
+     * 5. 释放 `region_ref`，按配置 `Unlink` 内核对象并在放锁后通知 `kStopped`。
+     */
     void Stop() noexcept override {
         // 若在 rx_thread_ 的 kInline 回调或 kDegraded 监听器内自调用 Stop()：
         // 严禁自汇合或提前拆映射，仅置 running_=false / state_=kStopping 并唤醒循环自行退出，
@@ -1427,6 +1641,8 @@ public:
 
     /**
      * @brief 查询后端是否处于运行状态（`acquire` 语义，无锁）。
+     *
+     * @return 运行中返回 `true`，已停止或未启动返回 `false`。
      */
     [[nodiscard]] bool IsRunning() const noexcept override {
         return running_.load(std::memory_order_acquire);
@@ -1434,6 +1650,8 @@ public:
 
     /**
      * @brief 查询后端实时链路状态（支持反映 `kReady` / `kDegraded` / `kStopped`）。
+     *
+     * @return 当前端点生命周期状态枚举值。
      */
     [[nodiscard]] EndpointState State() const noexcept override {
         return state_.load(std::memory_order_acquire);
@@ -2161,7 +2379,12 @@ private:
         slot.inflight_cv.Wait(lock, [&slot]() noexcept { return slot.inflight_count == 0U; });
     }
 
-    /// @brief 仅当状态仍等于 `expected` 时原子迁移到 `desired` 并触发回调（绝不覆盖 kStopping/kStopped）。
+    /**
+     * @brief 仅当当前状态等于 `expected` 时原子迁移至 `desired` 并触发状态回调。
+     *
+     * @param expected 期望的当前端点状态（确保绝不覆盖 `kStopping` / `kStopped`）。
+     * @param desired 迁移后的目标端点状态。
+     */
     void TransitionRuntimeState(EndpointState expected, EndpointState desired) noexcept {
         if (state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
@@ -2170,7 +2393,9 @@ private:
     }
 
     /**
-     * @brief 在完全释放内部锁之后，安全触发外部注册的链路状态变更回调（只通知不写 state_、零堆拷贝）。
+     * @brief 在释放内部锁后安全触发外部注册的链路状态变更回调（零堆拷贝且不改写 `state_`）。
+     *
+     * @param state 待通知给外部监听器的最新端点状态。
      */
     void DispatchStateCallback(EndpointState state) noexcept {
         std::shared_ptr<const TransportStateCallback> cb{};

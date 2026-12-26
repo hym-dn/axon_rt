@@ -125,7 +125,11 @@ public:
     /// @brief 显式关闭底层文件句柄（幂等）。
     void Close() noexcept;
 
-    /// @brief 查询文件当前是否处于打开状态。
+    /**
+     * @brief 查询文件当前是否处于打开状态。
+     *
+     * @return 持有有效底层句柄返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsOpen() const noexcept { return handle_ != -1; }
 
 private:

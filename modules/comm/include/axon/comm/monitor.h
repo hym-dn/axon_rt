@@ -33,10 +33,19 @@ public:
     /// @brief 构造未绑定的空监控器。
     CommMonitor() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源监控器句柄与定时采样状态。
+     *
+     * @param other 待转移所有权的源 `CommMonitor` 对象。
+     */
     CommMonitor(CommMonitor&& other) noexcept;
 
-    /// @brief 移动赋值运算符。
+    /**
+     * @brief 移动赋值运算符，先停止当前监控器再接管源对象。
+     *
+     * @param other 待转移所有权的源 `CommMonitor` 对象。
+     * @return 当前对象自身引用。
+     */
     CommMonitor& operator=(CommMonitor&& other) noexcept;
 
     /// @brief 析构函数，自动调用 `Stop()` 取消定时采样。
@@ -55,7 +64,11 @@ public:
     /// @brief 停止周期采样（幂等）。
     void Stop() noexcept;
 
-    /// @brief 查询当前是否正在采样。
+    /**
+     * @brief 查询当前是否正在采样。
+     *
+     * @return 处于周期采样运行态返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsRunning() const noexcept { return running_; }
 
 private:

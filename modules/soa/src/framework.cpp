@@ -33,17 +33,33 @@ constexpr std::uint32_t kDefaultOfferIntervalMs = 500U;
 /// @brief `DiscoveryConfig` 默认租约 TTL（毫秒）。
 constexpr std::uint32_t kDefaultOfferTtlMs = 2000U;
 
+/**
+ * @brief 校验业务线格式枚举值是否落入已知支持的协议范围。
+ *
+ * @param fmt 待校验的 `axon::serde::WireFormat` 枚举值。
+ * @return 枚举值合法返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidWireFormat(axon::serde::WireFormat fmt) noexcept {
     return static_cast<std::uint8_t>(fmt) <=
            static_cast<std::uint8_t>(axon::serde::WireFormat::kSomeIpTlv);
 }
 
+/**
+ * @brief 将传输后端名称归一化（将默认传输别名折叠为空字符串视图，便于域一致性比较）。
+ *
+ * @param name 原始传输后端名称视图。
+ * @return 若等于默认传输名返回空视图，否则原样返回 `name`。
+ */
 [[nodiscard]] std::string_view NormalizeTransportName(std::string_view name) noexcept {
     return (name == axon::comm::CommRuntime::kDefaultTransportName) ? std::string_view{} : name;
 }
 
 /**
  * @brief 严格解析无符号 32 位十进制整数（不允许前导/尾随空白、正负号或溢出）。
+ *
+ * @param text 待解析的十进制数字字符串视图。
+ * @param out 解析成功时写入结果的 32 位无符号整型引用。
+ * @return 全部字符合法且未溢出返回 `true`，否则返回 `false`。
  */
 [[nodiscard]] bool ParseStrictUint32(std::string_view text, std::uint32_t& out) noexcept {
     if (text.empty()) {
@@ -66,6 +82,9 @@ constexpr std::uint32_t kDefaultOfferTtlMs = 2000U;
 
 /**
  * @brief 按“显式配置 > 环境变量（`AXON_*`）> 代码默认值”优先级合并 SOA 配置。
+ *
+ * @param user_config 调用方传入的初始 SOA 配置。
+ * @return 成功返回合并后的 `SoaConfig`；内存分配失败返回 `kInternalError`。
  */
 [[nodiscard]] axon::core::Result<SoaConfig> MergeConfigWithEnv(
     const SoaConfig& user_config) noexcept {
@@ -113,6 +132,12 @@ constexpr std::uint32_t kDefaultOfferTtlMs = 2000U;
     return axon::core::Result<SoaConfig>::Ok(std::move(merged));
 }
 
+/**
+ * @brief 校验合并后的 `SoaConfig` 各项字段（应用名、RPC 超时、线格式与发现配置）是否合法。
+ *
+ * @param cfg 待校验的 SOA 总配置。
+ * @return 全部字段合法返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidSoaConfig(const SoaConfig& cfg) noexcept {
     if (cfg.identity.app_name.empty() || cfg.identity.app_name.size() > detail::kMaxIdentifierLen) {
         return false;

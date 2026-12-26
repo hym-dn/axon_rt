@@ -1,3 +1,8 @@
+/**
+ * @file thread.cpp
+ * @brief 实现跨平台受管线程 RAII 封装 `Thread` 及线程命名/优先级辅助接口。
+ */
+
 #include <axon/osal/thread.h>
 
 #include <algorithm>
@@ -18,6 +23,11 @@ namespace axon::osal {
 
 namespace {
 
+/**
+ * @brief 按相对优先级偏移量尽力调整当前线程的操作系统调度优先级。
+ *
+ * @param priority 相对优先级偏移量（`0` 表示保持默认，正值提高、负值降低）。
+ */
 void ApplyCurrentThreadPriority(std::int32_t priority) noexcept {
     if (priority == 0) {
         return;

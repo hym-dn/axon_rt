@@ -73,6 +73,11 @@ thread_local const InProcTransport* g_stopping_inproc = nullptr;
 struct StoppingInprocGuard {
     const InProcTransport* prev{nullptr};
 
+    /**
+     * @brief 构造 RAII 守卫，标记当前线程正在执行目标 `InProcTransport` 的停机排空。
+     *
+     * @param self 当前正在执行 `Stop()` 的 `InProcTransport` 实例指针。
+     */
     explicit StoppingInprocGuard(const InProcTransport* self) noexcept : prev(g_stopping_inproc) {
         g_stopping_inproc = self;
     }
@@ -107,6 +112,12 @@ struct SubscriptionSlot {
  * 进入回调前在 `inflight_mutex` 保护下检查 `active` 并递增 `inflight_count`：
  * 该顺序与 `Unsubscribe()` / `Stop()` 的“置 `active = false` → 加锁等待 `inflight_count == 0`”
  * 配对，确保退订排空返回后绝不会再有新回调进入。
+ *
+ * @param slot 目标订阅槽位共享指针。
+ * @param header 待交付的通信帧头元数据。
+ * @param payload 待交付的只读载荷字节视图。
+ * @param rx_frames 传输层接收帧数原子计数器。
+ * @param rx_bytes 传输层接收字节数原子计数器。
  */
 void InvokeSlot(const std::shared_ptr<SubscriptionSlot>& slot, const FrameHeader& header,
                 axon::core::ConstByteSpan payload, std::atomic<std::uint64_t>& rx_frames,
@@ -164,6 +175,12 @@ struct FrameSlot {
     std::uint32_t pool_index{0U};
     std::uint32_t next_free{kInvalidPoolIndex};
 
+    /**
+     * @brief 返回指定长度的可写载荷缓冲区视图。
+     *
+     * @param req_size 调用方请求写入的字节数。
+     * @return 当 `req_size > 0` 且底层缓冲区有效时返回对应 `ByteSpan`，否则返回空视图。
+     */
     [[nodiscard]] axon::core::ByteSpan WritableSpan(std::size_t req_size) noexcept {
         if (req_size == 0U || data == nullptr) {
             return axon::core::ByteSpan{};
@@ -171,6 +188,11 @@ struct FrameSlot {
         return axon::core::ByteSpan(data, req_size);
     }
 
+    /**
+     * @brief 返回当前已提交有效载荷的只读字节视图。
+     *
+     * @return 当 `payload_size > 0` 且底层缓冲区有效时返回 `ConstByteSpan`，否则返回空视图。
+     */
     [[nodiscard]] axon::core::ConstByteSpan PayloadSpan() const noexcept {
         if (payload_size == 0U || data == nullptr) {
             return axon::core::ConstByteSpan{};
@@ -192,6 +214,9 @@ struct DispatchNode {
     std::uint32_t pool_index{0U};
     std::uint32_t next_free{kInvalidPoolIndex};
 
+    /**
+     * @brief 在调度线程上执行异步派发任务，回收节点与帧槽位并更新完成计数。
+     */
     void Execute() noexcept;
 };
 
@@ -211,9 +236,16 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         std::size_t max_bytes{0U};
     };
 
+    /**
+     * @brief 默认构造未初始化的异步内存池集合（实际内存分配延迟至 `Init()`）。
+     */
     AsyncPools() = default;
 
-    /// @brief 启动期一次性预分配全部 3 档 Slab 载荷缓冲与空闲链表（运行期零堆分配）。
+    /**
+     * @brief 启动期一次性预分配全部 3 档 Slab 载荷缓冲与空闲链表（运行期零堆分配）。
+     *
+     * @return 预分配并初始化空闲链表成功返回 `true`，内存不足返回 `false`。
+     */
     [[nodiscard]] bool Init() noexcept {
         constexpr std::size_t kTotalArenaBytes = kTier0Capacity * kTier0MaxBytes +
                                                  kTier1Capacity * kTier1MaxBytes +
@@ -258,6 +290,12 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         return true;
     }
 
+    /**
+     * @brief 按载荷字节数选择可容纳该帧的最小预分配 Slab 档位编号。
+     *
+     * @param payload_size 待容纳的载荷字节数。
+     * @return 返回匹配的档位索引（0..2）；超过最大档位容量返回 `kInvalidPoolIndex`。
+     */
     [[nodiscard]] static std::uint32_t SelectTier(std::size_t payload_size) noexcept {
         if (payload_size <= kTier0MaxBytes) {
             return 0U;
@@ -271,7 +309,13 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         return kInvalidPoolIndex;
     }
 
-    /// @brief 从匹配档位借用一个空白 `FrameSlot`（用于两阶段零拷贝 `LoanSendBuffer`）。
+    /**
+     * @brief 从匹配档位借用一个空白 `FrameSlot`（用于两阶段零拷贝 `LoanSendBuffer`）。
+     *
+     * @param payload_size 期望写入的载荷字节数。
+     * @param initial_refs 槽位的初始原子引用计数。
+     * @return 成功返回借出的 `FrameSlot*`；载荷超限或各可用档位均已耗尽返回 `nullptr`。
+     */
     [[nodiscard]] FrameSlot* AcquireEmptyFrame(std::size_t payload_size,
                                                std::uint32_t initial_refs) noexcept {
         const std::uint32_t start_tier = SelectTier(payload_size);
@@ -295,6 +339,14 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         return nullptr;
     }
 
+    /**
+     * @brief 借用一个 `FrameSlot` 并拷贝写入帧头与只读载荷数据，供异步订阅者共享。
+     *
+     * @param header 通信帧头元数据。
+     * @param payload 待拷贝的只读载荷视图。
+     * @param initial_refs 槽位的初始原子引用计数（通常等于异步订阅者数量）。
+     * @return 成功返回已填充的 `FrameSlot*`；槽位不足或载荷超限返回 `nullptr`。
+     */
     [[nodiscard]] FrameSlot* AcquireFrame(const FrameHeader& header,
                                           axon::core::ConstByteSpan payload,
                                           std::uint32_t initial_refs) noexcept {
@@ -309,6 +361,12 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         return slot;
     }
 
+    /**
+     * @brief 根据槽位令牌（索引）查找对应的预分配 `FrameSlot` 指针。
+     *
+     * @param token 由 `LoanSendBuffer` 编码的槽位索引令牌。
+     * @return 索引合法时返回对应 `FrameSlot*`，越界时返回 `nullptr`。
+     */
     [[nodiscard]] FrameSlot* FrameFromToken(std::uint64_t token) noexcept {
         if (token >= kTotalFrameSlots) {
             return nullptr;
@@ -316,6 +374,11 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         return &frame_slots[static_cast<std::size_t>(token)];
     }
 
+    /**
+     * @brief 原子扣减 `FrameSlot` 引用计数，归零时将其归还所属档位空闲链表。
+     *
+     * @param slot 待释放引用的帧槽位指针（允许为 `nullptr`）。
+     */
     void ReleaseFrame(FrameSlot* slot) noexcept {
         if (slot == nullptr) {
             return;
@@ -326,8 +389,20 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         }
     }
 
+    /**
+     * @brief 按槽位令牌查找并释放对应 `FrameSlot` 的一份引用计数。
+     *
+     * @param token 待释放帧槽位的索引令牌。
+     */
     void ReleaseFrameByToken(std::uint64_t token) noexcept { ReleaseFrame(FrameFromToken(token)); }
 
+    /**
+     * @brief 从预分配派发节点池借用一个 `DispatchNode` 并递增在途任务计数。
+     *
+     * @param sub_slot 目标订阅槽位共享指针。
+     * @param frame_slot 已持有引用计数的共享帧槽位指针。
+     * @return 成功返回绑定完毕的 `DispatchNode*`；停机中或节点池耗尽返回 `nullptr`。
+     */
     [[nodiscard]] DispatchNode* AcquireNode(const std::shared_ptr<SubscriptionSlot>& sub_slot,
                                             FrameSlot* frame_slot) noexcept {
         DispatchNode* node = nullptr;
@@ -342,14 +417,17 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
             node->next_free = kInvalidPoolIndex;
             ++pending_tasks;
         }
-
         node->pools = shared_from_this();
         node->slot = sub_slot;
         node->frame = frame_slot;
         return node;
     }
 
-    /// @brief 仅归还派发节点槽位，不递减 `pending_tasks`（用于 `Execute()` 执行前缩短槽位占用）。
+    /**
+     * @brief 仅归还派发节点槽位，不递减 `pending_tasks`（用于 `Execute()` 执行前缩短槽位占用）。
+     *
+     * @param node 待归还至空闲链表的派发节点指针（允许为 `nullptr`）。
+     */
     void ReleaseNodeSlotOnly(DispatchNode* node) noexcept {
         if (node == nullptr) {
             return;
@@ -363,7 +441,11 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         dispatch_free_head = node->pool_index;
     }
 
-    /// @brief 投递失败时回滚已借用节点并递减 `pending_tasks`。
+    /**
+     * @brief 投递失败时回滚已借用节点并递减 `pending_tasks`。
+     *
+     * @param node 投递失败需要回滚归还的派发节点指针（允许为 `nullptr`）。
+     */
     void CancelAcquiredNode(DispatchNode* node) noexcept {
         if (node == nullptr) {
             return;
@@ -402,16 +484,27 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         }
     }
 
+    /**
+     * @brief 重置停机标志，使派发节点池恢复接收新的异步任务借用。
+     */
     void ResetForStart() noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
         stopping = false;
     }
 
+    /**
+     * @brief 标记派发节点池进入停机态，阻止新的异步派发节点借用。
+     */
     void BeginStop() noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(dispatch_mutex);
         stopping = true;
     }
 
+    /**
+     * @brief 阻塞等待全部已入队的异步派发任务执行并释放完毕。
+     *
+     * @param loop 关联的 `EventLoop` 指针，用于检测是否在事件循环线程内以避免自死锁。
+     */
     void WaitDrain(const axon::io::EventLoop* loop) noexcept {
         // 若当前线程就是本池正在执行的异步回调线程或 EventLoop 线程，跳过阻塞等待防止自死锁；
         // 仍在途的任务各自持有 shared_ptr<AsyncPools> 保活，绝不产生 UAF。
@@ -422,6 +515,11 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
         drain_cv.Wait(lock, [this]() noexcept { return pending_tasks == 0U; });
     }
 
+    /**
+     * @brief 将引用计数已归零的帧槽位压回所属 Slab 档位的空闲链表头。
+     *
+     * @param slot 待回收的帧槽位指针。
+     */
     void ReturnFrameToFreeList(FrameSlot* slot) noexcept {
         SlabTier& tier = tiers[slot->tier_id];
         axon::osal::LockGuard<axon::osal::Mutex> guard(tier.mutex);
@@ -444,6 +542,9 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     std::array<DispatchNode, kDispatchPoolCapacity> dispatch_nodes{};
 };
 
+/**
+ * @brief 在异步调度线程上执行回调交付，提前归还派发节点并释放帧引用计数。
+ */
 void DispatchNode::Execute() noexcept {
     // 先把共享所有权移入局部栈变量，确保即便外层立即析构 InProcTransport，对象池与计数器依然存活
     std::shared_ptr<AsyncPools> p = std::move(pools);
@@ -481,17 +582,29 @@ void DispatchNode::Execute() noexcept {
  */
 class InProcTransport final : public ITransport {
 public:
-    /// @brief 构造进程内传输后端，绑定调度器与传输模式（不自动启动）。
+    /**
+     * @brief 构造进程内传输后端，绑定调度器与传输模式（不自动启动）。
+     *
+     * @param ctx 传输后端创建上下文，提供非拥有 `EventLoop` / `ThreadPool` 指针与工作模式。
+     */
     explicit InProcTransport(const TransportCreateContext& ctx) noexcept
         : loop_(ctx.loop), pool_(ctx.pool), mode_(ctx.mode) {}
 
     /// @brief 析构函数，确保所有订阅槽位已失活并排空在途回调。
     ~InProcTransport() noexcept override { Stop(); }
 
-    /// @brief 返回传输后端类型（固定为 `TransportKind::kInProc`）。
+    /**
+     * @brief 返回当前传输后端类型（固定为 `TransportKind::kInProc`）。
+     *
+     * @return 始终返回 `TransportKind::kInProc`。
+     */
     [[nodiscard]] TransportKind Kind() const noexcept override { return TransportKind::kInProc; }
 
-    /// @brief 返回当前传输工作模式（`kGeneral` 或 `kDirect`）。
+    /**
+     * @brief 返回当前传输工作模式（`kGeneral` 或 `kDirect`）。
+     *
+     * @return 构造时绑定的 `TransportMode`。
+     */
     [[nodiscard]] TransportMode Mode() const noexcept override { return mode_; }
 
     /**
@@ -517,7 +630,7 @@ public:
                 if (stopped_cleaned_.load(std::memory_order_acquire)) {
                     break;
                 }
-
+                
                 // 若此前通过 RequestStopAsync() 停止而未调用过 Stop()，在锁外排空残留路由再重试，
                 // 避免持 lifecycle_mutex_ 等待回调导致与回调内 Stop() 互锁。
                 stopping_ = true;
@@ -647,6 +760,11 @@ public:
         stop_cv_.NotifyAll();
     }
 
+    /**
+     * @brief 发起非阻塞异步停机信号，立刻失活全部订阅槽位并阻止新的异步任务投递。
+     *
+     * @note 适用于在回调或受管线程内触发停机，不执行阻塞排空等待，后续仍需外部调用 `Stop()`。
+     */
     void RequestStopAsync() noexcept override {
         running_.store(false, std::memory_order_seq_cst);
         std::shared_ptr<AsyncPools> pools_ref{};
@@ -662,12 +780,20 @@ public:
         }
     }
 
-    /// @brief 查询当前是否处于运行状态。
+    /**
+     * @brief 查询当前进程内传输后端是否处于运行状态。
+     *
+     * @return 运行中返回 `true`，已停止或未启动返回 `false`。
+     */
     [[nodiscard]] bool IsRunning() const noexcept override {
         return running_.load(std::memory_order_acquire);
     }
 
-    /// @brief 注册链路状态变更回调（使用 shared_ptr 快照，释放内部锁后无堆分配触发）。
+    /**
+     * @brief 注册或清除链路状态变更监听器（使用 `shared_ptr` 快照，释放锁后零堆拷贝触发）。
+     *
+     * @param listener 状态变更回调；传入空函数表示取消监听。
+     */
     void SetStateListener(TransportStateCallback listener) noexcept override {
         std::shared_ptr<const TransportStateCallback> boxed{};
         if (listener) {
@@ -683,6 +809,10 @@ public:
 
     /**
      * @brief 两阶段零拷贝第一阶段：从预分配 3 档 Slab 池借用槽位（热路径零堆分配）。
+     *
+     * @param payload_size 期望写入的业务载荷字节数，上限为 `kInProcMaxPayloadBytes`。
+     * @return 成功返回独占 RAII 句柄 `LoanedBuffer`；未运行返回 `kUnavailable`，
+     *         载荷超限返回 `kInvalidArgument`，预分配槽位耗尽返回 `kBufferTooSmall`。
      */
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanSendBuffer(
         std::size_t payload_size) noexcept override {
@@ -727,6 +857,12 @@ public:
 
     /**
      * @brief 两阶段零拷贝第二阶段：直接将已填充的预分配 Slab 槽位零拷贝扇出给所有订阅者。
+     *
+     * @param topic 目标主题名，不能为空。
+     * @param header 通信帧头元数据。
+     * @param buffer 由本实例 `LoanSendBuffer()` 借出的有效发送缓冲区（右值移交所有权）。
+     * @return 成功返回 `Result<void>::Ok()`；未运行返回 `kUnavailable`，
+     *         主题为空、缓冲无效或归属不匹配返回 `kInvalidArgument`。
      */
     [[nodiscard]] axon::core::Result<void> CommitSendBuffer(
         std::string_view topic, const FrameHeader& header,
@@ -1071,7 +1207,11 @@ public:
         return axon::core::Result<void>::Ok();
     }
 
-    /// @brief 采样当前传输层的无锁统计计数快照（收发帧数、字节数与丢帧数）。
+    /**
+     * @brief 采样当前传输层的无锁统计计数快照（收发帧数、字节数与丢帧数）。
+     *
+     * @return 包含收发帧数、字节数与丢帧数的 `CommMetrics` 快照。
+     */
     [[nodiscard]] CommMetrics SnapshotMetrics() const noexcept override {
         CommMetrics m{};
         m.tx_frames = tx_frames_.load(std::memory_order_relaxed);
@@ -1095,6 +1235,8 @@ private:
      *
      * 若当前线程正是该槽位的回调执行线程，说明发生了“回调内自退订”；
      * 此时仅依赖上层已置位的 `active = false` 阻止后续派发并直接返回，防止自死锁。
+     *
+     * @param slot 已被标记失活的订阅槽位引用。
      */
     static void WaitSlotDrain(SubscriptionSlot& slot) noexcept {
         if (g_active_callback_token == slot.token) {
@@ -1104,7 +1246,11 @@ private:
         slot.inflight_cv.Wait(lock, [&slot]() noexcept { return slot.inflight_count == 0U; });
     }
 
-    /// @brief 在释放锁后安全通知外部链路状态监听器（零堆分配拷贝，杜绝 noexcept 路径 OOM）。
+    /**
+     * @brief 在释放锁后安全通知外部链路状态监听器（零堆分配拷贝，杜绝 noexcept 路径 OOM）。
+     *
+     * @param state 待通知的最新端点生命周期状态。
+     */
     void NotifyState(EndpointState state) noexcept {
         std::shared_ptr<const TransportStateCallback> cb{};
         {

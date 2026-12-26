@@ -27,6 +27,12 @@ namespace axon::osal {
 
 namespace {
 
+/**
+ * @brief 校验跨进程通知器逻辑名称是否合法（长度 1~63 且不含路径分隔符与空字符）。
+ *
+ * @param name 待校验的通知器逻辑名称视图。
+ * @return 名称合法返回 `true`，否则返回 `false`。
+ */
 bool IsValidNotifierName(std::string_view name) noexcept {
     if (name.empty() || name.size() >= 64U) {
         return false;
@@ -39,6 +45,13 @@ bool IsValidNotifierName(std::string_view name) noexcept {
     return true;
 }
 
+/**
+ * @brief 将逻辑通知器名称格式化为带平台前缀的底层内核对象名。
+ *
+ * @param name 已通过合法性校验的通知器逻辑名称。
+ * @param out_buf 输出定长字符缓冲区，用于存放以 `'\0'` 结尾的平台对象名。
+ * @return 格式化成功且未截断返回 `true`，否则返回 `false`。
+ */
 bool FormatPlatformNotifierName(std::string_view name, std::array<char, 96U>& out_buf) noexcept {
 #if defined(_WIN32)
     const int written = std::snprintf(out_buf.data(), out_buf.size(), "Local\\axon_evt_%.*s",

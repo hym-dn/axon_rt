@@ -106,16 +106,32 @@ public:
         tail_ = 0U;
     }
 
-    /// @brief 获取当前队列元素个数。
+    /**
+     * @brief 获取当前队列元素个数。
+     *
+     * @return 当前队列中的有效元素数量。
+     */
     [[nodiscard]] std::size_t Size() const noexcept { return count_; }
 
-    /// @brief 获取编译期固定最大容量。
+    /**
+     * @brief 获取编译期固定最大容量。
+     *
+     * @return 队列可容纳的最大元素数量 `kCapacity`。
+     */
     [[nodiscard]] constexpr std::size_t Capacity() const noexcept { return kCapacity; }
 
-    /// @brief 判断队列是否为空。
+    /**
+     * @brief 判断队列是否为空。
+     *
+     * @return 元素个数为 0 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool Empty() const noexcept { return count_ == 0U; }
 
-    /// @brief 判断队列是否已满。
+    /**
+     * @brief 判断队列是否已满。
+     *
+     * @return 元素个数达到 `kCapacity` 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool Full() const noexcept { return count_ >= kCapacity; }
 
 private:

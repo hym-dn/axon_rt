@@ -1,3 +1,8 @@
+/**
+ * @file event_loop.cpp
+ * @brief 实现单线程异步事件循环 `EventLoop` 与单次/周期定时器调度逻辑。
+ */
+
 #include <axon/io/event_loop.h>
 
 #include <algorithm>
@@ -9,13 +14,22 @@ namespace {
 
 thread_local const EventLoop* g_current_event_loop = nullptr;
 
+/**
+ * @brief 维护当前线程所属 `EventLoop` 实例指针的 RAII 作用域守卫。
+ */
 struct CurrentLoopGuard {
-    const EventLoop* prev{nullptr};
+    const EventLoop* prev{nullptr};  ///< 进入当前作用域前保存的上一个事件循环指针
 
+    /**
+     * @brief 将当前线程的循环指针切换为指定 `EventLoop` 实例。
+     *
+     * @param self 当前正在运行的事件循环对象指针。
+     */
     explicit CurrentLoopGuard(const EventLoop* self) noexcept : prev(g_current_event_loop) {
         g_current_event_loop = self;
     }
 
+    /// @brief 析构时恢复当前线程此前保存的事件循环指针。
     ~CurrentLoopGuard() noexcept { g_current_event_loop = prev; }
 };
 
@@ -158,6 +172,15 @@ axon::core::Result<TimerHandle> EventLoop::SchedulePeriodic(axon::osal::Nanoseco
     return ScheduleInternal(interval, interval, true, std::move(task));
 }
 
+/**
+ * @brief 内部统一注册单次或周期定时任务并唤醒事件循环线程。
+ *
+ * @param delay 首次触发的相对延迟时长（单调时钟）。
+ * @param interval 周期触发间隔时长（单次定时任务为 0）。
+ * @param periodic 是否为周期重复定时任务。
+ * @param task 到期后执行的回调对象，不能为空。
+ * @return 成功返回新建定时器句柄 `TimerHandle`；入参无效、循环未运行或内存不足时返回对应错误码。
+ */
 axon::core::Result<TimerHandle> EventLoop::ScheduleInternal(axon::osal::Nanoseconds delay,
                                                             axon::osal::Nanoseconds interval,
                                                             bool periodic,
@@ -236,6 +259,9 @@ axon::core::Result<void> EventLoop::CancelTimer(TimerHandle handle) noexcept {
     return Result<void>::Ok();
 }
 
+/**
+ * @brief 事件循环后台工作线程主循环，负责轮转即时任务队列与到期定时器并在锁外执行回调。
+ */
 void EventLoop::RunLoop() noexcept {
     CurrentLoopGuard loop_guard(this);
 

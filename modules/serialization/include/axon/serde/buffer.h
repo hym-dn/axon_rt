@@ -135,11 +135,20 @@ public:
      */
     explicit BufferWriter(axon::core::ByteSpan buffer) noexcept : buffer_(buffer) {}
 
-    /// @brief 默认移动构造。
-    BufferWriter(BufferWriter&&) noexcept = default;
+    /**
+     * @brief 默认移动构造函数，接管源写入器缓冲视图与游标状态。
+     *
+     * @param other 源写入器对象。
+     */
+    BufferWriter(BufferWriter&& other) noexcept = default;
 
-    /// @brief 默认移动赋值。
-    BufferWriter& operator=(BufferWriter&&) noexcept = default;
+    /**
+     * @brief 默认移动赋值运算符，接管源写入器缓冲视图与游标状态。
+     *
+     * @param other 源写入器对象。
+     * @return 当前写入器对象自身引用。
+     */
+    BufferWriter& operator=(BufferWriter&& other) noexcept = default;
 
     /// @copydoc IByteWriter::Write
     [[nodiscard]] axon::core::Result<void> Write(axon::core::ConstByteSpan data) noexcept override;
@@ -204,7 +213,11 @@ public:
     /// @copydoc IByteWriter::WrittenSize
     [[nodiscard]] std::size_t WrittenSize() const noexcept override { return high_water_mark_; }
 
-    /// @brief 获取测算出的总字节数（等价于 `WrittenSize()`）。
+    /**
+     * @brief 获取测算出的总字节数（等价于 `WrittenSize()`）。
+     *
+     * @return 历史到达的最高写入水位（字节数）。
+     */
     [[nodiscard]] std::size_t TotalSize() const noexcept { return high_water_mark_; }
 
     /// @brief 重置测算游标与水位为 0。

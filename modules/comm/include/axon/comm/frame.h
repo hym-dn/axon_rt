@@ -125,6 +125,11 @@ struct E2ECheckState {
 
 /**
  * @brief 将 12 字节 E2E 保护头写入 `dst_12b`（CRC32 覆盖 `[data_id | counter | user_payload]`）。
+ *
+ * @param data_id 端到端数据标识（小端写入前 4 字节）。
+ * @param counter 单调递增 Alive Counter（小端写入第 4..7 字节）。
+ * @param user_payload 紧随 E2E 头之后的纯业务载荷只读视图（参与 CRC32 计算）。
+ * @param dst_12b 目标可写缓冲区，长度须不少于 `kE2EHeaderBytes`（12 字节）。
  */
 void EncodeE2EHeader(std::uint32_t data_id, std::uint32_t counter,
                      axon::core::ConstByteSpan user_payload,
@@ -132,6 +137,14 @@ void EncodeE2EHeader(std::uint32_t data_id, std::uint32_t counter,
 
 /**
  * @brief 校验带 E2E 保护头的线格式载荷，输出 `E2ECheckStatus` 并剥离 12 字节头得到纯业务载荷。
+ *
+ * @param cfg 端点 E2E 校验配置（含期望 `data_id` 与最大允许跳变间隔 `max_delta_counter`）。
+ * @param frame_flags 帧头 `FrameHeader::flags` 标志位（用于校验 `kFrameFlagE2EProtected`）。
+ * @param wire_payload 入站完整线格式载荷（含 12 字节 E2E 保护头与后续业务载荷）。
+ * @param state 订阅端维护的 Alive Counter 状态（校验通过时原地推进）。
+ * @param out_user_payload 输出剥离 12 字节 E2E 头后的纯业务载荷只读视图。
+ * @return 对应的 `E2ECheckStatus` 校验结果（如 `kOk`/`kInitial`/`kRepeated`/`kWrongSequence`/
+ *         `kError`）。
  */
 [[nodiscard]] E2ECheckStatus VerifyE2EPayload(
     const E2EConfig& cfg, std::uint16_t frame_flags, axon::core::ConstByteSpan wire_payload,

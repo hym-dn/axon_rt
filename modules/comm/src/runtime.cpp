@@ -25,6 +25,11 @@ struct RuntimeSnapshotHub {
     std::vector<std::weak_ptr<ITransport>> transports{};
     std::shared_ptr<RuntimeMetricsStore> metrics{};
 
+    /**
+     * @brief 汇总当前全部活跃传输后端与运行时指标存储的统计快照。
+     *
+     * @return 聚合后的 `CommMetrics` 统计指标值拷贝。
+     */
     [[nodiscard]] CommMetrics Snapshot() const noexcept {
         CommMetrics out{};
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex);
@@ -65,6 +70,11 @@ thread_local const CommRuntime* g_stopping_runtime = nullptr;
 struct StoppingRuntimeGuard {
     const CommRuntime* prev{nullptr};
 
+    /**
+     * @brief 构造 RAII 守卫，标记当前线程正在执行目标 `CommRuntime` 的完整停机排空。
+     *
+     * @param self 当前正在停机的 `CommRuntime` 实例指针。
+     */
     explicit StoppingRuntimeGuard(const CommRuntime* self) noexcept : prev(g_stopping_runtime) {
         g_stopping_runtime = self;
     }
@@ -72,6 +82,11 @@ struct StoppingRuntimeGuard {
     ~StoppingRuntimeGuard() noexcept { g_stopping_runtime = prev; }
 };
 
+/**
+ * @brief 分配跨进程唯一且单调递增的 64 位 RPC 客户端标识。
+ *
+ * @return 高 32 位为进程启动盐值、低 32 位为进程内原子递增序号的客户端 ID。
+ */
 [[nodiscard]] std::uint64_t AllocateProcessUniqueClientId() noexcept {
     static const std::uint32_t kProcessSalt =
         static_cast<std::uint32_t>((axon::osal::CurrentPid() * 2654435761ULL) ^
@@ -80,6 +95,12 @@ struct StoppingRuntimeGuard {
     return (static_cast<std::uint64_t>(kProcessSalt) << 32U) | static_cast<std::uint64_t>(seq);
 }
 
+/**
+ * @brief 规范化传输后端名称，空字符串回退为默认传输名 `kDefaultTransportName`。
+ *
+ * @param name 原始传输后端名称视图。
+ * @return 规范化后的传输后端名称字符串。
+ */
 [[nodiscard]] std::string NormalizeTransportName(std::string_view name) {
     if (name.empty()) {
         return std::string(CommRuntime::kDefaultTransportName);
@@ -375,6 +396,13 @@ axon::core::Result<void> CommRuntime::SetTransportStateListener(
     return axon::core::Result<void>::Ok();
 }
 
+/**
+ * @brief 在已持有 `lifecycle_mutex_` 时判断当前线程是否为本运行时托管的回调或接收线程。
+ *
+ * @return 若当前线程为 `EventLoop`、`ThreadPool` 或任一传输后端的接收线程返回 `true`，
+ *         否则返回 `false`。
+ * @note 调用方须已持有 `lifecycle_mutex_`；同时覆盖正在停机排空中的对象引用。
+ */
 bool CommRuntime::IsOnManagedThreadLocked() const noexcept {
     if (event_loop_ != nullptr && event_loop_->IsInLoopThread()) {
         return true;
@@ -403,6 +431,12 @@ bool CommRuntime::IsOnManagedThreadLocked() const noexcept {
     return false;
 }
 
+/**
+ * @brief 接管运行时全部托管资源、释放生命周期锁并执行确定性反序停机排空。
+ *
+ * @param lock 已锁定 `lifecycle_mutex_` 的独占锁，函数内部会先摘除资源后解锁并唤醒等待方。
+ * @note 按 `Transport -> ThreadPool -> EventLoop` 反序停机并汇合全部受管线程。
+ */
 void CommRuntime::PerformFullStopAndUnlock(axon::osal::UniqueLock& lock) noexcept {
     std::unordered_map<std::string, std::shared_ptr<ITransport>> transports_to_stop{};
     std::shared_ptr<detail::RuntimeSnapshotHub> hub_to_clear{};
@@ -520,6 +554,13 @@ bool CommRuntime::IsRunning() const noexcept {
     return running_;
 }
 
+/**
+ * @brief 在已持有 `lifecycle_mutex_` 时按名称查找已挂载的传输后端实例。
+ *
+ * @param transport_name 目标传输后端名称；为空时解析为配置中的默认传输后端。
+ * @return 找到时返回对应的 `ITransport` 共享指针，未找到或异常时返回空指针。
+ * @note 调用方须已持有 `lifecycle_mutex_`。
+ */
 std::shared_ptr<ITransport> CommRuntime::ResolveTransportLocked(
     std::string_view transport_name) const noexcept {
     try {

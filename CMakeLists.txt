@@ -26,6 +26,7 @@ option(AXON_BUILD_SHARED_LIBS "Build AxonRT modules as shared libraries" ON)
 option(AXON_BUILD_TESTS       "Build unit and integration tests" ON)
 option(AXON_BUILD_EXAMPLES    "Build example applications" ON)
 option(AXON_BUILD_RUNTIME     "Build runtime daemon executables" OFF)
+option(AXON_BUILD_DOCS        "Enable strict Doxygen API documentation target" OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(AxonModule)
@@ -49,4 +50,14 @@ add_subdirectory(modules/soa)
 if(AXON_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(AXON_BUILD_DOCS)
+    find_package(Doxygen REQUIRED)
+    add_custom_target(axon_docs
+        COMMAND "${DOXYGEN_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/docs/Doxyfile"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Generating AxonRT Doxygen API documentation (WARN_AS_ERROR=YES)"
+        VERBATIM
+    )
 endif()

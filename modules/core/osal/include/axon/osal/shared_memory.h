@@ -77,18 +77,34 @@ public:
      */
     void Close() noexcept;
 
-    /// @brief 查询当前是否已成功映射。
+    /**
+     * @brief 查询当前是否已成功映射。
+     *
+     * @return 已建立有效映射返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsOpen() const noexcept { return address_ != nullptr && size_ > 0U; }
 
-    /// @brief 获取共享内存映射字节大小。
+    /**
+     * @brief 获取共享内存映射字节大小。
+     *
+     * @return 已映射区域的字节长度；未映射时返回 `0`。
+     */
     [[nodiscard]] std::size_t Size() const noexcept { return size_; }
 
-    /// @brief 获取可写原始字节视图。
+    /**
+     * @brief 获取可写原始字节视图。
+     *
+     * @return 覆盖整个映射区域的可写 `ByteSpan`；未映射时返回空视图。
+     */
     [[nodiscard]] axon::core::ByteSpan View() noexcept {
         return axon::core::ByteSpan(static_cast<std::uint8_t*>(address_), size_);
     }
 
-    /// @brief 获取只读原始字节视图。
+    /**
+     * @brief 获取只读原始字节视图。
+     *
+     * @return 覆盖整个映射区域的只读 `ConstByteSpan`；未映射时返回空视图。
+     */
     [[nodiscard]] axon::core::ConstByteSpan View() const noexcept {
         return axon::core::ConstByteSpan(static_cast<const std::uint8_t*>(address_), size_);
     }

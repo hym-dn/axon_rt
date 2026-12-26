@@ -74,7 +74,11 @@ public:
     /// @brief 非阻塞请求线程池停止并排空已入队任务（不汇合线程；供工作线程内安全触发停机）。
     void RequestStopAsync() noexcept;
 
-    /// @brief 查询当前调用线程是否正是本线程池的工作线程（无锁、线程安全）。
+    /**
+     * @brief 查询当前调用线程是否正是本线程池的工作线程（无锁、线程安全）。
+     *
+     * @return 若当前线程为本线程池工作线程返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsInWorkerThread() const noexcept;
 
     /**

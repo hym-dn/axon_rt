@@ -30,10 +30,19 @@ public:
     /// @brief 构造未打开的空通知器。
     CrossProcessNotifier() noexcept = default;
 
-    /// @brief 移动构造函数，接管底层内核句柄所有权。
+    /**
+     * @brief 移动构造函数，接管底层内核句柄所有权。
+     *
+     * @param other 源通知器对象，移动后置为空状态。
+     */
     CrossProcessNotifier(CrossProcessNotifier&& other) noexcept;
 
-    /// @brief 移动赋值运算符，先关闭当前句柄再接管源对象。
+    /**
+     * @brief 移动赋值运算符，先关闭当前句柄再接管源对象。
+     *
+     * @param other 源通知器对象，移动后置为空状态。
+     * @return 当前对象引用。
+     */
     CrossProcessNotifier& operator=(CrossProcessNotifier&& other) noexcept;
 
     /// @brief 析构函数，自动关闭底层内核句柄。
@@ -60,7 +69,11 @@ public:
     /// @brief 显式关闭本进程持有的内核句柄（幂等）。
     void Close() noexcept;
 
-    /// @brief 查询通知器是否已成功打开。
+    /**
+     * @brief 查询通知器是否已成功打开。
+     *
+     * @return 持有有效内核事件句柄返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] bool IsOpen() const noexcept { return handle_ != 0; }
 
     /**

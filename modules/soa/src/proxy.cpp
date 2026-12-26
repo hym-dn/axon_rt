@@ -77,6 +77,11 @@ struct FixedSymbolName {
     std::array<char, detail::kMaxIdentifierLen> data{};
     std::uint8_t len{0U};
 
+    /**
+     * @brief 将字符串视图安全拷贝至定长符号槽（超长截断至槽位上限）。
+     *
+     * @param sv 待拷贝的符号名视图。
+     */
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -85,6 +90,11 @@ struct FixedSymbolName {
         len = static_cast<std::uint8_t>(n);
     }
 
+    /**
+     * @brief 返回当前定长符号槽的只读字符串视图（零拷贝）。
+     *
+     * @return 指向内部定长缓冲的 `std::string_view`。
+     */
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -97,6 +107,11 @@ struct FixedTopicName {
     std::array<char, detail::kRouteStackBufSize> data{};
     std::uint16_t len{0U};
 
+    /**
+     * @brief 将字符串视图安全拷贝至定长路由槽（超长截断至槽位上限）。
+     *
+     * @param sv 待拷贝的路由名视图。
+     */
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -105,6 +120,11 @@ struct FixedTopicName {
         len = static_cast<std::uint16_t>(n);
     }
 
+    /**
+     * @brief 返回当前定长路由槽的只读字符串视图（零拷贝）。
+     *
+     * @return 指向内部定长缓冲的 `std::string_view`。
+     */
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -126,6 +146,13 @@ struct DiscoveredSlot {
 static_assert(std::is_trivially_copyable_v<DiscoveredSlot>,
               "DiscoveredSlot 必须保持平凡可拷贝，确保可用性快照与跃迁回调零堆分配");
 
+/**
+ * @brief 从定长 `DiscoveredSlot` 构造零堆只读视图 `DiscoveredServiceView`。
+ *
+ * @param slot 远端服务元数据定长槽位（须在回调视图使用期间保持有效）。
+ * @param availability 写入视图的可用性状态。
+ * @return 借用 `slot` 内部定长字符槽的 `DiscoveredServiceView`。
+ */
 [[nodiscard]] DiscoveredServiceView MakeDiscoveredView(const DiscoveredSlot& slot,
                                                        ServiceAvailability availability) noexcept {
     DiscoveredServiceView view{};
@@ -151,6 +178,13 @@ thread_local detail::ProxyCallbackLink* g_active_proxy_cb = nullptr;
 thread_local detail::ProxyCallbackLink* g_active_avail_cb = nullptr;
 thread_local ActiveSubCallbackFrame* g_active_sub_cb = nullptr;
 
+/**
+ * @brief 统计线程局部代理回调链表中属于目标 `ServiceProxy::Impl` 的重入深度。
+ *
+ * @param head 线程局部回调链表头指针。
+ * @param impl_ptr 目标 `ServiceProxy::Impl` 实例地址。
+ * @return 当前线程匹配的代理回调重入层数。
+ */
 [[nodiscard]] std::size_t CountProxyLinksOnCurrentThread(const detail::ProxyCallbackLink* head,
                                                          const void* impl_ptr) noexcept {
     std::size_t count = 0U;
@@ -162,6 +196,12 @@ thread_local ActiveSubCallbackFrame* g_active_sub_cb = nullptr;
     return count;
 }
 
+/**
+ * @brief 统计当前线程正在执行指定 `EventSubscription::Impl` 回调的自重入深度。
+ *
+ * @param sub_ptr 目标 `EventSubscription::Impl` 实例地址。
+ * @return 当前线程匹配的订阅回调重入层数。
+ */
 [[nodiscard]] std::size_t CountSubFramesOnCurrentThread(const void* sub_ptr) noexcept {
     std::size_t count = 0U;
     for (const ActiveSubCallbackFrame* cur = g_active_sub_cb; cur != nullptr; cur = cur->prev) {
@@ -172,15 +212,33 @@ thread_local ActiveSubCallbackFrame* g_active_sub_cb = nullptr;
     return count;
 }
 
+/**
+ * @brief 将传输后端名称归一化（将默认传输别名折叠为空字符串视图）。
+ *
+ * @param name 原始传输后端名称视图。
+ * @return 若等于默认传输名返回空视图，否则原样返回 `name`。
+ */
 [[nodiscard]] std::string_view NormalizeTransportName(std::string_view name) noexcept {
     return (name == axon::comm::CommRuntime::kDefaultTransportName) ? std::string_view{} : name;
 }
 
+/**
+ * @brief 校验业务线格式枚举值是否落入已知支持的协议范围。
+ *
+ * @param fmt 待校验的 `axon::serde::WireFormat` 枚举值。
+ * @return 枚举值合法返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidWireFormat(axon::serde::WireFormat fmt) noexcept {
     return static_cast<std::uint8_t>(fmt) <=
            static_cast<std::uint8_t>(axon::serde::WireFormat::kSomeIpTlv);
 }
 
+/**
+ * @brief 尽力注销 `ServiceDiscovery` 发现监听（停机竞态仅允许 `kUnavailable`/`kNotFound`）。
+ *
+ * @param discovery 服务发现引擎引用。
+ * @param handle 待注销的发现监听句柄。
+ */
 void StopFindServiceBestEffort(ServiceDiscovery& discovery, FindHandle handle) noexcept {
     if (!handle.IsValid()) {
         return;
@@ -193,6 +251,12 @@ void StopFindServiceBestEffort(ServiceDiscovery& discovery, FindHandle handle) n
     }
 }
 
+/**
+ * @brief 向 `EventLoop` 投递异步任务并显式校验返回值（停机竞态下仅允许 `kUnavailable`）。
+ *
+ * @param loop 目标事件循环引用。
+ * @param task 待投递的异步任务体。
+ */
 void PostEventLoopTaskChecked(axon::io::EventLoop& loop, axon::io::Task task) noexcept {
     const auto res = loop.Post(std::move(task));
     if (!res.HasValue()) {
@@ -212,6 +276,14 @@ struct OneWayPubSlot {
 static_assert(std::is_trivially_copyable_v<OneWayPubSlot>,
               "OneWayPubSlot 必须保持平凡可拷贝，严禁在预分配缓存槽位持有动态或拥有型成员");
 
+/**
+ * @brief 判断 OneWay 发布器缓存槽位是否与目标方法名及 QoS 策略精确匹配。
+ *
+ * @param slot 待检查的预分配缓存槽位。
+ * @param method_name 目标单向方法名视图。
+ * @param qos 调用方请求的发布 QoS 策略。
+ * @return 槽位已占用且方法名、E2E 配置与生存期均一致返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool MatchesOneWaySlot(const OneWayPubSlot& slot, std::string_view method_name,
                                      const axon::comm::QosPolicy& qos) noexcept {
     return slot.occupied && slot.method_name.len == method_name.size() &&
@@ -250,6 +322,11 @@ struct EventSubscription::Impl {
     /// @brief RAII 单订阅回调门卫：入口检查活跃态并登记在途深度，析构时出栈并唤醒 `drain_cv`。
     class ScopedSubGuard : private axon::core::NonMovable {
     public:
+        /**
+         * @brief 尝试进入单订阅回调作用域并在活跃态时递增在途计数。
+         *
+         * @param sub 所属 `EventSubscription::Impl` 强引用。
+         */
         explicit ScopedSubGuard(const std::shared_ptr<Impl>& sub) noexcept : sub_(sub) {
             if (sub_ == nullptr) {
                 return;
@@ -287,6 +364,11 @@ struct EventSubscription::Impl {
             }
         }
 
+        /**
+         * @brief 查询是否成功通过单订阅门卫进入回调执行期。
+         *
+         * @return 订阅处于活跃态且已登记在途计数返回 `true`，否则返回 `false`。
+         */
         [[nodiscard]] bool Entered() const noexcept { return entered_; }
 
     private:
@@ -295,8 +377,27 @@ struct EventSubscription::Impl {
         bool entered_{false};
     };
 
+    /**
+     * @brief 停止底层订阅、同步排空在途回调并按需从所属代理弱引用列表中摘除。
+     *
+     * @param detach_from_proxy 为 `true` 时通知所属 `ServiceProxy::Impl` 清理弱引用槽位。
+     */
     void StopInternal(bool detach_from_proxy) noexcept;
+
+    /**
+     * @brief 在 `EventLoop` 中异步投递订阅创建后的首次状态快照。
+     *
+     * @param proxy 所属 `ServiceProxy::Impl` 强引用。
+     */
     void DeliverInitialStateSnapshot(const std::shared_ptr<ServiceProxy::Impl>& proxy) noexcept;
+
+    /**
+     * @brief 响应目标服务上下线事件，更新订阅状态并按需触发状态回调。
+     *
+     * @param proxy 所属 `ServiceProxy::Impl` 强引用。
+     * @param available 目标服务当前是否在线（`true` 迁移至 `kSubscribed`，`false` 迁移至
+     *                  `kSubscribing`）。
+     */
     void OnServiceAvailabilityChanged(const std::shared_ptr<ServiceProxy::Impl>& proxy,
                                       bool available) noexcept;
 };
@@ -342,6 +443,12 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
     /// @brief RAII 代理级回调门卫：供所有回调路径统一记录在途深度并支持自重入排空。
     class ScopedProxyGuard : private axon::core::NonMovable {
     public:
+        /**
+         * @brief 尝试进入代理级回调作用域并在允许状态下递增在途计数。
+         *
+         * @param impl 所属 `ServiceProxy::Impl` 强引用。
+         * @param allow_during_stopping 是否允许在 `kStopping` 阶段继续进入回调。
+         */
         ScopedProxyGuard(const std::shared_ptr<Impl>& impl, bool allow_during_stopping) noexcept
             : impl_(impl) {
             if (impl_ == nullptr) {
@@ -381,6 +488,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
             }
         }
 
+        /**
+         * @brief 查询是否成功通过代理门卫进入回调执行期。
+         *
+         * @return 已登记代理级在途计数返回 `true`，否则返回 `false`。
+         */
         [[nodiscard]] bool Entered() const noexcept { return entered_; }
 
     private:
@@ -400,11 +512,23 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
             std::weak_ptr<Impl> weak_impl{};
         };
 
+        /**
+         * @brief 获取进程级单例 `ProxyRegistry` 引用。
+         *
+         * @return 单例 `ProxyRegistry` 可变引用。
+         */
         static ProxyRegistry& Instance() noexcept {
             static ProxyRegistry registry{};
             return registry;
         }
 
+        /**
+         * @brief 将运行中的 `ServiceProxy::Impl` 按代理 ID 登记至定长弱引用路由表。
+         *
+         * @param id 进程内唯一的 `ServiceProxy` 实例编号。
+         * @param impl 待登记的 `Impl` 强引用（表内仅保存非拥有 `weak_ptr`）。
+         * @return 登记成功返回 `true`；路由表已满返回 `false`。
+         */
         [[nodiscard]] bool Register(std::uint64_t id, const std::shared_ptr<Impl>& impl) noexcept {
             axon::osal::LockGuard<axon::osal::Mutex> lock(mutex);
             for (Entry& entry : entries) {
@@ -418,6 +542,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
             return false;
         }
 
+        /**
+         * @brief 从进程级弱引用路由表中注销指定代理 ID。
+         *
+         * @param id 待注销的 `ServiceProxy` 实例编号。
+         */
         void Unregister(std::uint64_t id) noexcept {
             axon::osal::LockGuard<axon::osal::Mutex> lock(mutex);
             for (Entry& entry : entries) {
@@ -430,6 +559,12 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
             }
         }
 
+        /**
+         * @brief 按代理 ID 查找并提升运行中的 `Impl` 强引用（热路径 0 堆分配）。
+         *
+         * @param id 目标 `ServiceProxy` 实例编号。
+         * @return 命中且代理存活返回 `std::shared_ptr<Impl>`；否则返回 `nullptr`。
+         */
         [[nodiscard]] std::shared_ptr<Impl> Find(std::uint64_t id) noexcept {
             axon::osal::LockGuard<axon::osal::Mutex> lock(mutex);
             for (const Entry& entry : entries) {
@@ -451,6 +586,9 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         std::uint64_t proxy_id{0U};
         std::uint64_t generation{0U};
 
+        /**
+         * @brief 执行异步初始可用性快照投递任务（通过 `ProxyRegistry` 零堆查找存活 `Impl`）。
+         */
         void operator()() const noexcept {
             const auto impl = ProxyRegistry::Instance().Find(proxy_id);
             if (impl != nullptr) {
@@ -470,6 +608,9 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         std::uint64_t proxy_id{0U};
         std::uint64_t sub_id{0U};
 
+        /**
+         * @brief 执行异步订阅初始状态投递任务（通过 `ProxyRegistry` 定位代理与目标订阅）。
+         */
         void operator()() const noexcept {
             const auto impl = ProxyRegistry::Instance().Find(proxy_id);
             if (impl == nullptr) {
@@ -486,6 +627,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
     static_assert(sizeof(SubStateSnapshotTask) <= 16U,
                   "SubStateSnapshotTask 必须 <= 16B 以落入全平台 std::function SBO");
 
+    /**
+     * @brief 从代理弱引用订阅列表中摘除指定订阅 ID 及已失效槽位。
+     *
+     * @param target_sub_id 待摘除的事件订阅编号。
+     */
     void DetachSubscription(std::uint64_t target_sub_id) noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex);
         for (auto& weak_sub : subscriptions) {
@@ -496,6 +642,12 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         }
     }
 
+    /**
+     * @brief 按订阅编号查找仍存活的 `EventSubscription::Impl` 强引用。
+     *
+     * @param target_sub_id 目标事件订阅编号。
+     * @return 命中且存活返回强引用；未找到或已销毁返回 `nullptr`。
+     */
     [[nodiscard]] std::shared_ptr<EventSubscription::Impl> FindSubscriptionById(
         std::uint64_t target_sub_id) const noexcept {
         axon::osal::LockGuard<axon::osal::Mutex> guard(mutex);
@@ -508,6 +660,14 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         return nullptr;
     }
 
+    /**
+     * @brief 在锁外安全执行服务可用性用户回调，退出时递减在途计数并唤醒排空等待方。
+     *
+     * @param cb 已快照的非拥有可用性回调描述符。
+     * @param event_avail 本次通知的可用性事件（可含 `kRestarted`）。
+     * @param snapshot 远端服务元数据定长快照槽位。
+     * @param view_avail 写入 `DiscoveredServiceView` 的常驻可用性状态。
+     */
     void InvokeAvailCallbackUnlocked(AvailabilityCallback cb, ServiceAvailability event_avail,
                                      const DiscoveredSlot& snapshot,
                                      ServiceAvailability view_avail) noexcept {
@@ -542,6 +702,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         drain_cv.NotifyAll();
     }
 
+    /**
+     * @brief 在 `EventLoop` 中按代次校验并异步交付可用性回调的初始状态快照。
+     *
+     * @param expected_gen 注册回调时分配的期望代次（防旧任务干扰新回调）。
+     */
     void DeliverInitialAvailabilitySnapshot(std::uint64_t expected_gen) noexcept {
         AvailabilityCallback cb{};
         DiscoveredSlot snapshot{};
@@ -562,6 +727,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         InvokeAvailCallbackUnlocked(cb, cur_avail, snapshot, cur_avail);
     }
 
+    /**
+     * @brief 以栈上定长批次向全部关联 `EventSubscription` 分发服务可用性变更（零堆、无锁嵌套）。
+     *
+     * @param available 目标服务当前是否在线。
+     */
     void NotifySubscriptionsAvailabilityUnlocked(bool available) noexcept {
         const auto self = shared_from_this();
         std::size_t cursor = 0U;
@@ -596,6 +766,12 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         }
     }
 
+    /**
+     * @brief 处理来自 `ServiceDiscovery` 的服务上下线及重启事件并驱动代理与订阅状态迁移。
+     *
+     * @param event_avail 服务发现上报的可用性事件。
+     * @param info 触发本次事件的远端服务只读零拷贝视图。
+     */
     void OnDiscoveryEvent(ServiceAvailability event_avail,
                           const DiscoveredServiceView& info) noexcept {
         if (NormalizeTransportName(info.transport_name) != normalized_transport.View()) {
@@ -696,6 +872,13 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
         }
     }
 
+    /**
+     * @brief `ServiceDiscovery` 非拥有回调静态跳板：提升强引用并转发至 `OnDiscoveryEvent`。
+     *
+     * @param user_data 指向 `ServiceProxy::Impl` 的不透明上下文指针。
+     * @param avail 服务发现上报的可用性事件。
+     * @param info 远端服务只读零拷贝视图。
+     */
     static void OnDiscoveryEventStatic(void* user_data, ServiceAvailability avail,
                                        const DiscoveredServiceView& info) noexcept {
         auto* impl = static_cast<Impl*>(user_data);
@@ -711,6 +894,11 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
 // EventSubscription::Impl 成员方法实现
 // =================================================================================================
 
+/**
+ * @brief 停止底层订阅、同步排空在途回调并按需从所属代理弱引用列表中摘除。
+ *
+ * @param detach_from_proxy 为 `true` 时通知所属 `ServiceProxy::Impl` 清理弱引用槽位。
+ */
 void EventSubscription::Impl::StopInternal(bool detach_from_proxy) noexcept {
     const std::size_t self_sub = CountSubFramesOnCurrentThread(this);
     {
@@ -752,6 +940,11 @@ void EventSubscription::Impl::StopInternal(bool detach_from_proxy) noexcept {
     }
 }
 
+/**
+ * @brief 在 `EventLoop` 中异步投递订阅创建后的首次状态快照。
+ *
+ * @param proxy 所属 `ServiceProxy::Impl` 强引用。
+ */
 void EventSubscription::Impl::DeliverInitialStateSnapshot(
     const std::shared_ptr<ServiceProxy::Impl>& proxy) noexcept {
     ServiceProxy::Impl::ScopedProxyGuard proxy_guard(proxy, false);
@@ -800,6 +993,12 @@ void EventSubscription::Impl::DeliverInitialStateSnapshot(
     }
 }
 
+/**
+ * @brief 响应目标服务上下线事件，更新订阅状态并按需触发状态回调。
+ *
+ * @param proxy 所属 `ServiceProxy::Impl` 强引用。
+ * @param available 目标服务当前是否在线。
+ */
 void EventSubscription::Impl::OnServiceAvailabilityChanged(
     const std::shared_ptr<ServiceProxy::Impl>& proxy, bool available) noexcept {
     ServiceProxy::Impl::ScopedProxyGuard proxy_guard(proxy, false);
@@ -910,6 +1109,11 @@ std::string_view EventSubscription::EventName() const noexcept {
 // ServiceProxy::AsyncCallbackScope 与内部辅助实现
 // =================================================================================================
 
+/**
+ * @brief 构造异步 RPC 回调门卫：在代理未进入 `kStopped` 时登记在途计数与线程局部重入节点。
+ *
+ * @param impl 所属 `ServiceProxy::Impl` 强引用。
+ */
 ServiceProxy::AsyncCallbackScope::AsyncCallbackScope(std::shared_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {
     if (impl_ == nullptr) {
@@ -1149,22 +1353,47 @@ axon::core::Result<void> ServiceProxy::WaitForAvailable(axon::osal::Milliseconds
     return axon::core::Result<void>::Err(MakeSoaError(axon::core::StatusCode::kTimeout));
 }
 
+/**
+ * @brief 获取当前代理生效的序列化编解码配置。
+ *
+ * @return 生效的 `axon::serde::CodecConfig` 只读引用。
+ */
 const axon::serde::CodecConfig& ServiceProxy::ActiveCodecConfig() const noexcept {
     return CodecForImpl(impl_);
 }
 
+/**
+ * @brief 读取指定 `ServiceProxy::Impl` 生效的序列化编解码配置（空指针回退紧凑二进制）。
+ *
+ * @param impl_ref 目标代理内部实现强引用。
+ * @return 生效的 `axon::serde::CodecConfig` 只读引用。
+ */
 const axon::serde::CodecConfig& ServiceProxy::CodecForImpl(
     const std::shared_ptr<Impl>& impl_ref) noexcept {
     static const axon::serde::CodecConfig kDefaultCodec = axon::serde::CodecConfig::CompactBinary();
     return (impl_ref != nullptr) ? impl_ref->rpc_qos.codec : kDefaultCodec;
 }
 
+/**
+ * @brief 无锁读取当前已发现服务端实例的单调发布代次（用于 `FieldProxy` 跨重启版本重置）。
+ *
+ * @param impl_ref 目标代理内部实现强引用。
+ * @return 最近一次在线服务实例的 `provider_epoch`；未发现或空指针返回 `0`。
+ */
 std::uint64_t ServiceProxy::CurrentProviderEpoch(const std::shared_ptr<Impl>& impl_ref) noexcept {
     return (impl_ref != nullptr)
                ? impl_ref->provider_epoch_atomic.load(std::memory_order_acquire)
                : 0U;
 }
 
+/**
+ * @brief 校验 `FieldProxy` 创建入参（代理活跃态、字段名与 Notifier 传输域一致性）。
+ *
+ * @param impl_ref 目标代理内部实现强引用。
+ * @param field_name 字段逻辑名（`1..58B`，禁止 `__` 前缀）。
+ * @param notifier_qos 字段 Notifier 订阅 QoS 配置。
+ * @return 全部合法返回 `StatusCode::kOk`；否则返回 `kUnavailable` 或 `kInvalidArgument`。
+ */
 axon::core::StatusCode ServiceProxy::ValidateFieldSetup(
     const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
     const axon::comm::QosPolicy& notifier_qos) noexcept {
@@ -1187,6 +1416,20 @@ axon::core::StatusCode ServiceProxy::ValidateFieldSetup(
     return axon::core::StatusCode::kOk;
 }
 
+/**
+ * @brief 为 `FieldProxy::Get`/`Set` 执行前置校验、零堆拼装内部 RPC 方法名并解析生效超时。
+ *
+ * @param impl_ref 目标代理内部实现强引用。
+ * @param field_name 字段逻辑名（`1..58B`，禁止 `__` 前缀）。
+ * @param is_setter 为 `true` 生成 `__set_<field>`，为 `false` 生成 `__get_<field>`。
+ * @param timeout 调用方请求的超时时长（`0ms` 表示使用代理默认超时）。
+ * @param method_buf 调用方提供的定长字符缓冲（用于存放格式化后的内部方法名）。
+ * @param method_buf_cap `method_buf` 的字节容量（须 `>= 64B`）。
+ * @param out_rpc_service 输出目标 RPC 服务名只读视图。
+ * @param out_method_name 输出指向 `method_buf` 的内部 RPC 方法名只读视图。
+ * @param out_client 输出底层 `axon::comm::RpcClient` 指针。
+ * @return 校验通过返回生效超时时长；失败返回对应 `ErrorCode`。
+ */
 axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareFieldRpcCall(
     const std::shared_ptr<Impl>& impl_ref, std::string_view field_name, bool is_setter,
     axon::osal::Milliseconds timeout, char* method_buf, std::size_t method_buf_cap,
@@ -1239,6 +1482,17 @@ axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareFieldRpcCall(
     return axon::core::Result<axon::osal::Milliseconds>::Ok(effective_timeout);
 }
 
+/**
+ * @brief 为同步/异步 Method RPC 调用执行前置参数、受管线程与在线态校验并解析生效超时。
+ *
+ * @param impl_ref 目标代理内部实现强引用。
+ * @param method_name 目标方法逻辑名（`1..64B`，禁止 `__` 前缀）。
+ * @param timeout 调用方请求的超时时长（`0ms` 表示使用代理默认超时）。
+ * @param check_managed_thread 为 `true` 时拦截 `CommRuntime` 受管回调线程调用（防死锁）。
+ * @param out_rpc_service 输出目标 RPC 服务名只读视图。
+ * @param out_client 输出底层 `axon::comm::RpcClient` 指针。
+ * @return 校验通过返回生效超时时长；失败返回对应 `ErrorCode`。
+ */
 axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareRpcCall(
     const std::shared_ptr<Impl>& impl_ref, std::string_view method_name,
     axon::osal::Milliseconds timeout, bool check_managed_thread, std::string_view& out_rpc_service,
@@ -1277,6 +1531,14 @@ axon::core::Result<axon::osal::Milliseconds> ServiceProxy::PrepareRpcCall(
     return axon::core::Result<axon::osal::Milliseconds>::Ok(effective_timeout);
 }
 
+/**
+ * @brief 解析或按需创建并缓存单向 OneWay 方法的底层 `Publisher`（稳态命中零堆分配）。
+ *
+ * @param method_name 目标单向方法逻辑名（`1..64B`，禁止 `__` 前缀）。
+ * @param qos 调用方请求的发布 QoS 策略（传输域与线格式对齐代理配置）。
+ * @param out_service_available 输出当前目标服务是否在线（离线时返回 `Ok(nullptr)`）。
+ * @return 成功且服务在线返回共享 `Publisher`；服务离线返回 `Ok(nullptr)`；失败返回错误码。
+ */
 axon::core::Result<std::shared_ptr<axon::comm::Publisher>> ServiceProxy::ResolveOneWayPublisher(
     std::string_view method_name, const axon::comm::QosPolicy& qos,
     bool& out_service_available) noexcept {
@@ -1437,6 +1699,19 @@ axon::core::Result<std::shared_ptr<axon::comm::Publisher>> ServiceProxy::Resolve
     return axon::core::Result<std::shared_ptr<axon::comm::Publisher>>::Ok(std::move(result_pub));
 }
 
+/**
+ * @brief 通用 Event / Field Notifier 主题订阅创建实现（含门卫包装、E2E 状态机与初始状态投递）。
+ *
+ * @param impl 所属 `ServiceProxy::Impl` 强引用。
+ * @param symbol_name 事件名或字段名视图。
+ * @param is_field 为 `true` 订阅 Field Notifier 主题，为 `false` 订阅 Event 主题。
+ * @param qos 订阅 QoS 策略（通信域与线格式对齐代理配置）。
+ * @param use_e2e_sm 是否启用 `E2EStateMachine` 滑动窗口状态机。
+ * @param sm_cfg E2E 状态机门槛配置（仅在 `use_e2e_sm == true` 时校验并生效）。
+ * @param state_cb 可选的非拥有订阅状态变更回调描述符。
+ * @param dispatcher 帧载荷反序列化与业务派发回调。
+ * @return 成功返回就绪的 `EventSubscription`；失败回滚占位并返回对应 `ErrorCode`。
+ */
 axon::core::Result<EventSubscription> ServiceProxy::SubscribeTopicCommon(
     const std::shared_ptr<Impl>& impl, std::string_view symbol_name, bool is_field,
     const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,
@@ -1609,6 +1884,17 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeTopicCommon(
     return axon::core::Result<EventSubscription>::Ok(EventSubscription(std::move(sub_impl)));
 }
 
+/**
+ * @brief 订阅 Event 主题的内部转发入口（委托 `SubscribeTopicCommon` 完成创建）。
+ *
+ * @param event_name 事件逻辑名视图（`1..64B`，禁止 `__` 前缀）。
+ * @param qos 订阅 QoS 策略。
+ * @param use_e2e_sm 是否启用 `E2EStateMachine`。
+ * @param sm_cfg E2E 状态机门槛配置。
+ * @param state_cb 可选的非拥有订阅状态变更回调描述符。
+ * @param dispatcher 帧载荷反序列化与业务派发回调。
+ * @return 成功返回就绪的 `EventSubscription`；失败返回对应 `ErrorCode`。
+ */
 axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
     std::string_view event_name, const axon::comm::QosPolicy& qos, bool use_e2e_sm,
     const E2ESmConfig& sm_cfg, SubscriptionStateCallback state_cb,
@@ -1617,6 +1903,18 @@ axon::core::Result<EventSubscription> ServiceProxy::SubscribeEventInternal(
                                 std::move(dispatcher));
 }
 
+/**
+ * @brief 订阅 Field Notifier 主题的内部转发入口（供 `FieldProxy` 委托调用）。
+ *
+ * @param impl_ref 所属 `ServiceProxy::Impl` 强引用。
+ * @param field_name 字段逻辑名视图（`1..58B`，禁止 `__` 前缀）。
+ * @param qos 订阅 QoS 策略。
+ * @param use_e2e_sm 是否启用 `E2EStateMachine`。
+ * @param sm_cfg E2E 状态机门槛配置。
+ * @param state_cb 可选的非拥有订阅状态变更回调描述符。
+ * @param dispatcher 帧载荷反序列化与业务派发回调。
+ * @return 成功返回就绪的 `EventSubscription`；失败返回对应 `ErrorCode`。
+ */
 axon::core::Result<EventSubscription> ServiceProxy::SubscribeFieldInternal(
     const std::shared_ptr<Impl>& impl_ref, std::string_view field_name,
     const axon::comm::QosPolicy& qos, bool use_e2e_sm, const E2ESmConfig& sm_cfg,

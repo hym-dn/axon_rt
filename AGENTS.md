@@ -20,7 +20,7 @@
 - **无异常核心路径**：公开 API 禁止抛异常，统一返回 `[[nodiscard]] axon::core::Result<T, ErrorCode>`，三方异常必须在适配器边界捕获并转换。
 - **内存与并发确定性**：禁止裸 `new`/`delete`/`malloc`/`free` 与 `std::thread::detach()`；热路径禁止隐式堆分配，析构前必须显式 `Stop()` 并 `join()`。
 - **类型与安全门禁**：协议字段使用定宽整数，禁止 C 风格强转与不安全 C 字符串函数；以 `.clang-format` / `.clang-tidy` 及高严格告警为准。
-- **中文 Doxygen 注释**：所有公开头文件（`include/axon/**`）必须具备规范的中文 Doxygen 注释（`@file`/`@brief`/`@param`/`@return`/`@note`）。
+- **中文 Doxygen 注释**：`modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）与实现源码（`src/**`）均必须具备规范的中文 Doxygen 注释（`@file`/`@brief`/`@tparam`/`@param`/`@return`/`@note`；已在公开头文件文档化的类外定义不在 `.cpp` 重复 `@param`/`@return`）。
 
 ## 2.5 量产级交付硬红线（严禁过渡凑合方案）
 

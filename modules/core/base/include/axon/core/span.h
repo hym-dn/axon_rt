@@ -78,16 +78,32 @@ public:
     template <typename U, std::enable_if_t<std::is_convertible_v<U (*)[], T (*)[]>, int> = 0>
     constexpr Span(const Span<U>& other) noexcept : data_(other.Data()), size_(other.Size()) {}
 
-    /// @brief 获取底层连续内存起始指针。
+    /**
+     * @brief 获取底层连续内存起始指针。
+     *
+     * @return 指向首元素的指针；空视图可能返回 `nullptr`。
+     */
     [[nodiscard]] constexpr Pointer Data() const noexcept { return data_; }
 
-    /// @brief 获取视图包含的元素数量。
+    /**
+     * @brief 获取视图包含的元素数量。
+     *
+     * @return 视图覆盖的元素个数。
+     */
     [[nodiscard]] constexpr SizeType Size() const noexcept { return size_; }
 
-    /// @brief 获取视图覆盖的总字节数。
+    /**
+     * @brief 获取视图覆盖的总字节数。
+     *
+     * @return `Size() * sizeof(T)` 计算得到的总字节长度。
+     */
     [[nodiscard]] constexpr SizeType SizeBytes() const noexcept { return size_ * sizeof(T); }
 
-    /// @brief 判断视图是否为空。
+    /**
+     * @brief 判断视图是否为空。
+     *
+     * @return 元素数量为 0 返回 `true`，否则返回 `false`。
+     */
     [[nodiscard]] constexpr bool Empty() const noexcept { return size_ == 0U; }
 
     /**
@@ -148,10 +164,18 @@ public:
         return Subspan(size_ - count, count);
     }
 
-    /// @brief 返回指向首元素的迭代器（支持范围 for 循环）。
+    /**
+     * @brief 返回指向首元素的迭代器（支持范围 for 循环）。
+     *
+     * @return 指向视图起始位置的随机访问迭代器。
+     */
     [[nodiscard]] constexpr Iterator begin() const noexcept { return data_; }
 
-    /// @brief 返回尾后迭代器（支持范围 for 循环）。
+    /**
+     * @brief 返回尾后迭代器（支持范围 for 循环）。
+     *
+     * @return 指向视图末尾之后位置的随机访问迭代器；底层指针为空时返回 `nullptr`。
+     */
     [[nodiscard]] constexpr Iterator end() const noexcept {
         return data_ != nullptr ? data_ + size_ : nullptr;
     }

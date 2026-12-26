@@ -41,7 +41,11 @@ public:
     /// @brief 构造未启动的空线程对象。
     Thread() noexcept = default;
 
-    /// @brief 移动构造函数。
+    /**
+     * @brief 移动构造函数，接管源线程对象的执行句柄。
+     *
+     * @param other 源线程对象，移动后置为不可汇合状态。
+     */
     Thread(Thread&& other) noexcept = default;
 
     /**

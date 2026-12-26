@@ -1,3 +1,8 @@
+/**
+ * @file buffer.cpp
+ * @brief 实现序列化缓冲区读写游标 `BufferWriter`、`SizingWriter` 与 `BufferReader`。
+ */
+
 #include <axon/serde/buffer.h>
 
 #include <cstring>
@@ -12,6 +17,14 @@ using axon::core::MakeError;
 using axon::core::Result;
 using axon::core::StatusCode;
 
+/**
+ * @brief 根据基准位置与有符号偏移计算目标游标位置，并校验不发生下溢或越界。
+ *
+ * @param base 偏移计算的起始基准字节位置。
+ * @param offset 相对基准的有符号字节偏移量（可为正、零或负）。
+ * @param limit 允许到达的最大有效字节位置上限。
+ * @return 合法时返回目标字节位置；超出上限返回 `kBufferTooSmall`，低于 0 返回 `kInvalidArgument`。
+ */
 [[nodiscard]] Result<std::size_t> ComputeSeekTarget(std::size_t base, std::int64_t offset,
                                                     std::size_t limit) noexcept {
     if (offset >= 0) {

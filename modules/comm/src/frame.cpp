@@ -1,3 +1,8 @@
+/**
+ * @file frame.cpp
+ * @brief 通信帧头编解码、端点哈希计算与 E2E 端到端保护实现。
+ */
+
 #include <axon/comm/frame.h>
 
 #include <axon/core/crc.h>
@@ -13,6 +18,12 @@ constexpr std::uint64_t kFnv1aOffsetBasis = 14695981039346656037ULL;
 constexpr std::uint64_t kFnv1aPrime = 1099511628211ULL;
 constexpr std::size_t kCrcCoveredBytes = 36U;
 
+/**
+ * @brief 校验原始帧类型字节是否属于协议已定义的 `FrameType` 枚举值。
+ *
+ * @param raw_type 帧头中解码得到的原始帧类型字节。
+ * @return 若为合法的 `FrameType` 值返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidFrameType(std::uint8_t raw_type) noexcept {
     switch (static_cast<FrameType>(raw_type)) {
         case FrameType::kPublish:
@@ -26,6 +37,12 @@ constexpr std::size_t kCrcCoveredBytes = 36U;
     }
 }
 
+/**
+ * @brief 将帧头前 36 字节（不含尾部 CRC32）按规范小端序序列化至目标缓冲区。
+ *
+ * @param header 待序列化的通信帧头结构。
+ * @param dst 目标写入缓冲区，调用方须确保长度不少于 `kCrcCoveredBytes`（36 字节）。
+ */
 void SerializeHeaderPrefix(const FrameHeader& header, axon::core::ByteSpan dst) noexcept {
     (void)axon::core::WriteLittleEndian32(dst.Subspan(0U, 4U), header.magic);
     dst[4] = header.version;

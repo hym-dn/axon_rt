@@ -121,25 +121,49 @@ public:
     /// @brief 析构函数：若未提交则自动触发回滚。
     ~LoanedBuffer() noexcept { Abort(); }
 
-    /// @brief 获取可写业务载荷视图。
+    /**
+     * @brief 获取可写业务载荷视图。
+     *
+     * @return 指向当前可写业务载荷区间的 `ByteSpan`；无效缓冲返回空视图。
+     */
     [[nodiscard]] axon::core::ByteSpan PayloadSpan() noexcept { return payload_; }
 
-    /// @brief 获取只读业务载荷视图。
+    /**
+     * @brief 获取只读业务载荷视图。
+     *
+     * @return 指向当前业务载荷区间的只读 `ConstByteSpan`；无效缓冲返回空视图。
+     */
     [[nodiscard]] axon::core::ConstByteSpan ConstPayloadSpan() const noexcept {
         return axon::core::ConstByteSpan(payload_.Data(), payload_.Size());
     }
 
-    /// @brief 获取借用缓冲区字节长度。
+    /**
+     * @brief 获取借用缓冲区字节长度。
+     *
+     * @return 当前对外暴露的业务载荷区字节数。
+     */
     [[nodiscard]] std::size_t Size() const noexcept { return payload_.Size(); }
 
-    /// @brief 获取后端槽位/票据标识。
+    /**
+     * @brief 获取后端槽位/票据标识。
+     *
+     * @return 底层传输后端分配的槽位或票据编号。
+     */
     [[nodiscard]] std::uint64_t SlotToken() const noexcept { return slot_token_; }
 
-    /// @brief 获取底层内存持有者只读地址（供后端在 `CommitSendBuffer`
-    /// 时校验归属权，防跨通道混交）。
+    /**
+     * @brief 获取底层内存持有者只读地址（供后端在 `CommitSendBuffer`
+     *        时校验归属权，防跨通道混交）。
+     *
+     * @return 底层内存持有者的不透明只读指针；无持有者时返回 `nullptr`。
+     */
     [[nodiscard]] const void* OwnerPtr() const noexcept { return owner_.get(); }
 
-    /// @brief 查询借用缓冲是否有效（允许 0 字节载荷）。
+    /**
+     * @brief 查询借用缓冲是否有效（允许 0 字节载荷）。
+     *
+     * @return 处于有效待提交状态返回 `true`，已提交、已中止或默认构造返回 `false`。
+     */
     [[nodiscard]] bool Valid() const noexcept { return valid_; }
 
     /// @brief 标记本缓冲已提交，取消析构时的自动回滚（供 `CommitSendBuffer` 内部调用）。
@@ -151,7 +175,11 @@ public:
         valid_ = false;
     }
 
-    /// @brief 在缓冲头部预留固定协议前缀（如 12B E2E 头），对外仅暴露后半段业务载荷视图。
+    /**
+     * @brief 在缓冲头部预留固定协议前缀（如 12B E2E 头），对外仅暴露后半段业务载荷视图。
+     *
+     * @param bytes 期望预留的前缀字节数（须位于 `(0, Size()]` 区间，否则忽略）。
+     */
     void ReservePrefix(std::size_t bytes) noexcept {
         if (bytes == 0U || bytes > payload_.Size()) {
             return;
@@ -170,7 +198,11 @@ public:
         prefix_bytes_ = 0U;
     }
 
-    /// @brief 查询当前已预留的协议前缀字节数。
+    /**
+     * @brief 查询当前已预留的协议前缀字节数。
+     *
+     * @return 累计通过 `ReservePrefix()` 预留的前缀字节数。
+     */
     [[nodiscard]] std::size_t PrefixBytes() const noexcept { return prefix_bytes_; }
 
     /// @brief 显式放弃本次借用并释放底层槽位（幂等）。
@@ -216,15 +248,36 @@ public:
 
     virtual ~IDirectRpcTransport() noexcept = default;
 
-    /// @brief 在原生协议栈注册服务端方法。
+    /**
+     * @brief 在原生协议栈注册服务端方法。
+     *
+     * @param service 服务逻辑名称（不能为空）。
+     * @param method 方法名称（不能为空）。
+     * @param handler 原生协议栈入站请求处理回调（不能为空）。
+     * @return 成功返回用于注销的 `SubscriptionToken`；失败返回对应 `ErrorCode`。
+     */
     [[nodiscard]] virtual axon::core::Result<SubscriptionToken> RegisterMethod(
         std::string_view service, std::string_view method, DirectRpcHandler handler) noexcept = 0;
 
-    /// @brief 从原生协议栈注销服务端方法。
+    /**
+     * @brief 从原生协议栈注销服务端方法。
+     *
+     * @param token 此前由 `RegisterMethod()` 返回的注册令牌。
+     * @return 成功注销返回 `Result<void>::Ok()`；未找到返回 `kNotFound`。
+     */
     [[nodiscard]] virtual axon::core::Result<void> UnregisterMethod(
         SubscriptionToken token) noexcept = 0;
 
-    /// @brief 经原生协议栈发起异步 RPC 调用。
+    /**
+     * @brief 经原生协议栈发起异步 RPC 调用。
+     *
+     * @param service 目标服务逻辑名称。
+     * @param method 目标方法名称。
+     * @param request 请求业务载荷只读视图。
+     * @param timeout 最大等待时长（单调时钟）。
+     * @param callback 响应或超时结果回调（不能为空）。
+     * @return 成功受理返回 `Result<void>::Ok()`；同步失败返回对应 `ErrorCode` 且不触发回调。
+     */
     [[nodiscard]] virtual axon::core::Result<void> AsyncCall(
         std::string_view service, std::string_view method, axon::core::ConstByteSpan request,
         axon::osal::Milliseconds timeout, DirectRpcCallback callback) noexcept = 0;
@@ -280,6 +333,8 @@ public:
 
     /**
      * @brief 查询当前调用线程是否为该传输后端内部收包/回调线程（无锁、用于防自汇合）。
+     *
+     * @return 若当前线程为本传输后端内部收包/回调线程返回 `true`，否则返回 `false`。
      */
     [[nodiscard]] virtual bool IsInTransportThread() const noexcept { return false; }
 

@@ -1,3 +1,8 @@
+/**
+ * @file rpc.cpp
+ * @brief RPC 上下文 `RpcContext`、服务端 `RpcServer` 与客户端 `RpcClient` 实现。
+ */
+
 #include <axon/comm/rpc.h>
 
 #include <axon/comm/runtime.h>
@@ -24,6 +29,13 @@ constexpr std::size_t kReplyClientIdBytes = 8U;
 constexpr std::size_t kRpcErrorPayloadBytes = 4U;
 constexpr std::size_t kStackReqTopicBytes = 256U;
 
+/**
+ * @brief 按统一路由规则拼接 RPC 请求主题名（`axon/rpc/req/<service>/<method>`）。
+ *
+ * @param service 目标服务名称。
+ * @param method 目标方法名称。
+ * @return 拼接完成的请求主题字符串。
+ */
 [[nodiscard]] std::string BuildRpcRequestTopic(std::string_view service, std::string_view method) {
     std::string topic;
     topic.reserve(14U + service.size() + method.size());
@@ -34,6 +46,15 @@ constexpr std::size_t kStackReqTopicBytes = 256U;
     return topic;
 }
 
+/**
+ * @brief 优先在栈缓冲区上零堆分配拼接 RPC 请求主题，超长时回退至溢出字符串。
+ *
+ * @param service 目标服务名称。
+ * @param method 目标方法名称。
+ * @param stack_buf 调用方提供的定长栈缓冲区。
+ * @param overflow_buf 当主题总长度超过 `stack_buf` 时用于承载结果的溢出字符串。
+ * @return 指向最终请求主题的非拥有视图；发生内存分配失败时返回空视图。
+ */
 [[nodiscard]] std::string_view FormatRpcRequestTopicToStack(
     std::string_view service, std::string_view method,
     std::array<char, kStackReqTopicBytes>& stack_buf, std::string& overflow_buf) noexcept {
@@ -61,6 +82,13 @@ constexpr std::size_t kStackReqTopicBytes = 256U;
     }
 }
 
+/**
+ * @brief 在栈缓冲区上零堆分配格式化客户端专属的 RPC 响应主题（`axon/rpc/rep/<client_id>`）。
+ *
+ * @param client_id 唯一标识请求方的 64 位客户端 ID。
+ * @param buf 调用方提供的 40 字节定长栈缓冲区。
+ * @return 指向格式化后响应主题的非拥有视图。
+ */
 [[nodiscard]] std::string_view FormatRpcReplyTopicToStack(std::uint64_t client_id,
                                                           std::array<char, 40U>& buf) noexcept {
     constexpr std::string_view kPrefix = "axon/rpc/rep/";
@@ -81,6 +109,12 @@ constexpr std::size_t kStackReqTopicBytes = 256U;
     return std::string_view(buf.data(), kPrefix.size() + digit_count);
 }
 
+/**
+ * @brief 构造客户端专属的 RPC 响应主题字符串。
+ *
+ * @param client_id 唯一标识请求方的 64 位客户端 ID。
+ * @return 格式化后的响应主题字符串。
+ */
 [[nodiscard]] std::string BuildRpcReplyTopic(std::uint64_t client_id) {
     std::array<char, 40U> buf{};
     return std::string(FormatRpcReplyTopicToStack(client_id, buf));
@@ -517,6 +551,12 @@ struct RpcCbScope {
 
 thread_local RpcCbScope* g_rpc_cb_top = nullptr;
 
+/**
+ * @brief 检查当前线程调用栈中是否存在指定 `RpcClient::Impl` 正在执行的回调帧。
+ *
+ * @param target 目标 `RpcClient::Impl` 指针。
+ * @return 若当前线程处于该实例的回调栈内返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool HasOwnCbOnCurrentThread(const void* target) noexcept {
     for (const RpcCbScope* p = g_rpc_cb_top; p != nullptr; p = p->prev) {
         if (p->impl == target) {
@@ -526,6 +566,12 @@ thread_local RpcCbScope* g_rpc_cb_top = nullptr;
     return false;
 }
 
+/**
+ * @brief 统计当前线程调用栈中归属指定 `RpcClient::Impl` 且计入 `inflight_callbacks` 的回调层数。
+ *
+ * @param target 目标 `RpcClient::Impl` 指针。
+ * @return 当前线程上该实例已计入在途计数的嵌套回调数量。
+ */
 [[nodiscard]] std::size_t CountOwnInflightOnCurrentThread(const void* target) noexcept {
     std::size_t count = 0U;
     for (const RpcCbScope* p = g_rpc_cb_top; p != nullptr; p = p->prev) {
@@ -572,6 +618,15 @@ struct RpcClient::Impl {
     std::size_t inflight_callbacks{0U};
     EndpointState state{EndpointState::kStopped};
 
+    /**
+     * @brief 在持锁状态下从预分配空闲链表中分配一个挂起请求槽位并生成唯一 `correlation_id`。
+     *
+     * @param cb 请求完成或超时后要触发的响应回调。
+     * @param start_ns 请求发起时的单调时钟时间戳（纳秒）。
+     * @param out_cid 输出参数，成功时写入新生成的 64 位关联 ID。
+     * @return 成功分配槽位返回 `true`；空闲槽位耗尽返回 `false`。
+     * @note 调用方须已持有 `pending_mutex`。
+     */
     [[nodiscard]] bool AllocateSlotLocked(RpcResponseCallback&& cb, std::uint64_t start_ns,
                                           std::uint64_t& out_cid) noexcept {
         if (free_head == kInvalidSlotIndex) {
@@ -598,6 +653,13 @@ struct RpcClient::Impl {
         return true;
     }
 
+    /**
+     * @brief 在持锁状态下按 `correlation_id` 查找仍处于活跃状态的挂起槽位。
+     *
+     * @param correlation_id 待查询的 64 位请求关联 ID。
+     * @return 命中活跃槽位返回其指针，未命中或代次不匹配返回 `nullptr`。
+     * @note 调用方须已持有 `pending_mutex`。
+     */
     [[nodiscard]] PendingSlot* FindActiveSlotLocked(std::uint64_t correlation_id) noexcept {
         const std::uint32_t idx = static_cast<std::uint32_t>(correlation_id & 0xFFFFFFFFULL);
         if (idx >= slots.size()) {
@@ -610,6 +672,14 @@ struct RpcClient::Impl {
         return &slot;
     }
 
+    /**
+     * @brief 在持锁状态下按 `correlation_id` 取出并回收对应挂起槽位。
+     *
+     * @param correlation_id 待取出的 64 位请求关联 ID。
+     * @param out_call 输出参数，成功时移出原槽位保存的 `PendingCall` 上下文。
+     * @return 命中并成功回收槽位返回 `true`，否则返回 `false`。
+     * @note 调用方须已持有 `pending_mutex`。
+     */
     [[nodiscard]] bool TakeSlotLocked(std::uint64_t correlation_id,
                                       PendingCall& out_call) noexcept {
         const std::uint32_t idx = static_cast<std::uint32_t>(correlation_id & 0xFFFFFFFFULL);
@@ -630,6 +700,13 @@ struct RpcClient::Impl {
         return true;
     }
 
+    /**
+     * @brief 在线程局部回调作用域栈与异常隔离保护下执行一次用户响应回调。
+     *
+     * @param cb 待调用的用户响应回调。
+     * @param res 交付给用户的响应载荷或错误码结果。
+     * @param counted_inflight 标记本次回调是否已计入 `inflight_callbacks`，用于停机重入防死锁。
+     */
     void InvokeCallbackGuarded(const RpcResponseCallback& cb,
                                axon::core::Result<axon::core::ConstByteSpan> res,
                                bool counted_inflight = true) noexcept {
@@ -646,6 +723,9 @@ struct RpcClient::Impl {
         g_rpc_cb_top = scope.prev;
     }
 
+    /**
+     * @brief 递减在途用户回调计数，并在停机阶段唤醒等待排空的调用方。
+     */
     void FinishInflightCallback() noexcept {
         bool notify = false;
         {
@@ -661,6 +741,11 @@ struct RpcClient::Impl {
         }
     }
 
+    /**
+     * @brief 处理传输层投递的 RPC 正常响应或错误响应帧并结算对应挂起请求。
+     *
+     * @param frame 收到的通信帧视图（应为 `kRpcResponse` 或 `kRpcError` 类型）。
+     */
     void OnReplyFrame(const FrameView& frame) noexcept {
         if (frame.header.type != FrameType::kRpcResponse &&
             frame.header.type != FrameType::kRpcError) {
@@ -713,6 +798,11 @@ struct RpcClient::Impl {
         FinishInflightCallback();
     }
 
+    /**
+     * @brief 处理单次 RPC 请求的超时定时器事件，向调用方回报 `kTimeout`。
+     *
+     * @param correlation_id 发生超时的请求关联 ID。
+     */
     void OnTimeout(std::uint64_t correlation_id) noexcept {
         PendingCall call{};
         bool found = false;
@@ -753,6 +843,14 @@ RpcClient::~RpcClient() noexcept {
     Stop();
 }
 
+/**
+ * @brief 向底层传输后端借用请求发送缓冲区，并为通用模式预留 8 字节 `client_id` 前缀空间。
+ *
+ * @param user_payload_size 业务请求载荷字节数。
+ * @param out_payload_offset 输出参数，返回业务载荷在借出缓冲区中的写入起始偏移。
+ * @return 成功返回独占 `LoanedBuffer`；客户端或传输未就绪返回 `kUnavailable`，
+ *         载荷超限返回 `kInvalidArgument`。
+ */
 axon::core::Result<LoanedBuffer> RpcClient::LoanRequestBuffer(
     std::size_t user_payload_size, std::size_t& out_payload_offset) noexcept {
     out_payload_offset = 0U;
@@ -775,6 +873,18 @@ axon::core::Result<LoanedBuffer> RpcClient::LoanRequestBuffer(
     return transport->LoanSendBuffer(prefix + user_payload_size);
 }
 
+/**
+ * @brief 提交已填充业务载荷的借出缓冲区以发起零拷贝异步 RPC 调用。
+ *
+ * @param service 目标服务名称。
+ * @param method 目标方法名称。
+ * @param loaned 通过 `LoanRequestBuffer()` 借出的发送缓冲区（右值移交所有权）。
+ * @param payload_offset 业务载荷在 `loaned` 中的起始偏移量。
+ * @param timeout 本次调用的超时时长（须大于 0）。
+ * @param callback 收到响应、超时或停机中止时触发的回调。
+ * @return 成功返回 `Result<void>::Ok()`；状态不可用返回 `kUnavailable`，
+ *         入参非法返回 `kInvalidArgument`，挂起槽位或定时器资源不足返回对应错误码。
+ */
 axon::core::Result<void> RpcClient::AsyncCallLoaned(std::string_view service,
                                                     std::string_view method, LoanedBuffer&& loaned,
                                                     std::size_t payload_offset,
@@ -1158,6 +1268,11 @@ void RpcClient::RecordSerializeError() noexcept {
     }
 }
 
+/**
+ * @brief 判断当前线程是否为本客户端绑定的 `EventLoop` 线程。
+ *
+ * @return 若当前处于绑定 `EventLoop` 线程中返回 `true`，否则返回 `false`。
+ */
 bool RpcClient::IsInEventLoopThread() const noexcept {
     if (impl_ == nullptr) {
         return false;
@@ -1166,6 +1281,11 @@ bool RpcClient::IsInEventLoopThread() const noexcept {
     return loop != nullptr && loop->IsInLoopThread();
 }
 
+/**
+ * @brief 通过 `Impl` 弱引用安全累计一次 RPC 序列化或反序列化错误计数。
+ *
+ * @param impl 指向目标 `RpcClient::Impl` 的弱引用。
+ */
 void RpcClient::RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcept {
     if (auto locked = impl.lock(); locked != nullptr && locked->metrics != nullptr) {
         locked->metrics->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
@@ -1174,6 +1294,15 @@ void RpcClient::RecordSerializeErrorFor(const std::weak_ptr<Impl>& impl) noexcep
 
 // --- 内部工厂方法（供 CommRuntime 调用）---
 
+/**
+ * @brief 内部工厂方法：基于运行中的传输后端创建 `RpcServer` 实例。
+ *
+ * @param transport 底层传输后端弱引用。
+ * @param service 对外暴露的服务名称，不能为空。
+ * @param qos 服务端使用的 QoS 策略配置。
+ * @return 成功返回 `RpcServer`；传输未就绪返回 `kUnavailable`，服务名为空返回
+ *         `kInvalidArgument`，内存分配失败返回对应错误码。
+ */
 axon::core::Result<RpcServer> RpcServer::Create(std::weak_ptr<ITransport> transport,
                                                 std::string_view service,
                                                 const QosPolicy& qos) noexcept {
@@ -1202,6 +1331,17 @@ axon::core::Result<RpcServer> RpcServer::Create(std::weak_ptr<ITransport> transp
     }
 }
 
+/**
+ * @brief 内部工厂方法：创建 `RpcClient`、预分配定长挂起槽位并订阅专属响应主题。
+ *
+ * @param transport 底层传输后端弱引用。
+ * @param loop 用于管理超时定时器的 `EventLoop` 弱引用。
+ * @param metrics 运行时共享指标存储指针。
+ * @param client_id 跨进程唯一的 64 位客户端标识。
+ * @param qos 客户端使用的 QoS 策略配置（含 `max_pending_rpc` 与 `dispatch_mode`）。
+ * @return 成功返回 `RpcClient`；传输或事件循环未就绪返回 `kUnavailable`，
+ *         配置非法返回 `kInvalidArgument`，订阅或分配失败返回对应错误码。
+ */
 axon::core::Result<RpcClient> RpcClient::Create(
     std::weak_ptr<ITransport> transport, std::weak_ptr<axon::io::EventLoop> loop,
     std::shared_ptr<detail::RuntimeMetricsStore> metrics, std::uint64_t client_id,

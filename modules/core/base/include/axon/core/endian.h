@@ -64,62 +64,122 @@ namespace axon::core {
            ((value & 0xFF00000000000000ULL) >> 56U);
 }
 
-/// @brief 将 16 位主机字节序整数转换为网络字节序（大端）。
+/**
+ * @brief 将 16 位主机字节序整数转换为网络字节序（大端）。
+ *
+ * @param value 主机字节序的 16 位无符号整数。
+ * @return 大端字节序表示的 16 位无符号整数。
+ */
 [[nodiscard]] inline std::uint16_t HostToBig16(std::uint16_t value) noexcept {
     return IsLittleEndian() ? ByteSwap16(value) : value;
 }
 
-/// @brief 将 32 位主机字节序整数转换为网络字节序（大端）。
+/**
+ * @brief 将 32 位主机字节序整数转换为网络字节序（大端）。
+ *
+ * @param value 主机字节序的 32 位无符号整数。
+ * @return 大端字节序表示的 32 位无符号整数。
+ */
 [[nodiscard]] inline std::uint32_t HostToBig32(std::uint32_t value) noexcept {
     return IsLittleEndian() ? ByteSwap32(value) : value;
 }
 
-/// @brief 将 64 位主机字节序整数转换为网络字节序（大端）。
+/**
+ * @brief 将 64 位主机字节序整数转换为网络字节序（大端）。
+ *
+ * @param value 主机字节序的 64 位无符号整数。
+ * @return 大端字节序表示的 64 位无符号整数。
+ */
 [[nodiscard]] inline std::uint64_t HostToBig64(std::uint64_t value) noexcept {
     return IsLittleEndian() ? ByteSwap64(value) : value;
 }
 
-/// @brief 将 16 位网络字节序（大端）整数转换为主机字节序。
+/**
+ * @brief 将 16 位网络字节序（大端）整数转换为主机字节序。
+ *
+ * @param value 大端字节序的 16 位无符号整数。
+ * @return 主机字节序表示的 16 位无符号整数。
+ */
 [[nodiscard]] inline std::uint16_t BigToHost16(std::uint16_t value) noexcept {
     return HostToBig16(value);
 }
 
-/// @brief 将 32 位网络字节序（大端）整数转换为主机字节序。
+/**
+ * @brief 将 32 位网络字节序（大端）整数转换为主机字节序。
+ *
+ * @param value 大端字节序的 32 位无符号整数。
+ * @return 主机字节序表示的 32 位无符号整数。
+ */
 [[nodiscard]] inline std::uint32_t BigToHost32(std::uint32_t value) noexcept {
     return HostToBig32(value);
 }
 
-/// @brief 将 64 位网络字节序（大端）整数转换为主机字节序。
+/**
+ * @brief 将 64 位网络字节序（大端）整数转换为主机字节序。
+ *
+ * @param value 大端字节序的 64 位无符号整数。
+ * @return 主机字节序表示的 64 位无符号整数。
+ */
 [[nodiscard]] inline std::uint64_t BigToHost64(std::uint64_t value) noexcept {
     return HostToBig64(value);
 }
 
-/// @brief 将 16 位主机字节序整数转换为小端字节序。
+/**
+ * @brief 将 16 位主机字节序整数转换为小端字节序。
+ *
+ * @param value 主机字节序的 16 位无符号整数。
+ * @return 小端字节序表示的 16 位无符号整数。
+ */
 [[nodiscard]] inline std::uint16_t HostToLittle16(std::uint16_t value) noexcept {
     return IsLittleEndian() ? value : ByteSwap16(value);
 }
 
-/// @brief 将 32 位主机字节序整数转换为小端字节序。
+/**
+ * @brief 将 32 位主机字节序整数转换为小端字节序。
+ *
+ * @param value 主机字节序的 32 位无符号整数。
+ * @return 小端字节序表示的 32 位无符号整数。
+ */
 [[nodiscard]] inline std::uint32_t HostToLittle32(std::uint32_t value) noexcept {
     return IsLittleEndian() ? value : ByteSwap32(value);
 }
 
-/// @brief 将 64 位主机字节序整数转换为小端字节序。
+/**
+ * @brief 将 64 位主机字节序整数转换为小端字节序。
+ *
+ * @param value 主机字节序的 64 位无符号整数。
+ * @return 小端字节序表示的 64 位无符号整数。
+ */
 [[nodiscard]] inline std::uint64_t HostToLittle64(std::uint64_t value) noexcept {
     return IsLittleEndian() ? value : ByteSwap64(value);
 }
 
-/// @brief 将 16 位小端字节序整数转换为主机字节序。
+/**
+ * @brief 将 16 位小端字节序整数转换为主机字节序。
+ *
+ * @param value 小端字节序的 16 位无符号整数。
+ * @return 主机字节序表示的 16 位无符号整数。
+ */
 [[nodiscard]] inline std::uint16_t LittleToHost16(std::uint16_t value) noexcept {
     return HostToLittle16(value);
 }
 
-/// @brief 将 32 位小端字节序整数转换为主机字节序。
+/**
+ * @brief 将 32 位小端字节序整数转换为主机字节序。
+ *
+ * @param value 小端字节序的 32 位无符号整数。
+ * @return 主机字节序表示的 32 位无符号整数。
+ */
 [[nodiscard]] inline std::uint32_t LittleToHost32(std::uint32_t value) noexcept {
     return HostToLittle32(value);
 }
 
-/// @brief 将 64 位小端字节序整数转换为主机字节序。
+/**
+ * @brief 将 64 位小端字节序整数转换为主机字节序。
+ *
+ * @param value 小端字节序的 64 位无符号整数。
+ * @return 主机字节序表示的 64 位无符号整数。
+ */
 [[nodiscard]] inline std::uint64_t LittleToHost64(std::uint64_t value) noexcept {
     return HostToLittle64(value);
 }

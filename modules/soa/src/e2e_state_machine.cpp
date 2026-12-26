@@ -13,7 +13,14 @@ static_assert(static_cast<std::uint8_t>(E2ESmState::kInvalid) == 3U,
 
 namespace {
 
-/// @brief 将配置参数安全夹紧至闭区间 `[lo, hi]`，防止直接构造越界配置导致环形数组越界。
+/**
+ * @brief 将配置参数安全夹紧至闭区间 `[lo, hi]`，防止直接构造越界配置导致环形数组越界。
+ *
+ * @param val 待夹紧的原始配置值。
+ * @param lo 允许的闭区间下界。
+ * @param hi 允许的闭区间上界。
+ * @return 位于 `[lo, hi]` 闭区间内的夹紧结果值。
+ */
 [[nodiscard]] constexpr std::uint8_t ClampRange(std::uint8_t val, std::uint8_t lo,
                                                 std::uint8_t hi) noexcept {
     if (val < lo) {
@@ -41,6 +48,9 @@ void E2EStateMachine::Reset() noexcept {
     ClearWindow();
 }
 
+/**
+ * @brief 清空定长环形滑动窗口与累计错误计数（用于复位及 `kInvalid -> kValid` 恢复瞬间）。
+ */
 void E2EStateMachine::ClearWindow() noexcept {
     window_.fill(false);
     write_idx_ = 0U;
@@ -48,6 +58,11 @@ void E2EStateMachine::ClearWindow() noexcept {
     error_count_ = 0U;
 }
 
+/**
+ * @brief 将单帧 E2E 校验结果滑入定长环形窗口，并以 O(1) 增量方式维护 `error_count_`。
+ *
+ * @param ok 本帧是否通过 E2E 校验（`true` 表示正常帧，`false` 表示异常帧）。
+ */
 void E2EStateMachine::PushWindow(bool ok) noexcept {
     // 窗口已满时，即将被覆盖的旧槽位若曾记录过异常，先把异常总数减 1（O(1) 增量维护，无需遍历窗口）
     if (filled_ == cfg_.window_size) {

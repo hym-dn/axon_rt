@@ -79,6 +79,11 @@ std::atomic<std::uint64_t> g_next_sd_instance_id{1U};
 
 /**
  * @brief 向已校验 `!Full()` 的 `StaticVector` 写入元素并显式断言成功（禁止丢弃 `Result`）。
+ *
+ * @tparam T 容器元素类型。
+ * @tparam kCap 栈上静态容器容量上限。
+ * @param vec 目标 `StaticVector` 引用（调用前须保证未满）。
+ * @param item 待追加的元素只读引用。
  */
 template <typename T, std::size_t kCap>
 void AppendChecked(axon::core::StaticVector<T, kCap>& vec, const T& item) noexcept {
@@ -88,6 +93,9 @@ void AppendChecked(axon::core::StaticVector<T, kCap>& vec, const T& item) noexce
 
 /**
  * @brief 取消定时器并显式检查返回值（停机/重置并发竞态下仅允许 `kNotFound`，其余断言拦截）。
+ *
+ * @param loop 承载定时器的事件循环引用。
+ * @param handle 待取消的定时器句柄。
  */
 void CancelTimerChecked(axon::io::EventLoop& loop, axon::io::TimerHandle handle) noexcept {
     const auto res = loop.CancelTimer(handle);
@@ -103,6 +111,11 @@ struct FixedName {
     std::array<char, detail::kMaxIdentifierLen> data{};
     std::uint8_t len{0U};
 
+    /**
+     * @brief 将字符串视图安全拷贝至定长字符槽（超长截断至槽位上限）。
+     *
+     * @param sv 待拷贝的只读字符串视图。
+     */
     void Assign(std::string_view sv) noexcept {
         const std::size_t n = (sv.size() <= data.size()) ? sv.size() : data.size();
         if (n > 0U) {
@@ -111,6 +124,11 @@ struct FixedName {
         len = static_cast<std::uint8_t>(n);
     }
 
+    /**
+     * @brief 返回当前定长字符槽的只读字符串视图（零拷贝）。
+     *
+     * @return 指向内部定长缓冲的 `std::string_view`。
+     */
     [[nodiscard]] std::string_view View() const noexcept {
         return std::string_view(data.data(), len);
     }
@@ -142,6 +160,12 @@ struct FixedServiceFilter {
 static_assert(std::is_trivially_copyable_v<FixedServiceFilter>,
               "FixedServiceFilter 必须保持平凡可拷贝，消除匹配热路径动态成员");
 
+/**
+ * @brief 将外部 `ServiceFilter` 转换为平凡可拷贝的定长内部过滤条件。
+ *
+ * @param filter 调用方传入的服务发现过滤条件。
+ * @return 转换后的定长 `FixedServiceFilter`。
+ */
 [[nodiscard]] FixedServiceFilter MakeFixedFilter(const ServiceFilter& filter) noexcept {
     FixedServiceFilter fixed{};
     fixed.service_name.Assign(filter.service_name);
@@ -153,10 +177,23 @@ static_assert(std::is_trivially_copyable_v<FixedServiceFilter>,
     return fixed;
 }
 
+/**
+ * @brief 将传输后端名称归一化（将默认传输别名折叠为空字符串视图）。
+ *
+ * @param name 原始传输后端名称视图。
+ * @return 若等于默认传输名返回空视图，否则原样返回 `name`。
+ */
 [[nodiscard]] std::string_view NormalizeTransportName(std::string_view name) noexcept {
     return (name == axon::comm::CommRuntime::kDefaultTransportName) ? std::string_view{} : name;
 }
 
+/**
+ * @brief 基于当前单调时钟与租约 TTL 计算防溢出的过期截止时间戳（纳秒）。
+ *
+ * @param now_ns 当前单调时钟时间戳（纳秒）。
+ * @param ttl_ms 生效租约有效期（毫秒）。
+ * @return 饱和加法后的单调时钟过期截止时间戳（纳秒）。
+ */
 [[nodiscard]] std::uint64_t ComputeDeadlineNs(std::uint64_t now_ns, std::uint32_t ttl_ms) noexcept {
     constexpr std::uint64_t kNsPerMs = 1000000ULL;
     const std::uint64_t delta_ns = static_cast<std::uint64_t>(ttl_ms) * kNsPerMs;
@@ -164,6 +201,12 @@ static_assert(std::is_trivially_copyable_v<FixedServiceFilter>,
     return (delta_ns > kMaxU64 - now_ns) ? kMaxU64 : (now_ns + delta_ns);
 }
 
+/**
+ * @brief 校验服务发现过滤条件的服务名、实例号与线格式枚举是否合法。
+ *
+ * @param filter 待校验的服务发现过滤条件。
+ * @return 所有字段合法返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsValidServiceFilter(const ServiceFilter& filter) noexcept {
     if (!detail::IsValidUserSymbol(filter.service_name, detail::kMaxIdentifierLen) ||
         filter.instance_id == 0U) {
@@ -269,8 +312,15 @@ struct ActiveCallbackFrame {
 
 thread_local const ActiveCallbackFrame* g_active_callback_frame{nullptr};
 
+/// @brief RAII 线程局部回调栈帧守卫：构造时压栈，析构时恢复栈顶。
 class ActiveCallbackScope final {
 public:
+    /**
+     * @brief 将当前正在执行的发现回调压入线程局部栈帧链表。
+     *
+     * @param owner_impl 所属 `ServiceDiscovery::Impl` 实例地址。
+     * @param listener_handle 当前正在回调的监听句柄。
+     */
     ActiveCallbackScope(const void* owner_impl, FindHandle listener_handle) noexcept {
         frame_.prev = g_active_callback_frame;
         frame_.owner_impl = owner_impl;
@@ -287,6 +337,13 @@ private:
     ActiveCallbackFrame frame_{};
 };
 
+/**
+ * @brief 统计当前线程正在执行指定监听句柄回调的自重入深度。
+ *
+ * @param owner_impl 所属 `ServiceDiscovery::Impl` 实例地址。
+ * @param target_handle 目标发现监听句柄。
+ * @return 当前线程匹配的活跃回调重入层数。
+ */
 [[nodiscard]] std::size_t CountSelfInflight(const void* owner_impl,
                                             FindHandle target_handle) noexcept {
     std::size_t count = 0U;
@@ -298,6 +355,12 @@ private:
     return count;
 }
 
+/**
+ * @brief 判断当前线程是否正处于指定 `ServiceDiscovery::Impl` 的任意回调中。
+ *
+ * @param owner_impl 目标 `ServiceDiscovery::Impl` 实例地址。
+ * @return 当前线程存在匹配回调栈帧返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool IsCurrentThreadInImplCallback(const void* owner_impl) noexcept {
     for (const ActiveCallbackFrame* f = g_active_callback_frame; f != nullptr; f = f->prev) {
         if (f->owner_impl == owner_impl) {
@@ -307,6 +370,13 @@ private:
     return false;
 }
 
+/**
+ * @brief 判断远端服务槽位是否满足过滤条件中的服务名、实例号与接口版本约束。
+ *
+ * @param slot 待匹配的远端服务槽位。
+ * @param filter 消费端定长服务过滤条件。
+ * @return 身份与版本均匹配返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool MatchesIdentityAndVersion(const RemoteSlot& slot,
                                              const FixedServiceFilter& filter) noexcept {
     if (slot.service_name.View() != filter.service_name.View()) {
@@ -321,6 +391,13 @@ private:
     return slot.minor_version >= filter.min_minor;
 }
 
+/**
+ * @brief 判断远端服务槽位的业务线格式是否满足过滤条件要求。
+ *
+ * @param slot 待匹配的远端服务槽位。
+ * @param filter 消费端定长服务过滤条件。
+ * @return 未启用线格式强校验或线格式一致返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool MatchesWireFormat(const RemoteSlot& slot,
                                      const FixedServiceFilter& filter) noexcept {
     return !filter.enforce_wire_format || slot.wire_format == filter.expected_wire_format;
@@ -329,6 +406,9 @@ private:
 /**
  * @brief 从定长 `RemoteSlot` 构造零堆只读视图 `DiscoveredServiceView`（全尺寸 0 次堆分配）。
  *
+ * @param slot 远端服务元数据定长槽位（须在视图使用期间保持有效）。
+ * @param availability 写入视图的可用性状态。
+ * @return 借用 `slot` 内部定长字符槽的只读 `DiscoveredServiceView`。
  * @note 返回视图中的 `service_name` / `transport_name` 直接借用 `slot` 内部定长字符槽，
  *       调用方须确保 `slot` 在本次同步回调执行期间保持有效。
  */
@@ -350,6 +430,11 @@ private:
 
 /**
  * @brief 构造持有型 `DiscoveredService` 快照（仅用于非热路径 `QueryAvailableServices()`）。
+ *
+ * @param slot 远端服务元数据定长槽位。
+ * @param availability 写入快照的可用性状态。
+ * @param out 输出的持有型 `DiscoveredService` 快照对象。
+ * @return 填充成功返回 `true`；内存分配失败返回 `false`。
  */
 [[nodiscard]] bool FillOwnedSnapshot(const RemoteSlot& slot, ServiceAvailability availability,
                                      DiscoveredService& out) noexcept {
@@ -376,6 +461,12 @@ private:
 #endif
 }
 
+/**
+ * @brief 将本地 Offer 条目预编码至成员定长报文缓冲（供后续零堆心跳复用）。
+ *
+ * @param offer 待编码的本地服务发布条目（成功后写入 `offer.encoded_offer`）。
+ * @return 编码成功返回 `true`；字段非法或缓冲不足返回 `false`。
+ */
 [[nodiscard]] bool EncodeLocalOfferBuffer(LocalOfferEntry& offer) noexcept {
     detail::SdPacketView pkt{};
     pkt.kind = static_cast<std::uint8_t>(detail::SdMessageKind::kOffer);
@@ -401,6 +492,11 @@ private:
     return true;
 }
 
+/**
+ * @brief 递增本地 Offer 的 `offer_seq` 并原地回写预编码缓冲（序号将溢出时自动升代重编码）。
+ *
+ * @param offer 待推进序号的本地服务发布条目。
+ */
 void AdvanceOfferSeqAndPatch(LocalOfferEntry& offer) noexcept {
     constexpr std::uint32_t kMaxHeartbeatSeq = (std::numeric_limits<std::uint32_t>::max)() - 1U;
     if (offer.offer_seq < kMaxHeartbeatSeq) {
@@ -417,6 +513,13 @@ void AdvanceOfferSeqAndPatch(LocalOfferEntry& offer) noexcept {
     }
 }
 
+/**
+ * @brief 递增序号并编码单帧 `kStopOffer` 显式下线通知报文。
+ *
+ * @param offer 正在下线的本地服务发布条目。
+ * @param out_frame 输出的定长编码报文帧。
+ * @return 编码成功返回 `true`，否则返回 `false`。
+ */
 [[nodiscard]] bool BuildStopOfferFrame(LocalOfferEntry& offer, EncodedSdFrame& out_frame) noexcept {
     constexpr std::uint32_t kMaxSeq = (std::numeric_limits<std::uint32_t>::max)();
     if (offer.offer_seq < kMaxSeq) {
@@ -446,6 +549,11 @@ void AdvanceOfferSeqAndPatch(LocalOfferEntry& offer) noexcept {
     return true;
 }
 
+/**
+ * @brief 在持有 `Impl::mutex` 的前提下将监听槽位复位为空闲态 `kFree`。
+ *
+ * @param slot 待复位的预分配监听槽位引用。
+ */
 void ResetListenerSlotLocked(ListenerSlot& slot) noexcept {
     slot.state = ListenerSlotState::kFree;
     slot.handle = {};
@@ -495,6 +603,14 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     std::atomic<std::uint64_t> find_probes_sent{0U};
     std::atomic<std::uint64_t> offers_published{0U};
 
+    /**
+     * @brief 在持有 `mutex` 的前提下按 `(service_name, instance_id, major_version)` 查找远端槽位。
+     *
+     * @param service_name 远端服务逻辑名视图。
+     * @param instance_id 远端服务实例编号。
+     * @param major_version 远端服务主版本号。
+     * @return 找到返回对应 `RemoteSlot` 指针；未命中返回 `nullptr`。
+     */
     [[nodiscard]] RemoteSlot* FindRemoteSlotLocked(std::string_view service_name,
                                                    std::uint16_t instance_id,
                                                    std::uint16_t major_version) noexcept {
@@ -509,6 +625,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return nullptr;
     }
 
+    /**
+     * @brief 在持有 `mutex` 的前提下从预分配远端表中查找首个空闲槽位。
+     *
+     * @return 找到返回空闲 `RemoteSlot` 指针；表满返回 `nullptr`。
+     */
     [[nodiscard]] RemoteSlot* FindFreeRemoteSlotLocked() noexcept {
         for (RemoteSlot& slot : remote_table) {
             if (!slot.occupied) {
@@ -518,6 +639,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return nullptr;
     }
 
+    /**
+     * @brief 在持有 `mutex` 的前提下按 `OfferHandle` 查找本地发布条目。
+     *
+     * @param handle 目标本地服务发布句柄。
+     * @return 找到返回对应 `LocalOfferEntry` 指针；未命中返回 `nullptr`。
+     */
     [[nodiscard]] LocalOfferEntry* FindLocalOfferLocked(OfferHandle handle) noexcept {
         for (LocalOfferEntry& offer : local_offers) {
             if (offer.handle == handle) {
@@ -527,6 +654,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return nullptr;
     }
 
+    /**
+     * @brief 在持有 `mutex` 的前提下按 `FindHandle` 查找非空闲监听槽位下标。
+     *
+     * @param handle 目标服务发现监听句柄。
+     * @return 找到返回槽位下标；未命中返回 `listener_table.size()`。
+     */
     [[nodiscard]] std::size_t FindListenerIndexLocked(FindHandle handle) const noexcept {
         for (std::size_t i = 0U; i < listener_table.size(); ++i) {
             const ListenerSlot& slot = listener_table[i];
@@ -537,6 +670,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return listener_table.size();
     }
 
+    /**
+     * @brief 在持有 `mutex` 的前提下查找首个处于 `kFree` 状态的监听槽位下标。
+     *
+     * @return 找到返回空闲槽位下标；监听表已满返回 `listener_table.size()`。
+     */
     [[nodiscard]] std::size_t FindFreeListenerIndexLocked() const noexcept {
         for (std::size_t i = 0U; i < listener_table.size(); ++i) {
             if (listener_table[i].state == ListenerSlotState::kFree) {
@@ -546,6 +684,15 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         return listener_table.size();
     }
 
+    /**
+     * @brief 在锁外以 `CallbackGate` 保护执行单条发现监听回调并在退出时处理排空回收。
+     *
+     * @param slot_index 监听槽位在 `listener_table` 中的下标。
+     * @param expected_handle 期望匹配的监听句柄（防止槽位复用 ABA）。
+     * @param availability 本次交付的可用性状态或边沿事件。
+     * @param info 触发本次通知的远端服务只读零拷贝视图。
+     * @return 成功进入并执行回调返回 `true`；槽位已失活或句柄不匹配返回 `false`。
+     */
     [[nodiscard]] bool InvokeListenerUnlocked(std::size_t slot_index, FindHandle expected_handle,
                                               ServiceAvailability availability,
                                               const DiscoveredServiceView& info) noexcept {
@@ -600,6 +747,9 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     /**
      * @brief 以栈上 `ListenerDispatchBatch` 分批派发单个远端槽位的状态跃迁（全程 0 堆分配）。
      *
+     * @param previous 跃迁前的旧远端槽位快照指针（首次上线或下线时可为 `nullptr`）。
+     * @param current 跃迁后的当前远端槽位快照。
+     * @param is_unavailable 为 `true` 表示显式下线或 TTL 过期；为 `false` 表示上线或重启接管。
      * @note `listener_table` 大小固定且元素永不移位，按槽位游标 `slot_cursor` 线性分批扫表可
      *       保证自重入注销或并发增删时既不跳过也不重复任何已有监听者；锁外直接通过
      *       `MakeSnapshotView()` 借用调用方栈槽位字符串，全尺寸零堆分配。
@@ -718,6 +868,8 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
 
     /**
      * @brief 分批清理所有已过期远端槽位并通知旧监听者（全程 0 堆分配）。
+     *
+     * @param now_ns 当前单调时钟时间戳（纳秒）。
      */
     void PurgeExpiredRemoteSlotsUnlocked(std::uint64_t now_ns) noexcept {
         for (;;) {
@@ -753,6 +905,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         }
     }
 
+    /**
+     * @brief 处理 `axon/soa/sd/announce` 控制面入站报文（`kOffer` 上线/续租与 `kStopOffer` 下线）。
+     *
+     * @param frame 入站原始通信帧只读视图。
+     */
     void OnAnnounceFrame(const axon::comm::FrameView& frame) noexcept {
         detail::SdPacketView pkt{};
         if (!detail::DecodeAndValidateSdPacket(frame.payload, pkt).HasValue()) {
@@ -884,6 +1041,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         }
     }
 
+    /**
+     * @brief 处理 `axon/soa/sd/query` 控制面入站 `kFind` 探测报文，按限流策略分批回播匹配 Offer。
+     *
+     * @param frame 入站原始通信帧只读视图。
+     */
     void OnQueryFrame(const axon::comm::FrameView& frame) noexcept {
         detail::SdPacketView pkt{};
         if (!detail::DecodeAndValidateSdPacket(frame.payload, pkt).HasValue()) {
@@ -955,6 +1117,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         }
     }
 
+    /**
+     * @brief 周期心跳定时器回调：推进目标本地 Offer 序号并发布续租 `kOffer` 报文。
+     *
+     * @param handle 触发周期心跳的本地发布句柄。
+     */
     void OnHeartbeatTick(OfferHandle handle) noexcept {
         EncodedSdFrame tx{};
         bool should_send = false;
@@ -980,6 +1147,9 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         }
     }
 
+    /**
+     * @brief 周期 TTL 巡检定时器回调：以当前单调时钟驱逐所有已过期的远端服务槽位。
+     */
     void OnTtlCheckTick() noexcept {
         PurgeExpiredRemoteSlotsUnlocked(axon::osal::MonotonicNowNs());
     }
@@ -987,6 +1157,7 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
     /**
      * @brief 在 `EventLoop` 中异步交付新监听者的初始在线快照（全尺寸 0 堆分配）。
      *
+     * @param handle 新登记的服务发现监听句柄。
      * @note 持 `mutex` 扫描全表复杂度为 `O(max_remote_instances)`（默认 256 槽位微秒级完成）。
      */
     void DeliverInitialSnapshot(FindHandle handle) noexcept {
@@ -1086,11 +1257,23 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
             std::weak_ptr<Impl> weak_impl{};
         };
 
+        /**
+         * @brief 获取进程级单例 `TimerRegistry` 引用。
+         *
+         * @return 单例 `TimerRegistry` 可变引用。
+         */
         static TimerRegistry& Instance() noexcept {
             static TimerRegistry registry{};
             return registry;
         }
 
+        /**
+         * @brief 将运行中的 `ServiceDiscovery::Impl` 按实例编号登记至定长弱引用路由表。
+         *
+         * @param id 进程内唯一的 `ServiceDiscovery` 实例编号。
+         * @param impl 待登记的 `Impl` 强引用（表内仅保存非拥有 `weak_ptr`）。
+         * @return 登记成功返回 `true`；路由表已满返回 `false`。
+         */
         [[nodiscard]] bool Register(std::uint64_t id, const std::shared_ptr<Impl>& impl) noexcept {
             axon::osal::LockGuard lock(mutex);
             for (Entry& entry : entries) {
@@ -1104,6 +1287,11 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
             return false;
         }
 
+        /**
+         * @brief 从进程级弱引用路由表中注销指定实例编号。
+         *
+         * @param id 待注销的 `ServiceDiscovery` 实例编号。
+         */
         void Unregister(std::uint64_t id) noexcept {
             axon::osal::LockGuard lock(mutex);
             for (Entry& entry : entries) {
@@ -1116,6 +1304,12 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
             }
         }
 
+        /**
+         * @brief 按实例编号查找并提升运行中的 `Impl` 强引用（热路径 0 堆分配）。
+         *
+         * @param id 目标 `ServiceDiscovery` 实例编号。
+         * @return 命中且实例存活返回 `std::shared_ptr<Impl>`；否则返回 `nullptr`。
+         */
         [[nodiscard]] std::shared_ptr<Impl> Find(std::uint64_t id) noexcept {
             axon::osal::LockGuard lock(mutex);
             for (const Entry& entry : entries) {
@@ -1137,6 +1331,9 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         std::uint64_t sd_instance_id{0U};
         std::uint64_t offer_handle_value{0U};  ///< `0` 表示 TTL 巡检，`> 0` 表示本地 Offer 心跳
 
+        /**
+         * @brief 执行周期定时任务：路由至对应存活 `Impl` 的 TTL 巡检或本地 Offer 心跳入口。
+         */
         void operator()() const noexcept {
             std::shared_ptr<Impl> impl = TimerRegistry::Instance().Find(sd_instance_id);
             if (impl == nullptr) {
@@ -1162,6 +1359,9 @@ struct ServiceDiscovery::Impl : public std::enable_shared_from_this<ServiceDisco
         std::uint64_t sd_instance_id{0U};
         std::uint64_t find_handle_value{0U};
 
+        /**
+         * @brief 执行异步初始快照投递任务：路由至对应存活 `Impl` 并触发 `DeliverInitialSnapshot`。
+         */
         void operator()() const noexcept {
             std::shared_ptr<Impl> impl = TimerRegistry::Instance().Find(sd_instance_id);
             if (impl == nullptr) {
