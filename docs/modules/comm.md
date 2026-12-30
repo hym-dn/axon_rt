@@ -36,8 +36,8 @@ flowchart TB
     end
 
     subgraph TransportLayer["可插拔传输抽象层 (TransportRegistry + Conan Options 隔离)"]
-        ITr["ITransport (General 模式)<br/>LoanSendBuffer(topic, size) / CommitSendBuffer / RequestStopAsync"]
-        IDir["IDirectRpcTransport (可选 Direct 模式扩展)"]
+        ITr["ITransport (必选统一主接口)<br/>Start/Stop / Publish/Subscribe / LoanSendBuffer(topic, size) / CommitSendBuffer"]
+        IDir["IDirectRpcExtension (可选原生 RPC 扩展能力, AsDirectRpc 暴露)"]
         InProc["InProcTransport (内置零依赖)<br/>3档 Slab (4K/64K/1M) + 8B SBO 异步派发池"]
         FastDds["FastDdsTransport (默认全平台跨进程/跨主机主力)<br/>fast-dds 2.14 LTS / Apache-2.0 / 免 Broker / 同机SHM+跨机UDP"]
         Iceoryx["IceoryxTransport (Linux/QNX 车规零拷贝主力)<br/>iceoryx 2.0.8 / Apache-2.0 / iox-roudi / MMU 只读 FFI"]
@@ -46,8 +46,7 @@ flowchart TB
         ITr --> FastDds
         ITr --> Iceoryx
         ITr -.选配.-> OptPlugins
-        IDir -.可选.-> FastDds
-        IDir -.选配.-> OptPlugins
+        IDir -.kDirect 原生 RPC 扩展.-> OptPlugins
     end
 
     subgraph CoreLayer["Phase 1 基础调度与序列化层"]
@@ -74,7 +73,7 @@ flowchart TB
 | **`InProcTransport`** | `kInProc` | 无（内置零依赖） | Apache-2.0 | 始终内置 | 同进程极速零堆通信与轻量单元测试 |
 | **`IceoryxTransport`** | `kIceoryx` | `iceoryx/2.0.8`（配套 `iox-roudi`） | **Apache-2.0** | `with_iceoryx`（**Step 1 优先落地**：Linux/QNX 默认 `True`，Windows 默认 `False`） | **同 ECU 车规级真零拷贝主力（自研 SHM 直接替代品）**：中心化崩溃租约回收、MMU 只读页表（`PROT_READ`）FFI 隔离、Per-Topic 独立队列、MB 级图像/点云/高频感知帧端到端零拷贝 |
 | **`FastDdsTransport`** | `kFastDds` | `fast-dds/2.14.3`（LTS） | **Apache-2.0** | `with_fastdds`（**Step 2 引入**：Step 1 暂默认 `False`，Step 2 落地后全平台默认 `True`） | **跨平台跨进程/跨主机主力**：去中心化免 Broker（PDP/EDP）、同机自动走 SHM / 跨机自动切 UDP/TCP、原生一等支持 Windows MSVC / Linux / QNX、对齐 AUTOSAR AP DDS 绑定 |
-| **`SomeIpTransport`** | `kSomeIp` | `vsomeip/3.5.3`（按需拉起 `boost`） | MPL-2.0 | `with_vsomeip`（默认 `False`，Step 3 选配） | 跨 ECU / 跨 VLAN 传统车载以太网 SOA（`kDirect` + `IDirectRpcTransport`） |
+| **`SomeIpTransport`** | `kSomeIp` | `vsomeip/3.5.3`（按需拉起 `boost`） | MPL-2.0 | `with_vsomeip`（默认 `False`，Step 3 选配） | 跨 ECU / 跨 VLAN 传统车载以太网 SOA（`kDirect` + `IDirectRpcExtension`） |
 | **`ZmqTransport`** | `kZmq` | `zeromq/4.3.5` + `cppzmq/4.11.0` | **LGPLv3**（带静态链接例外） | `with_zmq`（默认 `False`，**Step 3 选配**） | 轻量跨主机桥接、调试工具或特殊拓扑兜底；**必须严格作为动态链接选配插件隔离**，不进入默认核心构建 |
 | **`TcpTransport` / `FdbusTransport`** | `kTcp` / `kFdbus` | OSAL Socket / FDBus | Apache-2.0 / MIT | 预留扩展 | 跨主机轻量点对点连接或特定座舱分布式总线 |
 
@@ -100,7 +99,7 @@ modules/comm/
 ├── include/axon/comm/
 │   ├── types.h                  # EndpointState、TransportKind、E2EConfig/Status、QosPolicy、CommMetrics、各后端配置结构
 │   ├── frame.h                  # 固定 40B FrameHeader、12B E2E 编解码与校验、FrameView、160 位主题哈希辅助
-│   ├── transport.h              # ITransport（含 LoanSendBuffer(topic, size)）、IDirectRpcTransport、LoanedBuffer、TransportRegistry
+│   ├── transport.h              # ITransport（含 LoanSendBuffer(topic, size)）、IDirectRpcExtension、LoanedBuffer、TransportRegistry
 │   ├── pubsub.h                 # Publisher / Subscriber 与 TypedPublisher<T> / TypedSubscriber<T>
 │   ├── rpc.h                    # RpcServer / RpcClient、RpcContext（LoanReplyBuffer/CommitReply）与 TypedCall / TypedAsyncCall
 │   ├── monitor.h                # CommMonitor 周期链路指标采样器
@@ -335,11 +334,12 @@ flowchart TB
 3. **动态 RPC 回复端 `MAX_PUBLISHERS` 上限防护**：
    - iceoryx 编译期存在全局端口容量上限（默认 `MAX_PUBLISHERS = 512`、`MAX_SUBSCRIBERS = 1024`）；
    - 针对 `axon/rpc/rep/{client_id}` 类动态回复主题，提供可配置的 `max_cached_publishers` 与空闲 LRU 淘汰策略（或复用共享回复 Event 频道），防止客户端反复重启打满全局 Publisher 端口池。
-4. **运行面 `roudi_config.toml` 与测试环境**：
-   - 目标板运行面提供 [roudi_config.toml](file:///d:/Work/h303/20241024/qnx_sdk/axon_rt/runtime/configs/roudi_config.toml)（待阶段 1 创建），按典型车载消息尺寸分 4 档规划 MemPool（如 2 KiB / 8 KiB / 256 KiB / 4 MiB），并按 POSIX Group 分离不同安全域的写权限；
-   - 单元测试与集成测试支持自动探测外部已运行的 `iox-roudi`，或通过嵌入式 `RouDi` 测试夹具拉起隔离内存池。
+4. **运行面 `roudi_config.toml`、前置条件与测试环境**：
+   - 目标板运行面提供 [roudi_config.toml](file:///d:/Work/h303/20241024/qnx_sdk/axon_rt/runtime/configs/roudi_config.toml)（已随 CMake 安装至 `share/axon_rt/configs/`），按典型车载消息尺寸分 4 档规划 MemPool（`2 KiB / 8 KiB / 256 KiB / 4 MiB`，单帧最大载荷受最高档位 4 MiB 约束；如需发送 4–16 MiB 帧须在目标板配置中追加 16 MiB 档位）；默认模板省略 `reader/writer` 便于开发与 CI，实车部署时按 POSIX Group 拆段启用硬件 MMU `PROT_READ` FFI 隔离；
+   - **前置条件与不可恢复错误边界**：业务进程启动前须先启动 `iox-roudi`；`IceoryxTransport::Start()` 在调用 `PoshRuntime::initRuntime()` 前通过 `IoxIpcChannelType::isOutdated()` 静默探测 RouDi 控制通道（零未知进程心跳日志），未检测到 RouDi 时快速返回 `StatusCode::kUnavailable`（不阻塞 60s 亦不触发 FATAL 中止），但对 Iceoryx 运行期不可恢复的内部底层错误仍遵循其进程级安全边界；在 `kInline` 接收线程回调内禁止订阅尚未绑定 `WaitSet` 的全新主题（返回 `kInvalidArgument`，动态订阅请使用 `kEventLoop` / `kThreadPool` 派发模式）；
+   - 单元测试与跨进程集成测试（`test_iceoryx.cpp`、`test_ipc_cross_process.cpp`、`test_soa_cross_process.cpp`）均通过 `TomlRouDiConfigFileProvider` 真实解析加载 `runtime/configs/roudi_config.toml`。
 5. **跨平台边界**：
-   - 仅在 Linux / QNX 启用（`AXON_WITH_ICEORYX`），Windows MSVC 下默认关闭；未启用编译宏时调用 `TransportRegistry::Create(TransportKind::kIceoryx)` 明确返回 `StatusCode::kUnsupported`。
+   - 仅在 Linux / QNX 启用（`AXON_WITH_ICEORYX`，CMake 在 UNIX 默认 `ON`、Windows 默认 `OFF`）；未启用编译宏时，`TransportRegistry::Create(TransportKind::kIceoryx)` 返回 `StatusCode::kNotFound`（未注册），直接调用 `CreateIceoryxTransport()` 返回 `StatusCode::kUnavailable`。
 
 ---
 
@@ -353,7 +353,7 @@ flowchart TB
 
 #### 4.4.2 `SomeIpTransport`（**选配**，`with_vsomeip=False`，MPL-2.0）
 
-- **定位**：面向跨 ECU / 跨 VLAN 传统车载以太网 SOA（配合 `axon::serde` 的 `CodecConfig::SomeIp()`），实现 `TransportMode::kDirect` 与 `IDirectRpcTransport` 能力查询接口；
+- **定位**：面向跨 ECU / 跨 VLAN 传统车载以太网 SOA（配合 `axon::serde` 的 `CodecConfig::SomeIp()`），实现 `TransportMode::kDirect` 与 `IDirectRpcExtension` 能力查询接口；
 - **依赖隔离**：`Boost`（`Asio`/`System`/`Thread`）仅在开启 `with_vsomeip=True` 时作为传递依赖接入，避免污染默认核心构建。
 
 #### 4.4.3 `FdbusTransport` / `TcpTransport`（预留扩展）
@@ -371,7 +371,7 @@ flowchart TB
 | **进程崩溃资源回收** | 无中心守护进程，裸 `ref_count` 无归属记录；进程在 `Loan` 后或 `TryAddRef` 后被 `kill -9` 将导致 Chunk 永久泄漏，长期运行必然 Slab 耗尽 | `iox-roudi` 追踪每进程租约，崩溃时自动安全回收全部 Chunk；FastDDS 节点退出自动清理对端状态 |
 | **MMU 级 FFI 隔离** | 控制块、环形队列与所有 Slab 混在同一 `PROT_READ \| PROT_WRITE` 段，QM 读端越界可破坏全局元数据与其他发布者数据 | Iceoryx 按 Segment + POSIX Group 分离权限，读端对数据页为硬件 `PROT_READ` 只读映射 |
 | **跨主题隔离** | 单全局环导致高频主题唤醒全部无关读端（惊群），溢环时数据面直接冲刷控制面/SD 心跳 | Iceoryx 与 FastDDS 均为 Per-Topic 独立队列与精准唤醒，高低频彻底隔离 |
-| **规模与内核对象** | 受 64 位位图限制硬上限 64 读端；单通道创建 65 个具名信号量，多通道时 `/dev/shm` 与句柄膨胀 | 无 64 读端硬编码上限，控制面统一复用 |
+| **规模与内核对象** | 受 64 位位图限制硬上限 64 读端；单通道创建 65 个具名信号量，多通道时 `/dev/shm` 与句柄膨胀 | 跨进程读端无 64 硬编码上限（仅进程内单主题本地路由扇出保留定长零堆上限 `kMaxMatchedSubRoutes = 64`），控制面统一复用 |
 | **验证与维护成本** | 2400+ 行自研跨进程无锁栈/环槽在 ARM64 弱内存序下形式化验证与长稳审计成本极高 | 复用业界广泛量产验证的 Apache-2.0 成熟协议栈 |
 
 #### 分步演进与迁移路径（Iceoryx 优先打透 → 清退自研 SHM → 依次引入其他后端）
@@ -438,7 +438,7 @@ sequenceDiagram
 
 - `PeerClientId()`：读取通用通道请求前缀中携带的调用方 `client_id`（0 表示未知），供 `IServiceAccessController` 授权与 `CallContext` 会话绑定。
 - `Reply(payload)` / `ReplyError(error)`：常规一次性应答；底层发布失败时回滚 `replied_`，允许调用方安全回退到错误应答；重复应答返回 `kAlreadyExists`。
-- `SupportsLoanReply()`：通用通道（`InProc` / `FastDDS` / `Iceoryx` / `ZMQ`）返回 `true`；直连模式（`IDirectRpcTransport`）返回 `false`。
+- `SupportsLoanReply()`：通用通道（`InProc` / `FastDDS` / `Iceoryx` / `ZMQ`）返回 `true`；直连模式（`IDirectRpcExtension`）返回 `false`。
 - `LoanReplyBuffer(payload_size)`：两阶段零拷贝第一阶段，向底层 `ITransport::LoanSendBuffer(reply_topic_, payload_size)` 借用可写响应缓冲；直连模式/通道不可用返回 `kUnavailable`，超限返回 `kInvalidArgument`。
 - `CommitReply(std::move(buffer))`：第二阶段，提交 `LoanedBuffer` 并发布响应；提交失败回滚 `replied_` 并归还缓冲；成功或回滚后均可用 `HasReplied()` 查询状态。
 - 契约：单次请求至多一次最终应答；仅当 `!ctx.HasReplied()` 时可发送正常或错误应答。
@@ -515,12 +515,14 @@ stateDiagram-v2
     kStopped --> kStarting: Start()
     kStarting --> kReady: 资源与底层栈就绪 / CAS kStarting→kReady
     kStarting --> kStopping: 启动并发 RequestStopAsync()
-    kReady --> kDegraded: 底层链路断开 / RouDi 心跳异常 / 对端不可达
+    kReady --> kDegraded: 底层链路断开 / 对端不可达 (保留供 Step 2/3 有状态后端)
     kDegraded --> kReady: 底层自动重连或对端重新匹配恢复
     kReady --> kStopping: Stop() / RequestStopAsync()
     kDegraded --> kStopping: Stop() / RequestStopAsync()
     kStopping --> kStopped: 线程汇合 + 在途回调归零 + 状态通知完成
 ```
+
+> **后端状态覆盖说明**：当前 Step 1 落地的 `InProcTransport` 与 `IceoryxTransport` 迁移路径为 `kStopped ↔ kStarting ↔ kReady ↔ kStopping ↔ kStopped`（`kDegraded` 为有状态网络/代理后端与后续 RouDi 心跳监控预留）。
 
 ### 6.2 全局锁序与严禁事项
 
@@ -564,9 +566,11 @@ stateDiagram-v2
 | `with_fastdds` | `fast-dds/2.14.3` | Apache-2.0 | `False`（Step 2 升 `True`） | `False`（Step 2 升 `True`） | **Step 2** 引入，待 `Iceoryx` 全量验收完成后接入，补齐跨机总线与 Windows 跨进程闭环 |
 | `with_zmq` | `zeromq/4.3.5` + `cppzmq/4.11.0` | LGPLv3 | `False` | `False` | **Step 3 选配**轻量消息插件，启用时严格动态链接隔离 |
 | `with_vsomeip` | `vsomeip/3.5.3`（联动 `boost`） | MPL-2.0 | `False` | `False` | **Step 3 选配**跨 ECU 车载以太网 SOME/IP（仅开启时引入 `boost`） |
-| `with_dlt` / `with_fmt` / `with_jsoncpp` / `with_openssl` / `with_sqlite3` / `with_zlib` / `with_zstd` | 对应稳定版 | 友好开源协议 | `False` | `False` | Phase 4（`log`/`datacollect`/`iam`/`vm`）落地时按模块逐一启用 |
+| `with_fmt` / `with_json` / `with_openssl` / `with_zstd` | 对应稳定版（`nlohmann_json/3.11.3` 等） | 友好开源协议 | `False` | `False` | 既有基础选配（Phase 4 按模块逐一启用，Step 1 不擅自变更已有选项名） |
 
-### 7.3 环境变量约定（统一 `AXON_*` 前缀）
+### 7.3 环境变量约定（Phase 4 配置中心规划约定，统一 `AXON_*` 前缀）
+
+> **当前状态说明**：下表为 Phase 4 配置中心与部署工具链的统一命名约定；当前 Phase 2/3 核心运行时（`CommRuntime` / `SoaFramework`）由业务通过 `CommConfig` 结构体显式配置，尚未直接读取以下环境变量。
 
 | 环境变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
@@ -583,9 +587,9 @@ stateDiagram-v2
 | 测试套件 | 测试项 | 状态 |
 | :--- | :--- | :---: |
 | `tests/unit/comm/test_comm.cpp`（核心通用项） | 帧头 CRC/魔数/截断拦截、`InProc` 3 档全尺寸零堆（4K/16K/128K/1M）、单主题 64 订阅上限、Typed Serde 往返、RPC 同步/异步/超时/两阶段 `RpcContext::LoanReplyBuffer`、车规 E2E 全状态机、`lifespan_ms`、并发停机防死锁对抗、`CommMonitor` 闭嘴排空 | **已通过（基线）** |
-| `tests/unit/comm/test_comm.cpp`（`Iceoryx` 专项，Linux/QNX） | `LoanSendBuffer(topic, size)` → `UntypedPublisher::loan` 端到端真零拷贝、未提交 `Abort()` 零泄漏、动态回复端 Publisher LRU 淘汰防超 `MAX_PUBLISHERS`、`WaitSet` 0% 空闲 CPU 唤醒 | **Step 1 优先验收** |
-| `tests/integration/test_ipc_cross_process.cpp` | 原 `test_shm_cross_process.cpp` 迁移：Step 1 基于 `Iceoryx`（Linux/QNX）完成双进程 Pub/Sub + 强类型 RPC 闭环与子进程强杀 `iox-roudi` 自动回收验收；Step 2 扩展 `FastDDS` 全平台验收 | **Step 1 → Step 2** |
-| `tests/integration/soa/test_soa_cross_process.cpp` | 21 进程跨进程 SOA 扇出、强杀 TTL 自愈、重启 Field 重同步、多域隔离与高频突发背压控制面韧性（Step 1 先于 Linux/QNX `Iceoryx` 验收，Step 2 扩展全平台 `FastDDS`） | **Step 1 → Step 2** |
+| `tests/unit/comm/test_iceoryx.cpp`（`axon_iceoryx_test`，Linux/QNX） | `roudi_config.toml` 真实加载、配置与非法 `app_name` 拦截、`LoanSendBuffer(topic, size)` 端到端真零拷贝与跨后端混交拒绝、`RxLeaseSlot`/`RxDispatchSlot` POD 热路径 `operator new` 零堆守卫（>32B 绕过 SSO）、Publisher LRU 淘汰、外部并发 `Subscribe` + `kInline` 重入无死锁、4 写者高竞争与 `timedWait`、回调线程 `Stop()` | **已通过（Step 1）** |
+| `tests/integration/test_ipc_cross_process.cpp`（`axon_ipc_test`） | 原 `test_shm_cross_process.cpp` 迁移：无 RouDi 快速返回 `kUnavailable`、双进程 Pub/Sub + 6 KiB 零拷贝 RPC、21 进程扇出、`SIGKILL` 强杀占满 16×4 MiB 档后 `iox-roudi` 自动全量回收验收；Step 2 扩展 `FastDDS` 全平台验收 | **已通过（Step 1 Linux）** |
+| `tests/integration/soa/test_soa_cross_process.cpp`（`axon_soa_ipc_test`） | 21 进程跨进程 SOA 扇出、强杀 TTL 自愈、重启 Field 重同步、多域隔离与高频突发背压控制面韧性（加载 `roudi_config.toml`；Step 2 扩展全平台 `FastDDS`） | **已通过（Step 1 Linux）** |
 | `tests/unit/comm/test_comm.cpp`（`FastDDS` 专项） | `LoanSendBuffer(topic, size)` 接口契约、EDP 匹配与 `TRANSIENT_LOCAL` 防丢首包、共享 RPC 回复通道低延迟闭环、同机多域 `domain_id` 隔离、并发 `Stop()` 确定性排空无 Listener UAF | **Step 2 验收** |
 | `tests/unit/comm/test_comm.cpp`（`ZMQ` 选配专项） | `with_zmq=True` 时点对点与内置 `XSUB/XPUB` Proxy 收发、HWM 背压、优雅停机（默认关时不编入） | **Step 3 选配验收** |
 | 质量门禁 | 洁净室合规扫描（0 违规）、MSVC/GCC/QNX Release 0 告警、独立 Red-Team 审计（0 P0 / 0 P1） | **持续门禁** |

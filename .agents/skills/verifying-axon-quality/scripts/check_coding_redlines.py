@@ -7,7 +7,8 @@ clang-format / clang-tidy binaries on the developer host:
      no tabs, no trailing whitespace, <= 100 columns, Doxygen '*' alignment).
   2. No discarded Result / return values via static_cast<void>(...) or (void)expr
      in production code (modules/ and runtime/).
-  3. Hot-path struct triviality (*View, *Slot, *Packet, *TickTask, *SnapshotTask):
+  3. Hot-path struct triviality (*View, *Slot, *Packet, *TickTask, *SnapshotTask,
+     *SdFrame, *Lease, *LeaseRecord, *DispatchItem, *DispatchNode):
      ban owning dynamic members (std::string/vector/map/function/shared_ptr) and
      require static_assert(std::is_trivially_copyable_v<T>).
   4. Zero dead public types: every public struct/class/enum declared in
@@ -21,6 +22,10 @@ clang-format / clang-tidy binaries on the developer host:
      definitions already documented in public headers to avoid duplicate Doxygen).
   6. OOM error-code consistency: catch (const std::bad_alloc&) in production code
      must map to StatusCode::kInternalError (never kBufferTooSmall).
+  7. Cross-stdlib std::function SBO triviality: any production static_assert
+     checking sizeof(T) <= sizeof(void*) * 2U must also assert
+     std::is_trivially_copyable_v<...> (GCC libstdc++ disables SBO for
+     non-trivially-copyable functors such as lambdas capturing std::shared_ptr).
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ HOTPATH_STRUCT_SUFFIXES = (
     "TickTask",
     "SnapshotTask",
     "SdFrame",
+    "Lease",
+    "LeaseRecord",
+    "DispatchItem",
+    "DispatchNode",
 )
 
 FORBIDDEN_DYNAMIC_MEMBER_RE = re.compile(
@@ -334,6 +343,39 @@ def extract_depth_zero_body(body: str) -> str:
     return "".join(out)
 
 
+def extract_attached_comment(raw_lines: List[str], decl_line_idx: int) -> str:
+    """Return comment block immediately attached to decl_line_idx (0-based), stopping at code/blank."""
+    idx = decl_line_idx - 1
+    while idx >= 0:
+        stripped = raw_lines[idx].strip()
+        if stripped.startswith("template") or stripped.startswith("[["):
+            idx -= 1
+            continue
+        break
+    if idx < 0:
+        return ""
+
+    end_line = raw_lines[idx].strip()
+    if end_line.startswith("//"):
+        lines_out: List[str] = []
+        while idx >= 0 and raw_lines[idx].strip().startswith("//"):
+            lines_out.append(raw_lines[idx].strip())
+            idx -= 1
+        lines_out.reverse()
+        return "\n".join(lines_out)
+
+    if end_line.endswith("*/"):
+        lines_out = []
+        while idx >= 0:
+            cur = raw_lines[idx].strip()
+            lines_out.append(cur)
+            if "/*" in cur:
+                lines_out.reverse()
+                return "\n".join(lines_out)
+            idx -= 1
+    return ""
+
+
 def check_hotpath_structs(
     rel_posix: str, raw_text: str, stripped_text: str
 ) -> List[Violation]:
@@ -346,9 +388,19 @@ def check_hotpath_structs(
     for m in struct_re.finditer(stripped_text):
         name = m.group(1)
         start_line = stripped_text.count("\n", 0, m.start()) + 1
-        lookback_start = max(0, start_line - 12)
-        preceding_doc = "\n".join(raw_lines[lookback_start:start_line])
-        is_hotpath = name.endswith(HOTPATH_STRUCT_SUFFIXES) or ("[热路径" in preceding_doc)
+        preceding_doc = extract_attached_comment(raw_lines, start_line - 1)
+        has_hotpath_doc = (
+            "[热路径" in preceding_doc
+            or (
+                "热路径" in preceding_doc
+                and any(k in preceding_doc for k in ("结构体", "槽位", "租约", "派发"))
+            )
+            or (
+                "预分配" in preceding_doc
+                and any(k in preceding_doc for k in ("租约", "派发"))
+            )
+        )
+        is_hotpath = name.endswith(HOTPATH_STRUCT_SUFFIXES) or has_hotpath_doc
         if not is_hotpath:
             continue
 
@@ -450,6 +502,43 @@ def check_oom_error_code(rel_posix: str, stripped_text: str) -> List[Violation]:
                     rel_posix,
                     lineno,
                     "catch (std::bad_alloc&) 禁止映射为 kBufferTooSmall，请统一返回 kInternalError",
+                )
+            )
+    return violations
+
+
+def check_sbo_trivially_copyable(rel_posix: str, stripped_text: str) -> List[Violation]:
+    """Ensure std::function SBO size static_asserts also verify is_trivially_copyable."""
+    if not is_production_code(rel_posix):
+        return []
+    violations: List[Violation] = []
+    lines = stripped_text.splitlines()
+    sbo_re = re.compile(
+        r"\bstatic_assert\s*\(\s*sizeof\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*<=\s*"
+        r"(?:sizeof\s*\(\s*void\s*\*\s*\)\s*\*\s*2U?|2U?\s*\*\s*sizeof\s*\(\s*void\s*\*\s*\))"
+    )
+    for m in sbo_re.finditer(stripped_text):
+        ident = m.group(1)
+        lineno = stripped_text.count("\n", 0, m.start()) + 1
+        win_start = max(0, lineno - 3)
+        win_end = min(len(lines), lineno + 6)
+        nearby = "\n".join(lines[win_start:win_end])
+        nearby_pat = re.compile(
+            rf"\bis_trivially_copyable(?:_v)?\s*<\s*"
+            rf"(?:decltype\s*\(\s*)?(?:[A-Za-z0-9_]+::)*{re.escape(ident)}\s*\)?\s*>"
+        )
+        type_pat = re.compile(
+            rf"\bis_trivially_copyable(?:_v)?\s*<\s*(?:[A-Za-z0-9_]+::)*{re.escape(ident)}\s*>"
+        )
+        if not nearby_pat.search(nearby) and not type_pat.search(stripped_text):
+            violations.append(
+                Violation(
+                    "SBO-TRIVIALLY-COPYABLE",
+                    rel_posix,
+                    lineno,
+                    f"std::function SBO 断言 '{ident}' 缺少 "
+                    f"static_assert(std::is_trivially_copyable_v<...>)（libstdc++ 仅对 "
+                    f"trivially_copyable 启用 SBO）",
                 )
             )
     return violations
@@ -1453,6 +1542,7 @@ def main() -> int:
         violations.extend(check_result_discards(rel_posix, stripped_text))
         violations.extend(check_hotpath_structs(rel_posix, raw_text, stripped_text))
         violations.extend(check_oom_error_code(rel_posix, stripped_text))
+        violations.extend(check_sbo_trivially_copyable(rel_posix, stripped_text))
         violations.extend(
             check_public_doxygen(rel_posix, raw_text, stripped_text, documented_public_decls)
         )

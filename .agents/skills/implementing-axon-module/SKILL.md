@@ -26,14 +26,26 @@ description: >-
    - 对外 API 统一 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T, axon::core::ErrorCode>`；`noexcept` 边界内拦截 `std::bad_alloc` 时统一映射为 `StatusCode::kInternalError`（禁止映为 `kBufferTooSmall`）并在 `@return` 中同步注明，外部回调异常一律在边界隔离。
 4. **实现核心逻辑与零堆确定性门禁**：
    - **全路径零堆与平凡槽位（命名与所有权分离）**：编解码、收发包、周期心跳/巡检、查询回播、路由拼装、**初始快照及状态跃迁回调分发**全尺寸零堆分配：
-     - 协议视图、**回调交付视图（`*View`）**、收发帧、**所有预分配查找/缓存表槽位（强制命名 `*Slot`，禁止改名 `*Entry` 绕过门禁）**、定时器与异步投递任务体**严禁持有 `std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`**，必须使用 `std::string_view`、`Span`、定长字符槽、`StaticVector`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)`；若缓存表需要持有对象所有权，必须拆至独立并行定长拥有数组（如 `std::array<std::shared_ptr<T>, N>`）按同下标寻址；
+     - 协议视图、**回调交付视图（`*View`）**、收发帧、**所有预分配查找/缓存/租约/派发表槽位（强制命名 `*Slot`，禁止改名 `*Entry` / `*Record` / `*Item` 绕过门禁）**、定时器与异步投递任务体**严禁持有 `std::string`、`std::vector`、`std::map`、`std::function`、`std::shared_ptr`**，必须使用 `std::string_view`、`Span`、定长字符槽、`StaticVector`、**非拥有回调描述符 `{fn_ptr, void* user_data}`** 或 `<= 16B` 平凡 SBO 任务体，并紧跟 `static_assert(std::is_trivially_copyable_v<T>)`；若缓存/异步池需要持有对象所有权，必须拆至独立并行定长拥有数组（如 `std::array<std::shared_ptr<T>, N>`）按同下标寻址；
+     - **跨标准库 `std::function` SBO 与 `std::deque` 陷阱铁律**：
+       - GCC `libstdc++` 仅对**同时满足 `sizeof(F) <= 2 * sizeof(void*)` 且 `std::is_trivially_copyable_v<F>`** 的可调用体启用 SBO（捕获 `std::shared_ptr`/`std::weak_ptr` 会触发隐式堆分配）；热路径投递至 `EventLoop` / `ThreadPool` / 定时器的 Lambda 必须仅捕获 `8B` 裸指针/定长槽指针，并同时断言 `static_assert(sizeof(cb) <= sizeof(void*) * 2U)` 与 `static_assert(std::is_trivially_copyable_v<decltype(cb)>)`；
+       - 严禁在事件循环、收包循环或热路径队列中使用 `std::deque`（`libstdc++` 默认构造空 `std::deque` 即分配 512B Map 且 `pop_front` 跨块频繁释放/重分配），须使用启动期 `reserve` 的 `std::vector` + O(1) `swap()` 或定长环形队列；
      - **严禁在代码注释中自行宣布豁免硬红线**；若槽位复用可能引发 ABA，须以 `(slot_index, monotonic_handle)` 双键校验。
+   - **三方传输栈集成、锁序与边界防护铁律**：
+     - **绝不持锁跨线程等待接收线程回复**：外部线程调用 `Subscribe()` / `Unsubscribe()` 等控制面操作时，严禁持路由/操作互斥锁同步等待后台 `rx` 线程处理命令（防 `rx` 线程内联回调重入同类接口形成确定性 AB-BA 死锁）；`rx` 线程内联回调（`kInline`）若无法同步完成新通道绑定（如 `WaitSet` 遍历期），必须明确返回 `kInvalidArgument`，禁止静默异步失败；
+     - **嵌套回调自重入与跨后端归属校验**：线程局部重入检测严禁使用单指针覆盖（须用栈链表 `thread_local Scope*` 支持嵌套 `A → B → Unsubscribe(A)`，且按具体实例/池指针精确比对）；`CommitSendBuffer` 等接收不透明 `const void* OwnerPtr` 的接口严禁盲目 `static_cast` 解引用，必须先在本实例缓存中以原始指针地址核验归属；
+     - **三方库 FATAL / 长阻塞与端口上限前置拦截**：凡三方库在守护进程未启动、非法标识符（如 `/leading_slash`）或端口超限时可能阻塞数十秒或触发 `FATAL`/`std::terminate`，必须在入口校验全部非法字符与真实容量上限（如 `min(MAX_SUBSCRIBERS, MAX_NUMBER_OF_ATTACHMENTS_PER_WAITSET - 1)`），并以静默非阻塞方式探测守护进程存活（如 `isOutdated()`，严禁发送未知进程心跳包污染守护进程日志），缺失时快速返回 `kUnavailable`；
+     - **启动并发停机与缓存停机阻断**：`Start()` 须在进入 `kStarting` 前清停机标记并在初始化后复核，严禁吞掉启动并发的 `RequestStopAsync()`；`Stop()` 须在缓存锁内置停机标志阻断并发懒创建。
+   - **Conan / CMake 依赖卫生**：`conanfile.py` 严禁擅改既有选项名或合入当前阶段无消费方的选项；平台不兼容的依赖须在 `requirements()` 中按 OS 过滤以确保 `validate()` 报错真实可达；运行面配置模板（如 `roudi_config.toml`）须同时接入 CMake `install()` 与测试真实解析加载（禁止测试跳过模板改用 `setDefaults()`）。
    - **严禁 `static_cast<void>` 吞返回值**：禁止对任何返回 `Result`、`ErrorCode` 或状态布尔值的调用使用 `static_cast<void>(...)` 或 `(void)...`；容量已前置校验的 `StaticVector::PushBack` 等统一封装 `AppendChecked`（`AXON_ASSERT(res.HasValue())`），`CancelTimer` 等仅在 `CancelTimerChecked` 中断言放行文档化的预期竞态码（如 `kNotFound`）。
    - **定宽类型与格式纪律**：循环下标、重试次数与协议字段统一使用 `std::size_t` / `<cstdint>` 定宽整型（禁混入裸 `int`）；所有文件保持 `<= 100` 列、4 空格缩进、0 Tab、0 行尾空白。
-   - **确定性停机排空**：析构前显式 `Stop()`，锁外回调并通过 `CallbackGate`（支持 `thread_local` 自重入识别）同步排空在途回调。
-5. **编写无盲区单元测试**：
-   - 覆盖正常路径、参数边界、超时/错误码、畸形/截断/乱序/脑裂对抗输入、槽位乱序复用分批派发以及并发 `Stop()` + `Stop*()` 排空。
-   - **零堆守卫全路径 1:1 覆盖（杜绝单测盲区）**：凡头文件或设计文档宣称“零堆”的 API 与异步任务，均须在 `operator new` 计数守卫（全局 + 线程级）中有对应断言；所有变长字段（服务名、传输名、方法名、事件名）均须同时传入 `> 32B` 长字符串绕过全平台 SSO，并完整覆盖：**编解码/路由 + 稳态心跳/续租/TTL 巡检 + 查询即时回播 + 初始快照回调 + 全部状态边沿跃迁回调（上线/重启/显式下线/超时驱逐）**，断言分配次数严格为 `0`。对于冷路径注册后投递到 `EventLoop` 的异步初始快照任务（`*SnapshotTask`），须采用 **`EventLoop` 屏障暂停 → 外部完成冷路径注册 → 开启全局 `operator new` 守卫 → 放行屏障** 的测法，防止快照任务在预热期被提前消费导致漏测。
+   - **确定性停机排空**：析构前显式 `Stop()`，锁外回调并通过 `CallbackGate`（支持 `thread_local` 栈自重入识别）同步排空在途回调。
+5. **编写无盲区单元测试与跨进程测试**：
+   - 覆盖正常路径、参数边界、超时/错误码、无守护进程快速失败、畸形/截断/乱序/脑裂对抗输入、槽位乱序复用分批派发以及并发 `Stop()` + 外部线程/内联回调并发 `Subscribe`/`Unsubscribe` 排空。
+   - **零堆守卫全路径 1:1 覆盖（杜绝单测盲区）**：凡头文件或设计文档宣称“零堆”的 API 与异步任务，均须在 `operator new` 计数守卫中有对应断言：
+     - 必须重载全部 6 种全局 `operator new`（`new`、`new(nothrow)`、`new[]`、`new[](nothrow)`、C++17 对齐 `new`/`new[]`）及对应 `delete`，采用**全局全线程原子计数器**同时包住完整发送热路径 + 接收/派发线程 + `EventLoop`/`ThreadPool` + `Stop()`（严禁只包用户回调体，且 `WaitUntil` 等等待辅助必须为模板以避免自身 `std::function` 堆分配）；
+     - 所有变长字段（服务名、传输名、方法名、事件名、主题名）均须同时传入 `> 32B` 长字符串绕过全平台 SSO，并完整覆盖：**编解码/路由 + 稳态收发/心跳/续租/TTL 巡检 + 查询即时回播 + 初始快照回调 + 全部状态边沿跃迁回调**，断言分配次数严格为 `0`。对于冷路径注册后投递到 `EventLoop` 的异步初始快照任务（`*SnapshotTask`），须采用 **`EventLoop` 屏障暂停 → 外部完成冷路径注册 → 开启全局 `operator new` 守卫 → 放行屏障** 的测法。
+   - **跨进程测试健壮性**：进程就绪同步须用 `pipe` 等显式握手替代固定 `SleepFor`；强杀回收测试须先严格校验全部借用成功并实证目标内存池已 100% 耗尽（杜绝假阳性），子进程须带自退出看门狗防测试异常遗留孤儿进程。
 6. **执行自动化红线门禁与独立 Red-Team 自审**：
    - 调用 `verifying-axon-quality` 依次运行 `check_cleanroom.py`、**`check_coding_redlines.py`**（拦截列宽/空白/`static_cast<void>`/缺失 `@return`/死公开类型/热路径动态成员）、CMake 零告警构建与 CTest。
    - 交付人工评审前，**必须拉起独立只读子 Agent（干净上下文）**按 `reviewing-automotive-code` 完成量产 Red-Team 自审，清零全部 P0/P1（Blocker/Warning）。

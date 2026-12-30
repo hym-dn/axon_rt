@@ -26,21 +26,23 @@ ctest --test-dir build --output-on-failure -C Release
 
 1. **洁净室合规扫描**：运行 [scripts/check_cleanroom.py](scripts/check_cleanroom.py) 扫描 `axon_rt/`，确保源码、头文件、CMake、`conanfile.py` 与文档中 0 原厂标识违规。
 2. **车载编码红线机械扫描（强制，不依赖本机安装 `clang-format`）**：
-   - 对本次新增或修改的目标模块与测试运行 [scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)（或传入 `--changed` 扫描 Git 变更文件），机械拦截以下 6 类高频逃逸缺陷（任一违规返回非 0 退出码，必须清零）：
+   - 对本次新增或修改的目标模块与测试运行 [scripts/check_coding_redlines.py](scripts/check_coding_redlines.py)（**提交前必须执行 `--changed` 且结果为 0 违规**，若连带触碰旧文件存在存量红线须一并清零），机械拦截以下 7 类高频逃逸缺陷（任一违规返回非 0 退出码，必须清零）：
      1. **格式与列宽**：`.hpp` 禁用、头文件缺 `#pragma once` 或含 `using namespace`、Tab 字符、行尾空白、超 `100` 列宽、Doxygen 块内 `*` 缩进错位；
      2. **`Result` 返回值丢弃**：`modules/` 与 `runtime/` 中出现 `static_cast<void>(...)` 或 `(void)...` 强转丢弃返回值；
-     3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*TickTask` / `*SnapshotTask` / `*SdFrame` 等热路径结构体混入 `std::string` / `std::vector` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
-     4. **空壳公开类型拦截**：`include/axon/**` 中定义的公开 `struct` / `class` / `enum` 在 `modules/**/src/` 与 `runtime/**` 生产实现中 0 引用（仅单测引用将被直接揪出）；
-     5. **全仓 Doxygen 完整性**：`modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）及实现源码（`src/**`，含内部头文件、匿名命名空间辅助函数、`.cpp` 内定义类方法及未在头文件文档化的私有实现函数）均逐参数校验 `@file`、`@brief`、`@tparam`、逐名匹配的 `@param` 与 `@return`（支持 `--only-doxygen` 全仓快速专项扫描；若本机已安装 `doxygen`，亦可运行 `doxygen docs/Doxyfile` 或开启 `-DAXON_BUILD_DOCS=ON` 构建 `axon_docs` 目标执行 `WARN_NO_PARAMDOC=YES` + `WARN_AS_ERROR=YES` 严格门禁）；
-     6. **OOM 错误码口径一致性**：生产代码中 `catch (const std::bad_alloc&)` 误返回 `kBufferTooSmall`（须统一映射为 `kInternalError`）。
+     3. **热路径平凡类型门禁**：`*View` / `*Slot` / `*Packet` / `*TickTask` / `*SnapshotTask` / `*SdFrame` / `*Lease` / `*LeaseRecord` / `*DispatchItem` 等热路径结构体混入 `std::string` / `std::vector` / `std::deque` / `std::function` / `std::shared_ptr` 或缺失 `static_assert(std::is_trivially_copyable_v<T>)`；
+     4. **`std::function` SBO 平凡可拷贝门禁**：凡断言 `static_assert(sizeof(cb) <= sizeof(void*) * 2U)` 的热路径回调，必须紧跟 `is_trivially_copyable` 断言（防止在 `libstdc++` 下因捕获非平凡对象隐式堆分配）；
+     5. **空壳公开类型拦截**：`include/axon/**` 中定义的公开 `struct` / `class` / `enum` 在 `modules/**/src/` 与 `runtime/**` 生产实现中 0 引用（仅单测引用将被直接揪出）；
+     6. **全仓 Doxygen 完整性**：`modules/` 与 `runtime/` 下所有公开头文件（`include/axon/**`）及实现源码（`src/**`，含内部头文件、匿名命名空间辅助函数、`.cpp` 内定义类方法及未在头文件文档化的私有实现函数）均逐参数校验 `@file`、`@brief`、`@tparam`、逐名匹配的 `@param` 与 `@return`（支持 `--only-doxygen` 全仓快速专项扫描；若本机已安装 `doxygen`，亦可运行 `doxygen docs/Doxyfile` 或开启 `-DAXON_BUILD_DOCS=ON` 构建 `axon_docs` 目标执行 `WARN_NO_PARAMDOC=YES` + `WARN_AS_ERROR=YES` 严格门禁）；
+     7. **OOM 错误码口径一致性**：生产代码中 `catch (const std::bad_alloc&)` 误返回 `kBufferTooSmall`（须统一映射为 `kInternalError`）。
 3. **代码格式与静态分析（可选增强）**：若本机额外安装了 `clang-format` / `clang-tidy`，依据根目录 `.clang-format` 与 `.clang-tidy` 对目标模块执行二次校验。
-4. **Conan + CMake 高严格告警编译**：执行 `conan install` 与 `cmake --build`（或 `tools/build_win.ps1 -RedlineTarget modules/<target_module>`），确认目标模块 0 Error、0 Warning。
-5. **运行单元测试（核查全路径零堆守卫）**：执行 `ctest --output-on-failure`（并发模块建议加 `--repeat until-fail:5`），并核对单测中的 `operator new` 计数守卫已同时使用 `> 32B` 长字符串覆盖：**编解码/路由 + 稳态心跳/续租/巡检 + 查询回播 + 初始快照回调 + 状态跃迁回调**。
-6. **输出验证报告**：汇总洁净室扫描结果、`check_coding_redlines.py` 5 项红线检查结果、编译告警数、零堆单测覆盖矩阵及 CTest 通过率。
+4. **多平台 Conan + CMake 零告警编译**：在目标平台（Windows MSVC 及涉及 POSIX/Iceoryx/Linux 代码时的 Linux Docker/真机）执行 `conan install` 与 `cmake --build`（如 `tools/build_win.ps1` / `tools/build_linux_aarch64.sh`），确认 **0 Error、0 Warning**（第三方模板头在 GCC 13 `-O3` 下的已知误报仅允许在最小调用点以 `#pragma GCC diagnostic push/pop` 精准隔离，严禁全局关闭告警）。
+5. **运行全量 `ctest`（含零堆与跨进程真跑证据）**：在对应平台执行 `ctest --output-on-failure`（并发模块建议加 `--repeat until-fail:5`），**编译通过绝不等于验收通过**，必须附上全量测试通过日志（含跨进程集成测试与无守护进程快速失败用例）；核对单测 `operator new` 守卫已重载全部 6 种 `new` 并用全局全线程探针以 `> 32B` 长字符串覆盖 TX + 接收/派发线程 + `EventLoop`/`ThreadPool` + `Stop()`。
+6. **输出验证报告**：汇总洁净室扫描结果、`check_coding_redlines.py --changed` 7 项红线检查结果、各平台编译告警数、零堆单测覆盖矩阵及完整 CTest 通过率。
 
 ## 红线与约束
 
-- **禁止**在未通过 `check_cleanroom.py` 与 `check_coding_redlines.py`（目标模块 0 违规）的情况下宣告模块完成或交付人工评审。
+- **禁止**在未通过 `check_cleanroom.py` 与 `check_coding_redlines.py --changed`（0 违规）的情况下宣告模块完成或交付人工评审。
+- **禁止**仅提供编译通过记录而省略目标平台（特别是 Linux Docker）的实际 `ctest` 运行结果。
 - **禁止**因主机未安装 `clang-format` 而跳过 100 列宽、行尾空白与 Doxygen 格式校验（必须由 `check_coding_redlines.py` 兜底）。
 - 若当前主机缺少特定交叉工具链（如 QNX SDP），应如实报告缺失项，禁止伪造构建结果。
 
