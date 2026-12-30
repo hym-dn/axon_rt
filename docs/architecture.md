@@ -7,7 +7,7 @@ AxonRT 是一个面向量产级嵌入式/车载环境（Linux / QNX）的开源 
 1. **洁净室开源实现（Clean-Room）**：仅吸收成熟的车载 SOA 架构范式与分层思想，所有接口、数据结构、协议实现、配置格式与代码均从零编写，不引入任何闭源 SDK 的头文件、宏、命名空间或专有品牌标识。
 2. **开发面与运行面分离**：SDK 库（`modules/`）聚焦接口与运行期链接，平台守护进程与部署配置（`runtime/`）独立组织，支持按需裁剪。
 3. **无异常（Exception-Free）核心路径**：关键路径统一使用 `axon::core::Result<T, ErrorCode>` 表达错误，满足车载功能安全与实时确定性要求。
-4. **多传输解耦**：上层 SOA 框架与业务逻辑不绑定具体传输协议，通过 `axon::comm` 统一抽象无缝切换共享内存（零拷贝）、SOME/IP、FDBus、DDS、Iceoryx、ZMQ 或 TCP。
+4. **多传输解耦**：上层 SOA 框架与业务逻辑不绑定具体传输协议，通过 `axon::comm` 统一抽象无缝切换进程内（`InProc`）、`FastDDS`（全平台默认跨进程/跨主机）、`Iceoryx`（Linux/QNX 同机 FFI 真零拷贝）、`SOME/IP`（`vsomeip3`）、`FDBus` 或选配 `ZeroMQ` / `TCP`。
 
 ---
 
@@ -67,9 +67,9 @@ axon_serde axon_io ──→ axon_osal ──→ axon_base
 | 目录 / 文件 | 类别 | 核心职责 | 放置原则 |
 | :--- | :--- | :--- | :--- |
 | `modules/` | 开发面（SDK） | 全部一方 C++ 核心库源码与对外头文件 | 按分层组织，每个模块独立 `CMakeLists.txt`，对外暴露 `axon::<name>` |
-| `runtime/` | 运行面（Target） | 目标板运行的系统守护进程源码与部署配置模板 | 存放路由进程、日志引擎、IAM 服务、时钟同步等守护程序及配置 |
+| `runtime/` | 运行面（Target） | 目标板运行的系统守护进程源码与部署配置模板 | 存放 `iox-roudi` 共享内存配置（`roudi_config.toml`）、路由进程、日志引擎、IAM 服务、时钟同步等守护程序及配置 |
 | `cmake/` | 构建基础设施 | 公共 CMake 宏、工具链配置与打包辅助脚本 | 统一由 `AxonModule.cmake` 管控编译选项与导出规范 |
-| `conanfile.py` | 依赖与打包 | Conan 2 配方、第三方依赖开关、跨平台 Profile 适配 | 所有三方开源库必须在此声明，禁止手动拷贝三方源码入库 |
+| `conanfile.py` | 依赖与打包 | Conan 2 配方、第三方依赖开关、跨平台 Profile 适配 | 所有三方开源库必须在此声明并按批次/平台按需启用（先专注启用 `Iceoryx` 完成同机零拷贝闭环，再依次启用 `FastDDS` 及选配 `SOME/IP`/`ZeroMQ`），禁止手动拷贝三方源码入库 |
 | `tools/` | 开发工具链 | IDL 代码生成器、协议调试与开发脚本 | 独立于目标板运行时，仅用于主机开发与 CI |
 | `docs/` | 设计与规范文档 | 架构总览（`architecture.md`）、演进路线（`roadmap.md`）、编码规范（`coding-standard.md`）、技能架构（`agent-skills.md`）与模块设计（`docs/modules/`） | 全仓唯一事实来源，与代码同步演进 |
 | `tests/` | 质量验证 | 按 `unit/<layer>/<module>/`（与 `modules/` 镜像）、`integration/`（跨进程/SOA 集成）、`benchmarks/`（延迟/吞吐基准）分层组织 | 允许在断言边界适度放宽核心库无异常约束 |

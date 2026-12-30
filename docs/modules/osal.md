@@ -27,20 +27,22 @@ modules/core/osal/
 │   ├── sync.h             # Mutex / TimedMutex / RwLock / ConditionVariable
 │   ├── thread.h           # RAII Thread（线程名、相对优先级、显式 Join）
 │   ├── shared_memory.h    # 跨进程共享内存映射（RAII SharedMemory）
+│   ├── ipc_notifier.h     # 跨进程二值事件通知器（RAII CrossProcessNotifier）
 │   ├── file.h             # RAII 文件句柄（含断电刷盘 Sync）与路径工具
 │   ├── env.h              # 跨平台环境变量读写（AXON_* 契约）
-│   └── process.h          # PID / TID 查询与 SIGINT/SIGTERM 优雅停机信号
+│   └── process.h          # PID / TID 查询与事件化 SIGINT/SIGTERM 优雅停机信号
 └── src/
     ├── clock.cpp
     ├── sync.cpp
     ├── thread.cpp
     ├── shared_memory.cpp
+    ├── ipc_notifier.cpp
     ├── file.cpp
     ├── env.cpp
     └── process.cpp
 ```
 
-> 注：Phase 1 MVP 聚焦 `axon::io` 与 `axon::comm`（SHM）直接依赖的核心原语；Socket 与 `UniqueFd` 在 Phase 2 `axon::comm` 本地/网络传输后端落地时按需增补。
+> 注：`SharedMemory` 与 `CrossProcessNotifier` 属于 OSAL 通用跨进程基础原语，在 `axon::comm` 切换至 `FastDDS` / `Iceoryx` 后仍长期保留，供 Phase 4 `axon::log`（共享内存日志通道）、`axon::datacollect` 及跨进程工具复用；Socket 与 `UniqueFd` 按需在原生网络后端落地时增补。
 
 ---
 

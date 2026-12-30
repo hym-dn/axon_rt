@@ -25,10 +25,10 @@
 
 ### 1.2 核心设计红线（量产约束）
 
-1. **严格单向依赖**：仅依赖 `axon::base`、`axon::osal`、`axon::io`、`axon::serde`、`axon::comm`；**严禁**直接引用任何具体传输实现头文件（如 `InProc` / `SHM` / `SOME/IP` / `FDBus`），底层切换传输后端时上层业务代码零改动。
+1. **严格单向依赖**：仅依赖 `axon::base`、`axon::osal`、`axon::io`、`axon::serde`、`axon::comm`；**严禁**直接引用任何具体传输实现头文件（如 `InProc` / `FastDDS` / `Iceoryx` / `SOME/IP` / `ZMQ` / `FDBus`），底层切换传输后端时上层业务代码零改动。
 2. **无异常核心路径**：所有公开 API 均标记 `noexcept` 并返回 `[[nodiscard]] axon::core::Result<T>`（错误域 `ErrorDomain::kSoa`）；用户回调与三方扩展中的意外异常全部在框架边界捕获隔离，内部可能分配的实现路径必须自行捕获 `std::bad_alloc` 并转换为错误码。
 3. **纯值 DTO 与零虚基类热路径**：业务消息结构体直接复用 `axon::serde` 编译期反射（`AXON_SERDE_FIELDS`），**不强制继承多态基类**，不做每帧 `new` 工厂实例化；Event / Field / Method 热路径全程透传 `axon::comm` 两阶段零拷贝 `LoanSendBuffer` / `CommitSendBuffer`。
-4. **全传输通用 E2E 与零空壳配置**：`E2EStateMachine` 与 `Sample<T>` 在 `InProc`、`SHM` 及未来所有后端上均真实生效；所有公开配置字段、枚举值与错误码均有真实消费路径和单元测试覆盖。
+4. **全传输通用 E2E 与零空壳配置**：`E2EStateMachine` 与 `Sample<T>` 在 `InProc`、`FastDDS`、`Iceoryx` 及选配 `ZMQ`/`SOME/IP` 后端上均真实生效；所有公开配置字段、枚举值与错误码均有真实消费路径和单元测试覆盖。
 5. **并发安全与严格闭嘴原则**：
    - 严禁持锁调用外部业务回调（发现回调、订阅回调、Method Handler、Field SetHandler、鉴权控制器、E2E 异常回调）；
    - 退订/停机（`StopFindService` / `StopOfferService` / `EventSubscription::Stop` / `ServiceProxy::Stop` / `ServiceSkeleton::Stop` / `Application::Stop`）均满足“返回后不再有回调进入”；
@@ -39,7 +39,7 @@
    - 业务 Method Handler 默认派发至 `CommRuntime::ThreadPool`，避免单个慢 Handler 阻塞同进程服务发现心跳与 TTL 定时器。
 7. **信任边界、容量边界与功能安全边界显式化**：
    - **安全信任边界**：`peer_id` 在通用通道模式下来自请求载荷前缀，**不是**传输层认证身份；IAM 授权钩子仅适用于可信总线域且仅覆盖 RPC 方法（不覆盖 Event / OneWay / SD 广播），跨域/不可信网络或事件保密诉求必须由传输后端提供认证与加密（如 `SO_PEERCRED` / QNX `ConnectClientInfo` / TLS / SecOC）并配合 Phase 4 `axon::iam`；
-   - **容量边界**：底层 `ShmTransport`（SHM v6）单通道支持最多 **64 个读端进程**（`kMaxShmReaders = 64`，64 位活跃位图按位唤醒），满足主流单域控 SWC 规模；超过 64 进程或跨物理 ECU 须按通信域分通道或切换网络后端，详见第 7 章；
+   - **容量与隔离边界**：`axon::comm` v2 规划以 **`FastDDS`**（全平台默认跨进程/跨主机，去中心化无固定 64 进程上限）与 **`Iceoryx`**（Linux/QNX 同机 MMU 只读 FFI 真零拷贝，受编译期 `MAX_PUBLISHERS`/`MAX_SUBSCRIBERS` 全局端口池约束）替代原自研 `ShmTransport` v6（64 读端原型），详见第 7 章与 `docs/modules/comm.md §4.5`；
    - **功能安全合规边界**：当前 E2E 为**车规风格 QM 级自研保护**（`axon::comm` CRC32-IEEE + 32b DataID + 8b Counter + `E2EStateMachine`），**并非**经认证的 AUTOSAR E2E Profile 1/2/4/7 合规实现（如 Profile 4 要求的 `CRC32P4` 多项式、Length 字段与标准偏移），亦不含 ISO 26262 安全手册与形式化安全论证；若目标服务承载 ASIL 信号，须按目标 Profile 4/7 扩展线格式插件并补齐故障注入测试报告与安全手册。
 
 ---
@@ -96,8 +96,9 @@ modules/soa/
 4. **`axon::comm::CommRuntime`（`modules/comm/include/axon/comm/runtime.h` & `src/runtime.cpp`）**：
    - 已新增只读方法 `[[nodiscard]] std::weak_ptr<axon::io::EventLoop> EventLoop() const noexcept;`，供 `ServiceDiscovery` 复用运行时事件循环执行周期 Offer 心跳与 TTL 巡检定时器（整进程零额外后台线程）；
    - 已新增只读方法 `[[nodiscard]] bool IsOnManagedThread() const noexcept;`（覆盖 EventLoop、ThreadPool 与全部已挂载 Transport 接收线程，含停机排空期），供 SOA 阻塞调用入口统一防死锁检测。
-5. **`axon::comm::ShmTransport` v6 读端扩容（`modules/comm/src/shm_transport.cpp`）**：
-   - 已将单通道并发读端上限由 `16` 扩容至 **`kMaxShmReaders = 64U`**（`kShmVersion = 6U`，`ShmControlBlock` 固定 4480B = 70 × 64B 缓存行），`active_reader_mask` 升至 64 位原子位图并采用 `CountTrailingZeros64` O(1) 按活跃位精确唤醒，已通过 35 并发读端单测与 21 独立进程单 SHM 通道跨进程验证。
+5. **`axon::comm` 跨进程后端演进衔接**：
+   - Phase 3 初版验收已基于自研 `ShmTransport` v6（`kMaxShmReaders = 64U`）跑通 21 独立进程跨进程 SOA 全原语闭环；
+   - 按 `docs/modules/comm.md` v2 决策，先专注完成 `IceoryxTransport` 全量闭环并清退自研 `ShmTransport` v6，再依次引入 `FastDdsTransport` 及选配 `SomeIpTransport`/`ZmqTransport`；`axon::soa` 层代码无需任何改动，仅切换 `SoaConfig::comm.transports` 配置并迁移集成测试即可。
 
 ---
 
@@ -211,7 +212,7 @@ sequenceDiagram
     autonumber
     participant Skel as ServiceSkeleton (进程 A)
     participant SDA as ServiceDiscovery A
-    participant Bus as axon::comm (InProc / SHM)
+    participant Bus as axon::comm (InProc / FastDDS / Iceoryx)
     participant SDB as ServiceDiscovery B
     participant Prox as ServiceProxy (进程 B)
 
@@ -480,7 +481,7 @@ struct DiscoveredService {
 
 ### 5.2 全传输 E2E 状态机与 `Sample<T>`（`types.h` & `proxy.h`）
 
-参考 AUTOSAR E2E SM 的四态模型给出 AxonRT 精确转移语义（**QM 级车规风格自研实现，非认证 AUTOSAR E2E Profile 1/2/4/7 合规库**；若业务涉及 ASIL 安全信号，须按目标 Profile 4/7 在 `axon::comm` 扩展标准 CRC 多项式/布局插件并补充独立故障注入报告与安全手册），所有字段严格默认值初始化，在 `InProc` / `SHM` / 未来后端统一生效：
+参考 AUTOSAR E2E SM 的四态模型给出 AxonRT 精确转移语义（**QM 级车规风格自研实现，非认证 AUTOSAR E2E Profile 1/2/4/7 合规库**；若业务涉及 ASIL 安全信号，须按目标 Profile 4/7 在 `axon::comm` 扩展标准 CRC 多项式/布局插件并补充独立故障注入报告与安全手册），所有字段严格默认值初始化，在 `InProc` / `FastDDS` / `Iceoryx` / 选配后端统一生效：
 
 ```cpp
 enum class E2ESmState : std::uint8_t {
@@ -995,16 +996,15 @@ Application::state_mutex_
 
 ## 7. 容量、QoS、传输域与信任边界
 
-### 7.1 SHM v6 通信域与 64 读端容量规划
+### 7.1 多后端通信域、容量与隔离规划
 
-- `axon::comm` `ShmTransport`（SHM v6，已落地）单通道支持 **`kMaxShmReaders = 64`** 个并发读端槽位（64 位 `active_reader_mask` 按位迭代唤醒，每进程打开一条 SHM 通道占用 1 个槽位，槽位满时 `ShmTransport::Start()` 返回 `kUnavailable`）。
-- **SOA 通信域定义**：一个命名 `transport` 实例（`QosPolicy::transport_name`）即一个通信域；`ServiceDiscovery` 只在同一通信域内广播 `sd/announce` / `sd/query`，因此**单条 SHM 通道同域进程总数（含服务提供方与消费方）支持最多 64 个**。
-- **部署约束**：
-  - 进程数 > 64 或需要高频大帧隔离的域控按功能域拆分到多个 SHM 通道（在 `SoaConfig::comm.transports` 中声明多条 SHM 传输入口，如控制面/SD 通道与高频感知数据通道分离），跨域发现与调用由独立路由桥进程或后续 Phase 2.2b/3 网络后端（`TCP` / `SOME/IP` / `FDBus`）承担；
-  - `ServiceFramework::Start()` 在配置校验阶段拒绝非法传输参数；超过 64 个进程启动第 65 个进程时，`CommRuntime::Start()` 返回 `kUnavailable`，SOA 原样透传并给出明确错误语义（不得静默降级重试）；
-  - 验收测试覆盖 `N > 16`（20+ 进程并发发现/调用）、多 SHM 通道隔离运行与第 65 读端超限返回 `kUnavailable` 的确定性表现。
+- **SOA 通信域定义**：一个命名 `transport` 实例（`QosPolicy::transport_name`）即一个通信域；`ServiceDiscovery` 只在同一通信域内广播 `sd/announce` / `sd/query`。`axon::soa` 层完全解耦具体传输实现，底层按部署场景选用：
+  - **`FastDdsTransport`（全平台默认跨进程/跨主机主力）**：基于 `domain_id` 划分通信域，去中心化免 Broker、无 64 进程上限，同机自动走内置 SHM、跨机自动切 UDP/TCP；多进程部署时通过 `FastDdsTransportConfig::shm_segment_size` 与 `whitelist_interfaces` 控制资源与网卡隔离，高动态 RPC 回复通过共享回复通道避免频繁 EDP 匹配抖动；
+  - **`IceoryxTransport`（Linux/QNX 同机 FFI 真零拷贝主力）**：基于 `{service_name, instance_name}` 划分通信域，由 `iox-roudi` 集中回收崩溃进程租约并以 MMU `PROT_READ` 实现读端只读隔离；规划时需关注编译期全局 `MAX_PUBLISHERS`/`MAX_SUBSCRIBERS` 上限及 `roudi_config.toml` 分级 MemPool 容量，高频传感器大帧建议独立划分到专用 Iceoryx 通信域与控制面隔离；
+  - **`SomeIpTransport` / `ZmqTransport`（选配插件）**：跨 ECU / 跨 VLAN 传统车载以太网 SOA 走 `vsomeip3`（`kDirect`）；轻量跨主机工具或特殊拓扑按需启用选配 `ZmqTransport`（`with_zmq=True`，动态链接隔离）；
+  - *（过渡说明）* 当前仓库中自研 `ShmTransport` v6（单通道 64 读端上限、单全局环共享）仅作为 Step 1 替换完成前的历史回归基线，待 `Iceoryx` 全量闭环与跨进程测试迁移通过后即彻底清退，随后再依次引入 `FastDDS` 及选配后端（详见 `docs/modules/comm.md §4.5`）。
 - **传输一致性**：Skeleton/Proxy 的业务端点必须与 `ServiceDiscovery` 位于同一通信域（`rpc_qos.transport_name` 与 `DiscoveryConfig::sd_transport_name` 解析后一致）；Proxy 收到 `transport_name` 或 `wire_codec` 与本端期望不一致的 Offer 时不上报 `kAvailable` 并计入对应 `*_mismatch_drops` 诊断。
-- **SHM 有损语义**：同一通信域内所有主题共享单条环形队列，高频/大报文可能覆盖未消费槽位或触发慢读者丢帧；Pub/Sub、OneWay 与 RPC 均为 best-effort（RPC 丢失表现为超时，框架不自动重试，业务须保证幂等）；`StopOffer` 丢失时最坏下线延迟为 TTL 窗口。建议每域按载荷峰值配置 `ShmTransportConfig::max_payload_bytes`（默认 4 KiB）与 `slot_count`，并避免与高频大帧事件混域。
+- **有损/背压语义**：当底层选择 Best-Effort QoS 或遇到极端高频突发背压时，Pub/Sub、OneWay 与 RPC 仍可能发生丢帧（RPC 丢失表现为超时，框架不自动重试，业务须保证幂等）；`StopOffer` 丢失时最坏下线延迟为 TTL 窗口。建议高吞吐大帧事件与控制面分域或按后端启用 `RELIABLE` QoS。
 
 ### 7.2 默认 QoS 与载荷约束
 
@@ -1035,7 +1035,7 @@ Application::state_mutex_
 | 层次 | 测试套件 | 必测核心场景 |
 | :--- | :--- | :--- |
 | **单元测试** | `tests/unit/soa/test_soa.cpp` | 1. `ServiceVersion` 兼容矩阵、`ServiceInstanceId` 全序比较、名称/字段长度（含 58B 上限与 `__` 保留前缀）/配置非法校验<br>2. `ServiceDiscovery`：先开后启、后开先启（Find 秒级发现）、`StopOffer` 下线、TTL 超时摘除、`provider_epoch` 递增重启检测（含有效壁钟跨冷重启路径）、同实例低 `offer_seq` 乱序 Offer/StopOffer 忽略、低 epoch 旧 Offer/旧 StopOffer 忽略、双提供者冲突仅收敛一次不抖动、发现表容量上限溢出丢包与诊断计数、畸形/截断/非法名称 SD 报文模糊测试<br>3. `ServiceSkeleton` / `ServiceProxy`：同步 `Call`、异步 `AsyncCall`、超时 `kTimeout`、单向 `CallOneWay`、未 Offer/未发现/已 Stop 错误码透传、服务 `transport_name`/`wire_codec` 不匹配不上报可用<br>4. `Event`：值回调与 `Sample<T>` 回调、`E2EStateMachine` 精确转移表全覆盖（含 `kNoData` 遇错保持、`kInit` 超限转 `kInvalid`、`kInvalid` 连续正常恢复）、E2E 配置边界校验、简洁回调整帧过滤、`SubscriptionState` 状态机（`kSubscribing/kSubscribed` 回调与 `kNotSubscribed` 查询）<br>5. `Field`：`Update` 广播 + `Get` 拉取初值 + `Set` 合法采纳/非法拒绝/无 Setter 返回 `kPermissionDenied`、并发 Update/Set/Get 版本单调与乱序 Notifier 丢弃旧值、重启后版本重置与重新 Get（含新代次 Notifier 抢先于 SD 事件到达回归）、Field 热路径 `operator new` 零堆守卫（>32B 名称、validator 拒绝、E2E 异常帧、乱序旧版本丢弃）、validator / Notifier 回调自重入 `Stop()` 与并发排空<br>6. `IServiceAccessController`：认证方法跳过前置 Authorize 并由 Handler 通过 `CallContext` 绑定 `peer_id` 会话、`kTokenExpired`/`kIllegalToken` 短路返回 `kUnauthorized`、`kNoPermission` 短路返回 `kPermissionDenied`（业务 Handler 0 执行）、`Authorize` 不依赖 `request_id`<br>7. 并发与生命周期：EventLoop 与 ThreadPool 两种受管回调线程内同步 `Call`/`WaitForAvailable`/`Field::Get`/`Set` 均拒回防死锁（`IsOnManagedThread()`）；慢 Handler 不阻塞 SD 心跳（ThreadPool 默认派发验证）；退订/停机闭嘴排空与回调重入；`SetAvailabilityCallback` 初始快照不漏事件；`Application` 完整状态机与事件化退出（`WaitForShutdown()` 零空闲轮询）、`ShutdownHook` 自重入 `Stop()` 拒回、并发 `Run()/Stop()` 启动窗口与立即析构压测、OOM/`noexcept` 与无空壳字段验证<br>8. 兼容性：尾部追加字段旧读端忽略、尾部外变更被 schema 检查拒绝、Codec mismatch 检测 |
-| **跨进程集成测试** | `tests/integration/soa/test_soa_cross_process.cpp` | 双独立进程基于 `SHM v6` 传输完成跨进程 `ServiceDiscovery` 自动发现、强类型 Method RPC、OneWay、Event（含 E2E `Sample<T>`）、Field `Get`/`Set`/Notifier 闭环、子进程异常退出后的 TTL 过期自动下线检测、进程重启 epoch 变化触发 `kRestarted` 与 Field 重新同步；扩展覆盖 **`N > 16`（20+ 进程并发发现与 RPC）与 64 读端超限第 65 端返回 `kUnavailable`**、多 SHM 通道分域运行、SHM ring 溢出背压下发现与调用韧性、`StopOffer` 丢失时下线延迟满足 TTL 上界实测 |
+| **跨进程集成测试** | `tests/integration/soa/test_soa_cross_process.cpp` | 双独立进程完成跨进程 `ServiceDiscovery` 自动发现、强类型 Method RPC、OneWay、Event（含 E2E `Sample<T>`）、Field `Get`/`Set`/Notifier 闭环、子进程异常退出后的 TTL 过期自动下线检测、进程重启 epoch 变化触发 `kRestarted` 与 Field 重新同步；覆盖 **20+ 独立进程并发发现与 RPC**、多通信域隔离运行、高频突发背压下发现与调用韧性、`StopOffer` 丢失时下线延迟满足 TTL 上界实测（初版已于 SHM v6 验证通过；Step 1 先于 Linux/QNX `Iceoryx` 迁移验收，Step 2 再扩展全平台 `FastDDS`） |
 | **性能与质量门禁** | `tools/build_win.ps1` + `tests/benchmarks/` + Sanitizer/长稳压测 + Red-Team 审计 | 0 洁净室违规、0 编译器告警、全量 CTest 100% 通过、ASan/TSan/UBSan 回归通过、实测并记录发现延迟/下线延迟与 RPC/Event P99/P999 基线、长稳压测达标、独立 Red-Team 复审 0 P0 / 0 P1 |
 
 ---

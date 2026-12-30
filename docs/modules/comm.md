@@ -3,14 +3,14 @@
 > **目标分层**：Phase 2 — 统一通信层（`modules/comm`）  
 > **CMake Target**：`axon::comm`（共享/静态库名 `axon_comm`）  
 > **C++ 命名空间**：`axon::comm`  
-> **依赖**：`axon::base`、`axon::osal`、`axon::io`、`axon::serde`（严格遵守单向依赖矩阵，严禁依赖 `axon::soa` 及在公开头文件暴露三方库）  
-> **文档状态**：与当前量产级实现（SHM v6 64 读端 / 全尺寸零堆 / 车规 E2E / 确定性停机 / `RpcContext` 两阶段零拷贝应答）100% 同步
+> **依赖**：`axon::base`、`axon::osal`、`axon::io`、`axon::serde` 及按 `conanfile.py` 选项隔离的三方传输栈（严格遵守单向依赖矩阵，严禁依赖 `axon::soa` 及在公开头文件暴露任何三方类型或系统头）  
+> **文档状态**：v2.0 架构升级定稿版（明确弃用自研跨进程 `ShmTransport` v6，切换至 `InProc` + `FastDDS` + `Iceoryx` 车规量产传输矩阵；`ZeroMQ` / `SOME/IP` / `FDBus` 均为按需选配插件；升级 `ITransport::LoanSendBuffer(topic, size)` 支持 Per-Topic 真零拷贝）
 
 ---
 
 ## 1. 设计目标与总体架构
 
-`axon::comm` 是 AxonRT 的统一通信枢纽，面向量产级车载域控（Linux / QNX，兼顾 Windows 本机开发）设计，承上衔接 `axon::soa` 与平台服务（`log`、`datacollect`、`iam`、`tsync`、`vm`），启下屏蔽进程内、共享内存及网络协议栈差异。
+`axon::comm` 是 AxonRT 的统一通信枢纽，面向量产级车载域控（Linux / QNX，兼顾 Windows 本机开发与 CI 闭环）设计，承上衔接 `axon::soa` 与平台服务（`log`、`datacollect`、`iam`、`tsync`、`vm`），启下屏蔽进程内、同机零拷贝 IPC、DDS 总线及车载以太网协议栈差异。
 
 ### 1.1 分层组件架构图
 
@@ -29,27 +29,30 @@ flowchart TB
     end
 
     subgraph EndpointLayer["SimpleAPI 端点层 (RAII 移动句柄, weak_ptr 绑定)"]
-        Pub["Publisher / TypedPublisher(T)<br/>两阶段零拷贝 Loan→Serialize→Commit + E2E 封装"]
+        Pub["Publisher / TypedPublisher(T)<br/>两阶段零拷贝 Loan(topic,size)→Serialize→Commit + E2E"]
         Sub["Subscriber / TypedSubscriber(T)<br/>E2E 校验 / lifespan_ms 过滤 / 自动保序"]
-        RpcS["RpcServer<br/>Method 路由 / RpcContext 零拷贝应答"]
+        RpcS["RpcServer<br/>Method 路由 / RpcContext 两阶段零拷贝应答"]
         RpcC["RpcClient<br/>预分配定长挂起池 / 防 ABA / 防 Loop 线程死锁"]
     end
 
-    subgraph TransportLayer["可插拔传输抽象层 (TransportRegistry)"]
-        ITr["ITransport (General 模式)<br/>LoanSendBuffer / CommitSendBuffer / RequestStopAsync"]
+    subgraph TransportLayer["可插拔传输抽象层 (TransportRegistry + Conan Options 隔离)"]
+        ITr["ITransport (General 模式)<br/>LoanSendBuffer(topic, size) / CommitSendBuffer / RequestStopAsync"]
         IDir["IDirectRpcTransport (可选 Direct 模式扩展)"]
-        InProc["InProcTransport<br/>3档 Slab (4K/64K/1M) + 8B SBO 异步派发池"]
-        Shm["ShmTransport (v6 协议)<br/>64b 单字原子环槽 + 4档无锁 Slab + 64槽 Per-Reader 唤醒"]
-        Future["后续扩展插件 (conan options 隔离)<br/>TCP / ZeroMQ / SOME/IP / FDBus / Iceoryx / DDS"]
+        InProc["InProcTransport (内置零依赖)<br/>3档 Slab (4K/64K/1M) + 8B SBO 异步派发池"]
+        FastDds["FastDdsTransport (默认全平台跨进程/跨主机主力)<br/>fast-dds 2.14 LTS / Apache-2.0 / 免 Broker / 同机SHM+跨机UDP"]
+        Iceoryx["IceoryxTransport (Linux/QNX 车规零拷贝主力)<br/>iceoryx 2.0.8 / Apache-2.0 / iox-roudi / MMU 只读 FFI"]
+        OptPlugins["选配插件 (默认关闭, 按需开启)<br/>ZmqTransport(with_zmq, LGPLv3 动态隔离)<br/>SomeIpTransport(with_vsomeip, MPL-2.0) / Fdbus / TCP"]
         ITr --> InProc
-        ITr --> Shm
-        ITr -.-> Future
-        IDir -.-> Future
+        ITr --> FastDds
+        ITr --> Iceoryx
+        ITr -.选配.-> OptPlugins
+        IDir -.可选.-> FastDds
+        IDir -.选配.-> OptPlugins
     end
 
     subgraph CoreLayer["Phase 1 基础调度与序列化层"]
         IO["axon::io<br/>EventLoop (单线程保序+定时器) / ThreadPool (优先级排空)"]
-        OSAL["axon::osal<br/>SharedMemory / CrossProcessNotifier / Thread / Sync"]
+        OSAL["axon::osal<br/>Thread / Sync / Clock (通用跨平台原语)"]
         Serde["axon::serde<br/>编译期反射 / CompactBinary / SomeIp 零堆编解码"]
     end
 
@@ -58,20 +61,34 @@ flowchart TB
     Pub & Sub & RpcS & RpcC --> ITr
     RpcS & RpcC -.可选.-> IDir
     InProc --> IO
-    Shm --> IO & OSAL
+    FastDds --> IO & OSAL
+    Iceoryx --> IO & OSAL
+    OptPlugins -.-> IO & OSAL
     Pub & Sub & RpcC --> Serde
 ```
 
-### 1.2 核心工程设计红线
+### 1.2 传输后端定位矩阵与开源合规边界
 
-1. **多传输共存与业务解耦**：`CommRuntime` 支持同进程同时挂载多个命名 `ITransport`（如 `"default"` 走 `InProc`，`"shm"` 走 `ShmTransport`），端点按 `QosPolicy::transport_name` 路由，业务代码零改动。
-2. **全尺寸热路径零堆分配与两阶段零拷贝**：
-   - `InProcTransport` 启动期预分配 3 档 Slab（`256×4 KiB` / `32×64 KiB` / `4×1 MiB`，上限 `kInProcMaxPayloadBytes = 1 MiB`）+ `512` 异步派发节点池（投递 lambda 仅捕获 8B 单指针，稳落 `std::function` SBO）；
-   - `ShmTransport` 启动期映射共享内存 4 档无锁 Slab + 单字 64 位原子环槽，发送端原地序列化落盘、读端直接引用共享内存零拷贝扇出；
+| 传输后端 | 枚举值 | 底层三方库与版本 | 开源协议 | Conan 开关与分步启用策略 | 核心定位与适用场景 |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **`InProcTransport`** | `kInProc` | 无（内置零依赖） | Apache-2.0 | 始终内置 | 同进程极速零堆通信与轻量单元测试 |
+| **`IceoryxTransport`** | `kIceoryx` | `iceoryx/2.0.8`（配套 `iox-roudi`） | **Apache-2.0** | `with_iceoryx`（**Step 1 优先落地**：Linux/QNX 默认 `True`，Windows 默认 `False`） | **同 ECU 车规级真零拷贝主力（自研 SHM 直接替代品）**：中心化崩溃租约回收、MMU 只读页表（`PROT_READ`）FFI 隔离、Per-Topic 独立队列、MB 级图像/点云/高频感知帧端到端零拷贝 |
+| **`FastDdsTransport`** | `kFastDds` | `fast-dds/2.14.3`（LTS） | **Apache-2.0** | `with_fastdds`（**Step 2 引入**：Step 1 暂默认 `False`，Step 2 落地后全平台默认 `True`） | **跨平台跨进程/跨主机主力**：去中心化免 Broker（PDP/EDP）、同机自动走 SHM / 跨机自动切 UDP/TCP、原生一等支持 Windows MSVC / Linux / QNX、对齐 AUTOSAR AP DDS 绑定 |
+| **`SomeIpTransport`** | `kSomeIp` | `vsomeip/3.5.3`（按需拉起 `boost`） | MPL-2.0 | `with_vsomeip`（默认 `False`，Step 3 选配） | 跨 ECU / 跨 VLAN 传统车载以太网 SOA（`kDirect` + `IDirectRpcTransport`） |
+| **`ZmqTransport`** | `kZmq` | `zeromq/4.3.5` + `cppzmq/4.11.0` | **LGPLv3**（带静态链接例外） | `with_zmq`（默认 `False`，**Step 3 选配**） | 轻量跨主机桥接、调试工具或特殊拓扑兜底；**必须严格作为动态链接选配插件隔离**，不进入默认核心构建 |
+| **`TcpTransport` / `FdbusTransport`** | `kTcp` / `kFdbus` | OSAL Socket / FDBus | Apache-2.0 / MIT | 预留扩展 | 跨主机轻量点对点连接或特定座舱分布式总线 |
+
+### 1.3 核心工程设计红线
+
+1. **多传输共存与业务解耦**：`CommRuntime` 支持同进程同时挂载多个命名 `ITransport`（如 `"default"` 走 `FastDDS`，`"zero_copy"` 走 `Iceoryx`，`"inproc"` 走 `InProc`），端点按 `QosPolicy::transport_name` 路由，上层 `axon::soa` 与业务代码零改动。
+2. **Per-Topic 两阶段零拷贝与热路径零堆分配**：
+   - `ITransport::LoanSendBuffer(std::string_view topic, std::size_t payload_size)` 在借用阶段即传入目标 `topic`；
+   - `InProcTransport` 启动期预分配 3 档 Slab（`256×4 KiB` / `32×64 KiB` / `4×1 MiB`，上限 `kInProcMaxPayloadBytes = 1 MiB`）+ `512` 异步派发节点池（8B 单指针 SBO 投递）；
+   - `IceoryxTransport` 直接映射到目标 Topic 对应的 `UntypedPublisher::loan()`，发送端原地序列化落共享内存、读端经只读共享内存页零拷贝扇出，`LoanedBuffer` 析构未提交时经零堆 `on_abort` 函数指针直接调用 `release()`；
    - `RpcClient` 启动期预分配定长挂起槽位池 `slots[max_pending_rpc]`，大载荷请求经 `LoanRequestBuffer` / `AsyncCallLoaned` 零堆提交。
-3. **无异常（`noexcept`）与严格闭嘴原则**：全部公开 API 返回 `[[nodiscard]] axon::core::Result<T>`；所有 `Stop()` / `Unsubscribe()` 均同步排空在途回调并保证返回后不再触发任何业务回调；严禁持锁调用外部回调。
-4. **空闲零轮询**：`ShmTransport` 收包与初始化握手完全基于 `CrossProcessNotifier` 跨进程二值事件与条件变量，全路径无 `SleepFor` 轮询，空闲态 CPU 为 0%。
-5. **跨平台零系统头泄漏**：`modules/comm` 内禁止包含 `<windows.h>` / `<pthread.h>` / `<unistd.h>` 等系统头，全部平台差异收敛在 `axon::osal`。
+3. **无异常（`noexcept`）与适配器边界隔离**：全部公开 API 返回 `[[nodiscard]] axon::core::Result<T>`；三方库（FastDDS / Iceoryx / ZeroMQ / vsomeip3）的任何 C++ 异常、类型与头文件必须完全收敛在各自 `.cpp` 适配器内部并转换为 `ErrorCode`，严禁泄漏到 `include/axon/comm/`。
+4. **空闲零轮询与严格闭嘴原则**：`FastDdsTransport` 基于原生事件回调、`IceoryxTransport` 基于 `iox::popo::WaitSet` 阻塞等待、`ZmqTransport` 基于 `zmq_poll` 阻塞等待，全路径严禁 `SleepFor` 空转轮询，空闲态 CPU 占用 0%；所有 `Stop()` / `Unsubscribe()` 均同步排空在途回调，返回后不再触发任何业务回调，严禁持锁调用外部回调。
+5. **跨平台零系统头泄漏与依赖克制**：`modules/comm` 公开头文件禁止包含平台系统头与三方头；`conanfile.py` 声明全部三方选项但遵循“按 OS 与实际消费按需开启”原则（例如 `Boost` 仅在开启 `with_vsomeip=True` 时作为传递依赖引入，核心层不依赖 Boost）。
 
 ---
 
@@ -79,29 +96,37 @@ flowchart TB
 
 ```text
 modules/comm/
-├── CMakeLists.txt
+├── CMakeLists.txt               # 按 AXON_WITH_FASTDDS / AXON_WITH_ICEORYX / AXON_WITH_ZMQ / AXON_WITH_VSOMEIP 条件编入后端
 ├── include/axon/comm/
-│   ├── types.h                  # EndpointState、TransportKind、E2EConfig/Status、QosPolicy、CommMetrics、配置结构
+│   ├── types.h                  # EndpointState、TransportKind、E2EConfig/Status、QosPolicy、CommMetrics、各后端配置结构
 │   ├── frame.h                  # 固定 40B FrameHeader、12B E2E 编解码与校验、FrameView、160 位主题哈希辅助
-│   ├── transport.h              # ITransport、IDirectRpcTransport、LoanedBuffer、TransportRegistry、kInProcMaxPayloadBytes
+│   ├── transport.h              # ITransport（含 LoanSendBuffer(topic, size)）、IDirectRpcTransport、LoanedBuffer、TransportRegistry
 │   ├── pubsub.h                 # Publisher / Subscriber 与 TypedPublisher<T> / TypedSubscriber<T>
 │   ├── rpc.h                    # RpcServer / RpcClient、RpcContext（LoanReplyBuffer/CommitReply）与 TypedCall / TypedAsyncCall
 │   ├── monitor.h                # CommMonitor 周期链路指标采样器
 │   └── runtime.h                # CommRuntime 统一门面（多后端装配、调度器托管与确定性反序停机）
 └── src/
     ├── frame.cpp                # FrameHeader 定宽小端编解码、CRC32 与 E2E 状态机校验实现
-    ├── transport_registry.cpp   # Transport 创建器注册与查找
-    ├── inproc_transport.cpp     # 进程内 3 档 Slab 零堆传输与共享生命周期异步派发池
-    ├── shm_transport.cpp        # 跨进程共享内存 v6 无锁环形队列 + 64 槽 Per-Reader 二值事件唤醒
+    ├── transport_registry.cpp   # Transport 创建器注册与按编译宏条件装配
+    ├── inproc_transport.cpp     # 进程内 3 档 Slab 零堆传输与共享生命周期异步派发池（始终内置）
+    ├── fastdds_transport.cpp    # [AXON_WITH_FASTDDS] FastDDS 2.14 LTS 跨平台跨进程/跨主机后端
+    ├── iceoryx_transport.cpp    # [AXON_WITH_ICEORYX] Eclipse iceoryx 车规 FFI 零拷贝共享内存后端
+    ├── zmq_transport.cpp        # [AXON_WITH_ZMQ, 选配] ZeroMQ 轻量消息后端（动态插件隔离）
+    ├── someip_transport.cpp     # [AXON_WITH_VSOMEIP, 选配] vsomeip3 SOME/IP 直连后端
     ├── pubsub.cpp               # Publisher / Subscriber 原子并发状态管理与 E2E 封装
     ├── rpc.cpp                  # RpcServer / RpcClient 预分配定长槽位池、防 ABA 与在途回调排空
     ├── monitor.cpp              # CommMonitor CallbackGate 闭嘴排空采样实现
     └── runtime.cpp              # CommRuntime 并发启停串行化、回调线程延迟停机与 E2E/lifespan 装配
+
+runtime/configs/
+└── roudi_config.toml            # Iceoryx iox-roudi 目标板分级 MemPool 配置模板（Linux / QNX）
 ```
+
+> **分步落地说明**：采用**先单点打透 `Iceoryx`、再依次引入其他后端**的节奏：先仅落地 `iceoryx_transport.cpp`、`LoanSendBuffer(topic, size)` 与 `roudi_config.toml`，完成跨进程验收并清退 `shm_transport.cpp` 后，再依次落地 `fastdds_transport.cpp`、`someip_transport.cpp` 与选配 `zmq_transport.cpp`（详见 §4.5）。
 
 ---
 
-## 3. 统一帧协议、E2E 端到端保护与零拷贝流转
+## 3. 统一帧协议、E2E 端到端保护与两阶段零拷贝流转
 
 ### 3.1 固定 40 字节 `FrameHeader` 与 12 字节 E2E 保护头
 
@@ -130,7 +155,26 @@ modules/comm/
   - 订阅端若同时配置了 `DispatchMode::kThreadPool`，`CommRuntime::CreateSubscriber` 自动强制切回单线程 `kEventLoop` 保序执行，消除多线程乱序导致的 `kWrongSequence` 误报；
   - 接收端在校验 `lifespan_ms`（若 `now_ns - header.timestamp_ns > lifespan_ms * 1e6` 则丢弃）与 E2E 后，将 `FrameView::payload` 切片剥离 12B E2E 头，并同步更新 `FrameView::header.payload_size = user_payload.Size()` 与 `FrameView::e2e_status`（`kInitial` / `kOk` / `kRepeated` / `kWrongSequence` / `kError`）。
 
-### 3.2 `TypedPublisher<T>` → `TypedSubscriber<T>` 端到端零拷贝与 E2E 时序图
+### 3.2 `ITransport::LoanSendBuffer` 接口升级（Per-Topic 零拷贝契约）
+
+为消除 `IceoryxTransport` 等 Per-Topic 内存池后端在借用阶段无法定位目标发布者的接口瓶颈，将两阶段借用契约升级为携带 `topic`：
+
+```cpp
+// 目标主接口（v2）：借用阶段明确目标 topic，使 Per-Topic 零拷贝后端可直接从对应 Publisher 借出 Chunk
+[[nodiscard]] virtual axon::core::Result<LoanedBuffer> LoanSendBuffer(
+    std::string_view topic, std::size_t payload_size) noexcept;
+```
+
+- **调用方天然持有所需 `topic`**：
+  - `Publisher::Loan(size)` 已知自身 `topic_`；
+  - `RpcClient::LoanRequestBuffer(method, size)` 已知目标请求主题 `axon/rpc/req/{svc}/{mtd}`；
+  - `RpcContext::LoanReplyBuffer(size)` 已知回复主题 `axon/rpc/rep/{client_id}`。
+- **各后端适配语义**：
+  - `InProcTransport`：忽略 `topic`（非空校验后），直接从 3 档预分配 Slab 借槽；
+  - `IceoryxTransport`：按 `topic` 定位或获取对应 `UntypedPublisher`，调用 `publisher.loan(kFrameHeaderSize + payload_size)`，返回偏移 `kFrameHeaderSize` 后的可写 `ByteSpan`；`CommitSendBuffer` 在头部回填 40B `FrameHeader` 后原地 `publisher.publish()`，全程零拷贝零堆；未提交析构时 `on_abort` 零堆调用 `publisher.release()`；
+  - `FastDdsTransport` / `ZmqTransport`：从预分配发送缓冲池（或默认托管缓冲）借出，提交时组装帧并发送。
+
+### 3.3 `TypedPublisher<T>` → `TypedSubscriber<T>` 端到端零拷贝与 E2E 时序图
 
 ```mermaid
 sequenceDiagram
@@ -138,7 +182,7 @@ sequenceDiagram
     participant App as 发送业务线程
     participant Pub as TypedPublisher(T)
     participant Serde as axon::serde
-    participant Tr as ITransport (InProc / SHM)
+    participant Tr as ITransport (InProc / Iceoryx / FastDDS)
     participant EvLoop as EventLoop / 回调线程
     participant Sub as Subscriber 适配器 (E2E/Lifespan)
     participant Recv as 接收业务回调
@@ -146,18 +190,18 @@ sequenceDiagram
     App->>Pub: Publish(const T& data)
     Pub->>Serde: CalcSerializedSize(data, codec)
     Serde-->>Pub: user_len
-    Pub->>Tr: LoanSendBuffer(user_len + 12B E2E)
-    Note right of Tr: InProc 从 4K/64K/1M Slab 借槽<br/>SHM 从共享内存无锁 Slab 弹 Chunk
-    Tr-->>Pub: LoanedBuffer (RAII, 失败自动归还)
+    Pub->>Tr: LoanSendBuffer(topic, user_len + 12B E2E)
+    Note right of Tr: InProc 从 4K/64K/1M Slab 借槽<br/>Iceoryx 调 UntypedPublisher::loan() 原地借 Chunk<br/>FastDDS 从发送池借出
+    Tr-->>Pub: LoanedBuffer (RAII, 失败经零堆 on_abort 自动归还)
     Pub->>Serde: SerializeTo(data, user_span, codec)
     opt E2E 启用
         Pub->>Pub: EncodeE2EHeader(data_id, ++counter, user_span)
     end
     Pub->>Tr: CommitSendBuffer(topic, header, std::move(loaned))
-    Tr-->>App: Result::Ok() (全程 0 堆分配)
+    Tr-->>App: Result::Ok()
 
-    Tr->>EvLoop: 投递 8B 单指针异步派发节点 (SBO 零堆)
-    EvLoop->>Sub: FrameView (零拷贝视图)
+    Tr->>EvLoop: 异步投递派发节点 (InProc/Iceoryx 零拷贝视图)
+    EvLoop->>Sub: FrameView
     opt lifespan_ms > 0 且超期
         Sub-->>EvLoop: 直接丢弃帧 (不触发回调)
     end
@@ -165,14 +209,14 @@ sequenceDiagram
         Sub->>Sub: VerifyE2EPayload → 剥离 12B 头 + 更新 payload_size & e2e_status
     end
     Sub->>Recv: DeserializeFrom(view.payload) → callback(obj)
-    EvLoop->>Tr: 归还派发节点 & 释放 Slab/SHM Chunk ref_count
+    EvLoop->>Tr: 归还派发节点 / 释放 Slab 或 Iceoryx Sample 租约
 ```
 
 ---
 
-## 4. 内置传输后端架构与核心时序
+## 4. 传输后端架构与详细设计
 
-### 4.1 `InProcTransport`（进程内 3 档零堆后端）
+### 4.1 `InProcTransport`（内置进程内 3 档零堆后端）
 
 #### 内部结构设计
 
@@ -199,116 +243,152 @@ flowchart LR
 ```
 
 - **全尺寸零堆**：最大单帧载荷 `kInProcMaxPayloadBytes = 1 MiB`（超限统一返回 `kInvalidArgument`）；单主题上限 `64` 订阅者（超限返回 `kBufferTooSmall`，无 `std::vector` 溢出分配）。
-- **零 UAF 共享保活**：每个已入队的 `DispatchNode` 均持有 `std::shared_ptr<AsyncPools>` 与 `std::shared_ptr<SubscriptionSlot>`，并计入 `pending_tasks`；`Stop()` 串行化于 `lifecycle_mutex_ + stopping_ + stop_cv_`，先在写锁内标失活并移出路由，再在锁外逐一 `WaitSlotDrain` 与 `WaitDrain(loop_)`，支持回调线程重入与状态监听器重入不死锁。
+- **零 UAF 共享保活**：每个已入队的 `DispatchNode` 均持有 `std::shared_ptr<AsyncPools>` 与 `std::shared_ptr<SubscriptionSlot>`，并计入 `pending_tasks`；`Stop()` 串行化于 `lifecycle_mutex_ + stopping_ + stop_cv_`，支持回调线程重入与状态监听器重入不死锁。
 
 ---
 
-### 4.2 `ShmTransport`（跨进程共享内存 v6 无锁零拷贝后端）
+### 4.2 `FastDdsTransport`（跨平台默认跨进程/跨主机主力，`fast-dds/2.14.3` LTS）
 
-#### 4.2.1 共享内存物理内存布局（64B 缓存行对齐，单段连续映射）
+`FastDdsTransport` 基于 eProsima Fast DDS 2.14 LTS（**Apache-2.0**）实现，是 AxonRT 在 **Windows MSVC / Linux / QNX 全平台**的默认跨进程与跨主机通信主力，彻底消除中心 Broker 单点瓶颈与 Slow Joiner 丢首包问题。
 
-```text
-低地址 (base + 0x0000)
-+======================================================================================+
-| 1. ShmControlBlock (固定 4480B = 70 × 64B 缓存行，彻底消除核间伪共享)                  |
-+--------------------------------------------------------------------------------------+
-| CL0  [0x0000..0x003F] 只读配置与初始化栅栏:                                            |
-|      init_state([32b gen | 32b state: 0=空/1=初始化中/2=就绪]) | magic("AXSM") |       |
-|      version(6) | ring_count | tier_count | max_payload_bytes | max_readers(64)      |
-+--------------------------------------------------------------------------------------+
-| CL1  [0x0040..0x007F] 热路径全局写控 (与 CL0 隔离):                                    |
-|      write_seq (全局发号器) | writer_heartbeat_ns | active_reader_mask (64 位位图)     |
-+--------------------------------------------------------------------------------------+
-| CL2..CL5 [0x0080..0x017F] tiers[0..3] (ShmSlabTierMeta, 每档独占 64B 缓存行):         |
-|      free_head([32b ABA tag | 32b idx]) | chunks_offset | payload_bytes | stride | N |
-+--------------------------------------------------------------------------------------+
-| CL6..CL69 [0x0180..0x117F] readers[0..63] (ShmReaderSlot, 每读端独占 64B 缓存行):     |
-|      state_gen([32b gen | 32b state: 0=空/1=活跃/2=过渡]) | waiting(0/1) | pid | hb   |
-+======================================================================================+
-| 2. ShmRingEntry[ring_count] (每槽 16B，无锁单字 64 位原子发布)                          |
-|    atomic<uint64_t> packed: [高36位 lap (0=空, >=1有效) | 低28位 chunk_handle]         |
-|    (chunk_handle = [高4位 tier_id | 低24位 chunk_idx])                                |
-+======================================================================================+
-| 3. Tier 0..N-1 分级 Slab MemPool (按 64B 对齐，写端原地写、读端零拷贝引用计数共享)       |
-|    每个 Chunk = ShmChunkHeader(64B) + Payload[payload_bytes]:                         |
-|      - atomic<uint32_t> ref_count (0=空闲, >=1 被环槽/在途读端引用)                     |
-|      - uint32_t next_free (无锁空闲单链表索引)                                         |
-|      - uint8_t  header_bytes[40] (序列化后的 40B FrameHeader)                          |
-|      - uint64_t topic_hash2 + uint32_t topic_len (与 endpoint_hash 组成 160 位指纹)    |
-+======================================================================================+
-```
-
-#### 4.2.2 首次打开初始化与首创者崩溃接管时序
+#### 4.2.1 架构与通道复用设计
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant P1 as 进程 A (首创者)
-    participant SHM as ShmControlBlock.init_state
-    participant Ev as CrossProcessNotifier (ch_init)
-    participant P2 as 进程 B (并发打开者)
-
-    P1->>SHM: CAS (0,0) → (gen=1, state=1) 胜出
-    P2->>SHM: 读取 (gen=1, state=1) → 进入等待
-    P2->>Ev: WaitFor(50ms) 阻塞等待 (零 SleepFor 轮询)
-
-    loop 初始化各档 Slab 空闲链表 (每 64 个 Chunk)
-        P1->>SHM: 校验 init_state == (1,1) (若被接管立即中止)
-        P1->>SHM: 刷新 writer_heartbeat_ns = MonotonicNowNs()
+flowchart TB
+    subgraph FastDdsTr["FastDdsTransport (单进程 1 个 DomainParticipant)"]
+        DP["DomainParticipant (domain_id)<br/>自动传输: 同机 Builtin SHM + 跨机 UDPv4/TCP"]
+        PubM["WriterCache (按 DDS Topic 缓存 DataWriter)<br/>杜绝临时建删引发 EDP 发现抖动"]
+        SubM["ReaderMap (按订阅 Topic 绑定 DataReaderListener)<br/>on_data_available → 投递 EventLoop/ThreadPool"]
+        CtrlBus["共享控制/RPC 通道策略 (可选聚合)<br/>避免动态 rpc/rep/{client_id} 触发频繁 EDP"]
+        DP --> PubM
+        DP --> SubM
+        DP --> CtrlBus
     end
 
-    alt 正常路径: 进程 A 完成初始化
-        P1->>SHM: CAS (1,1) → (1,2) 发布就绪
-        P1->>Ev: Notify() 唤醒等待进程
-        P2->>SHM: 读取 state == 2 → 校验元数据匹配 → 注册 ReaderSlot
-    else 异常路径: 进程 A 初始化中途 kill -9 崩溃
-        P2->>SHM: 检测心跳停滞 >= 1.5s (含 hb==0 持续 1.5s)
-        P2->>SHM: CAS (1,1) → (gen=2, state=1) 代次接管成功
-        P2->>SHM: 重建全部控制块与空闲链表 → CAS (2,1) → (2,2) + Notify()
+    subgraph Wire["RTPS 线格式载体 (General 模式)"]
+        Raw["OctetSeq / RawFrameType<br/>[40B FrameHeader | 160b Topic 指纹 | Optional E2E | Payload]"]
     end
+
+    PubM --> Raw
+    Raw --> SubM
 ```
 
-#### 4.2.3 多写者单字原子提交 + Per-Reader 二值事件精准唤醒时序（v6，64 读端槽位）
+#### 4.2.2 关键车规工程设计要点
+
+1. **EDP 发现延迟与动态 Topic 治理（核心防坑设计）**：
+   - FastDDS 新建 `DataWriter` / `DataReader` 需要经过 RTPS EDP（Endpoint Discovery Protocol）元信息交换（通常耗时数毫秒至数十毫秒），匹配完成前发送会丢帧；
+   - **静态/长生命周期业务 Topic（Event / Field / SD / RPC 请求）**：按 `topic` 缓存并复用 `DataWriter` 与 `DataReader`，支持配置 `reliability`（`kReliable` / `kBestEffort`）与 `durability`（`kVolatile` / `kTransientLocal`，配合 `history_depth` 消除晚加入丢首帧）；
+   - **高动态 RPC 回复主题（`axon/rpc/rep/{client_id}`）**：在 `General` 模式下默认路由至预创建的共享回复 DDS Topic（如 `axon_rpc_reply_bus`）并借助 `FrameHeader::endpoint_hash`（或 DDS Partition / ContentFilteredTopic）在本地 O(1) 精准分发，彻底消除“每个新 `RpcClient` 首次调用必须等待 EDP 匹配几十毫秒”的延迟抖动。
+2. **同机 SHM + 跨机 UDP 透明切换与多进程资源预算**：
+   - 通过 `FastDdsTransportConfig::enable_shm` / `enable_udp` / `whitelist_interfaces` 显式配置传输描述符：
+     - 本机多进程默认优先走 FastDDS 内置 SHM + Loopback UDP（用于 PDP 发现），调优 `shm_segment_size`（默认 512 KiB ~ 4 MiB 可配，避免 20+ 进程同机测试时默认大段占用过高内存）；
+     - 跨机/多 ECU 部署开启指定网卡白名单（如车载以太网 VLAN 接口 IP）并支持初始对等节点列表 `initial_peers`（在禁用组播的交换机网络中切换单播发现）。
+3. **回调线程隔离与停机闭嘴**：
+   - FastDDS 内部接收线程（`DataReaderListener::on_data_available`）严禁直接执行上层业务回调或重入 FastDDS 实体销毁；
+   - 监听回调仅完成 `take_next_sample`、校验 40B `FrameHeader` 与 `CallbackGate` 守卫后，投递至 `axon::io::EventLoop` 或 `ThreadPool` 执行；
+   - `Stop()` 采用“先置 `stopping_` 阻断新回调 → 注销全部 Listener 指针（`set_listener(nullptr)`）→ 等待在途派发排空 → 逆序销毁 `DataReader` / `DataWriter` / `Topic` / `Subscriber` / `Publisher` / `DomainParticipant`”的确定性停机序，避免回调线程与销毁线程死锁。
+4. **后续 `kDirect` 模式演进**：
+   - 预留 `TransportMode::kDirect` 路径，后续可对接 FastDDS 原生 CDR 类型（IDL 代码生成）与 DDS-RPC，省去 `General` 模式 40B 封装头。
+
+---
+
+### 4.3 `IceoryxTransport`（Linux / QNX 车规级同机 FFI 真零拷贝主力，`iceoryx/2.0.8`）
+
+`IceoryxTransport` 基于 Eclipse iceoryx（**Apache-2.0**）实现，面向 Linux / QNX 域控内需要 **ISO 26262 FFI 只读内存隔离、进程强杀自动回收 Chunk 以及 MB 级图像/点云端到端真零拷贝** 的核心场景。
+
+#### 4.3.1 架构与 `iox-roudi` 协同模型
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant W1 as 写进程 1
-    participant W2 as 写进程 2 (并发同槽竞争)
-    participant Ring as ShmRingEntry[idx].packed
-    participant Slab as Slab Tier FreeList / ref_count
-    participant RSlot as ShmReaderSlot[i] + Notifier[i]
-    participant Rx as 读进程 i (axon_shm_rx)
-
-    Note over Rx,RSlot: 读端空闲态：短自旋后通过双边 seq_cst Dekker 进入零 CPU 休眠
-    Rx->>Rx: CpuRelax() × spin_iterations
-    Rx->>RSlot: waiting.store(1, seq_cst)
-    Rx->>Ring: 二次检查 write_seq <= next_seq (seq_cst)
-    Rx->>RSlot: my_notifier.WaitFor(50ms) 阻塞休眠 (0% CPU)
-
-    W1->>Slab: PopFreeChunk() → handle=A (ref_count=1)
-    W1->>W1: 原地写 FrameHeader + 160 位主题指纹 + Payload
-    W1->>Ring: ticket = write_seq.fetch_add(1, seq_cst)<br/>计算 slot_idx = ticket & mask, lap = (ticket/R) + 1
-    Note over W1,W2: 即使 W1 领号后暂停、W2 领到同槽位 (ticket+R) 抢先发布 B:<br/>单字 64b CAS 保证仅胜出者替换并释放 old_handle，绝无数据竞争与 Chunk 泄漏
-    W1->>Ring: CAS packed: old_raw (lap < target_lap) → Pack(target_lap, A) [seq_cst]
-    alt CAS 胜出
-        W1->>Slab: ReleaseChunk(old_handle) (独占释放被顶替旧帧)
-    else 已被更高 lap 覆盖
-        W1->>Slab: ReleaseChunk(A) (安全释放自身未入环 Chunk)
+flowchart TB
+    subgraph Daemon["目标板运行面守护进程 (runtime/)"]
+        RouDi["iox-roudi 守护进程<br/>加载 runtime/configs/roudi_config.toml<br/>管理 Management Segment + 分级 Data MemPool<br/>监控进程心跳并在崩溃时自动回收全部租约 Chunk"]
     end
 
-    W1->>RSlot: 扫描 active_reader_mask 位图 (仅活跃读端)
-    opt reader[i].waiting.exchange(0, seq_cst) == 1
-        W1->>RSlot: notifier[i].Notify() (严格二值事件精准唤醒)
+    subgraph ProcA["发布进程 A (只写本组 Data Segment)"]
+        TrA["IceoryxTransport A<br/>PoshRuntime(app_name)"]
+        PubMap["UntypedPublisher 缓存池<br/>(Service, Instance, Event) + 动态回复 LRU 淘汰"]
+        Loan["LoanSendBuffer(topic, size)<br/>→ publisher.loan(40B + size)<br/>→ 原地序列化 → publish()"]
+        TrA --- PubMap --- Loan
     end
 
-    RSlot-->>Rx: 内核唤醒
-    Rx->>Ring: raw1 = packed.load(acquire) → 校验 lap1 == expected_lap
-    Rx->>Slab: TryAddRef(handle) (CAS ref_count > 0 → +1)
-    Rx->>Ring: 二次校验 packed.load(acquire) == raw1 (防读取瞬间被覆盖)
-    Rx->>Rx: 校验 40B FrameHeader + 160 位主题指纹 → 零拷贝投递 EventLoop/ThreadPool
-    Note over Rx: 若读端槽位因长期卡顿被回收，PollLoop 自动重注册新槽位自愈，全程无 SleepFor
+    subgraph ProcB["订阅进程 B (MMU PROT_READ 只读映射 Data Segment)"]
+        TrB["IceoryxTransport B<br/>PoshRuntime(app_name)"]
+        WS["iox::popo::WaitSet 专用阻塞线程<br/>(0% 空闲 CPU, Per-Topic 精准唤醒)"]
+        SubMap["UntypedSubscriber 表<br/>take() 零拷贝只读视图 → 投递 EventLoop/ThreadPool<br/>回调结束 release() 归还租约"]
+        TrB --- WS --- SubMap
+    end
+
+    RouDi -. "Unix Socket 控制面 / 崩溃回收" .-> ProcA
+    RouDi -. "Unix Socket 控制面 / 崩溃回收" .-> ProcB
+    Loan == "共享内存物理页零拷贝 (发布者可写 / 订阅者只读)" ==> SubMap
 ```
+
+#### 4.3.2 关键车规工程设计要点
+
+1. **Per-Topic 真零拷贝映射与 `LoanedBuffer` 零堆回滚**：
+   - 逻辑 `topic` 确定性映射为 iceoryx 三元组 `{service_name, instance_name, Event = sanitize(topic)}`（长度超 iceoryx 100B `IdString` 上限时采用固定前缀 + 16 字节十六进制哈希截断，确保合法且无冲突）；
+   - `LoanSendBuffer(topic, payload_size)` 通过 `UntypedPublisher::loan(kFrameHeaderSize + payload_size)` 直接在共享内存 Data Segment 借出连续页，将前 40B 保留给 `FrameHeader`，向调用方返回偏移后的 `ByteSpan`；
+   - 未提交即析构时，`LoanedBuffer` 经零堆函数指针 `on_abort` 直接调用 `publisher.release(chunk_ptr)`，绝不泄漏 MemPool Chunk。
+2. **读端零拷贝与生命周期保活**：
+   - `WaitSet` 线程唤醒后对就绪 `UntypedSubscriber` 执行 `take()` 获取只读载荷指针，校验 40B `FrameHeader`；
+   - 若为 `kInline` 则直接以零拷贝 `FrameView` 回调并在返回后 `release()`；若为 `kEventLoop` / `kThreadPool` 异步派发，由派发节点持有 `Subscriber` 弱/强保活句柄与只读指针，待回调执行完毕后确定性归还 `release()`（同时满足 `Stop()` 前排空全部已借出读端样本，防止 `UntypedSubscriber` 析构时仍有未归还 Sample）。
+3. **动态 RPC 回复端 `MAX_PUBLISHERS` 上限防护**：
+   - iceoryx 编译期存在全局端口容量上限（默认 `MAX_PUBLISHERS = 512`、`MAX_SUBSCRIBERS = 1024`）；
+   - 针对 `axon/rpc/rep/{client_id}` 类动态回复主题，提供可配置的 `max_cached_publishers` 与空闲 LRU 淘汰策略（或复用共享回复 Event 频道），防止客户端反复重启打满全局 Publisher 端口池。
+4. **运行面 `roudi_config.toml` 与测试环境**：
+   - 目标板运行面提供 [roudi_config.toml](file:///d:/Work/h303/20241024/qnx_sdk/axon_rt/runtime/configs/roudi_config.toml)（待阶段 1 创建），按典型车载消息尺寸分 4 档规划 MemPool（如 2 KiB / 8 KiB / 256 KiB / 4 MiB），并按 POSIX Group 分离不同安全域的写权限；
+   - 单元测试与集成测试支持自动探测外部已运行的 `iox-roudi`，或通过嵌入式 `RouDi` 测试夹具拉起隔离内存池。
+5. **跨平台边界**：
+   - 仅在 Linux / QNX 启用（`AXON_WITH_ICEORYX`），Windows MSVC 下默认关闭；未启用编译宏时调用 `TransportRegistry::Create(TransportKind::kIceoryx)` 明确返回 `StatusCode::kUnsupported`。
+
+---
+
+### 4.4 可选扩展传输插件（按需选配，默认关闭）
+
+#### 4.4.1 `ZmqTransport`（**选配**，`with_zmq=False`，LGPLv3 动态插件隔离）
+
+- **定位**：作为**纯选配后端**保留，适用于轻量跨主机调试桥接、脚本/工具链互通或特殊受限网络环境，**不作为默认跨进程主力**（默认主力为 `FastDDS` + `Iceoryx`）。
+- **合规隔离红线**：由于 `libzmq` 采用 LGPLv3（带静态链接例外），`with_zmq` 默认关闭；启用时须保持共享库动态链接（`shared=True`），且严禁在核心公共头文件中暴露任何 ZeroMQ 类型。
+- **拓扑能力**：支持点对点/星型直连（`pub_endpoint` / `sub_endpoints`）及内置可选 `zmq_proxy_steerable(XSUB, XPUB)` 多节点转发代理；收包线程基于 `zmq_poll(poll_timeout_ms)` 阻塞等待（空闲 0% CPU），支持 `snd_hwm` / `rcv_hwm` 高水位背压防 OOM。
+
+#### 4.4.2 `SomeIpTransport`（**选配**，`with_vsomeip=False`，MPL-2.0）
+
+- **定位**：面向跨 ECU / 跨 VLAN 传统车载以太网 SOA（配合 `axon::serde` 的 `CodecConfig::SomeIp()`），实现 `TransportMode::kDirect` 与 `IDirectRpcTransport` 能力查询接口；
+- **依赖隔离**：`Boost`（`Asio`/`System`/`Thread`）仅在开启 `with_vsomeip=True` 时作为传递依赖接入，避免污染默认核心构建。
+
+#### 4.4.3 `FdbusTransport` / `TcpTransport`（预留扩展）
+
+- 保留 `TransportKind::kFdbus` 与 `TransportKind::kTcp` 枚举位，后续按需作为插件注册至 `TransportRegistry`。
+
+---
+
+### 4.5 架构决策记录（ADR）：弃用自研 `ShmTransport` v6 与 Strangler 迁移路径
+
+#### 弃用原因（为何不再继续演进自研 SHM v6）
+
+| 维度 | 自研 `ShmTransport` v6 的结构性天花板 | 切换至 `Iceoryx` + `FastDDS` 后的根治效果 |
+| :--- | :--- | :--- |
+| **进程崩溃资源回收** | 无中心守护进程，裸 `ref_count` 无归属记录；进程在 `Loan` 后或 `TryAddRef` 后被 `kill -9` 将导致 Chunk 永久泄漏，长期运行必然 Slab 耗尽 | `iox-roudi` 追踪每进程租约，崩溃时自动安全回收全部 Chunk；FastDDS 节点退出自动清理对端状态 |
+| **MMU 级 FFI 隔离** | 控制块、环形队列与所有 Slab 混在同一 `PROT_READ \| PROT_WRITE` 段，QM 读端越界可破坏全局元数据与其他发布者数据 | Iceoryx 按 Segment + POSIX Group 分离权限，读端对数据页为硬件 `PROT_READ` 只读映射 |
+| **跨主题隔离** | 单全局环导致高频主题唤醒全部无关读端（惊群），溢环时数据面直接冲刷控制面/SD 心跳 | Iceoryx 与 FastDDS 均为 Per-Topic 独立队列与精准唤醒，高低频彻底隔离 |
+| **规模与内核对象** | 受 64 位位图限制硬上限 64 读端；单通道创建 65 个具名信号量，多通道时 `/dev/shm` 与句柄膨胀 | 无 64 读端硬编码上限，控制面统一复用 |
+| **验证与维护成本** | 2400+ 行自研跨进程无锁栈/环槽在 ARM64 弱内存序下形式化验证与长稳审计成本极高 | 复用业界广泛量产验证的 Apache-2.0 成熟协议栈 |
+
+#### 分步演进与迁移路径（Iceoryx 优先打透 → 清退自研 SHM → 依次引入其他后端）
+
+采用**“一次只引入一个三方库、先打透对接口要求最严苛的 `Iceoryx`、彻底清退自研 SHM 后再依次扩展其他后端”**的串行收敛节奏：
+
+1. **Step 1（Phase 2.2b-1，当前 P0：`Iceoryx` 全量闭环 + 清退自研 SHM）**：
+   - 更新 `conanfile.py`：仅先启用 `with_iceoryx`（`iceoryx/2.0.8`，Linux/QNX 默认 `True`，Windows 默认 `False`），其余三方传输选项暂保持默认 `False`；
+   - 升级 `ITransport::LoanSendBuffer(topic, size)` 及全部调用点（`Publisher` / `RpcClient` / `RpcContext`），用最严苛的 Per-Topic 零拷贝需求一次定型接口；
+   - 完成 `IceoryxTransport`、`runtime/configs/roudi_config.toml` 与单测；
+   - 在 Linux/QNX 环境将 `tests/integration/test_shm_cross_process.cpp`（重命名为 `test_ipc_cross_process.cpp`）与 `tests/integration/soa/test_soa_cross_process.cpp` 切换至 `Iceoryx` 并验收通过（**过渡期边界**：Windows MSVC 在 Step 1 仅编入 `InProc` 跑同进程全量单测，跨进程测试按 `AXON_WITH_ICEORYX` 条件编译，待 Step 2 引入 `FastDDS` 后补齐 Windows 跨进程闭环）；
+   - 验收全绿后一次性彻底删除 `modules/comm/src/shm_transport.cpp`、`TransportKind::kShm`、`ShmTransportConfig`、`ShmSlabTierConfig` 与 `CreateShmTransport()`；
+   - **保留 `axon::osal` 底层原语**：`SharedMemory` 与 `CrossProcessNotifier` 属于 OSAL 通用能力（后续服务于 Phase 4 `axon::log` 共享内存日志通道、`axon::datacollect` 与跨进程工具），**不予删除**。
+2. **Step 2（Phase 2.2b-2：`Iceoryx` 稳定后引入 `FastDdsTransport`）**：
+   - 接入 `fast-dds/2.14.3` LTS（全平台默认 `True`），实现 `FastDdsTransport`（去中心化跨机数据总线 + 同步恢复 Windows MSVC 全量跨进程 Comm/SOA 集成测试闭环）。
+3. **Step 3（后续按需依次引入选配后端）**：
+   - 按需接入 `SomeIpTransport`（`vsomeip/3.5.3` + 联动 `boost`，面向跨 ECU / 跨 VLAN）与选配 `ZmqTransport`（`with_zmq=False` 默认关闭，LGPLv3 严格动态链接隔离）。
 
 ---
 
@@ -322,7 +402,7 @@ sequenceDiagram
     participant Caller as 调用线程
     participant Cli as RpcClient (定长 slots[N])
     participant EvLoop as EventLoop (定时器/回调)
-    participant Tr as ITransport (InProc / SHM)
+    participant Tr as ITransport (InProc / FastDDS / Iceoryx)
     participant Srv as RpcServer / Handler
 
     alt Caller 位于 EventLoop 线程且调用同步 Call()
@@ -334,7 +414,7 @@ sequenceDiagram
     Caller->>Cli: AsyncCall / TypedCall (大包走 LoanRequestBuffer 零堆)
     Cli->>Cli: O(1) 从空闲链表领槽 slot[idx]，生成 cid = [32b gen | 32b idx]
     Cli->>EvLoop: ScheduleOnce(timeout, OnTimeout(cid))
-    Cli->>Tr: Publish/CommitSendBuffer("axon/rpc/req/{svc}/{mtd}", 8B client_id + payload)
+    Cli->>Tr: LoanSendBuffer("axon/rpc/req/{svc}/{mtd}", 8B+len) → CommitSendBuffer
     Tr->>Srv: 派发请求 → 构造 RpcContext(header, payload, reply_topic)
     Srv->>Tr: ctx.Reply(resp) / ctx.ReplyError(err) / LoanReplyBuffer→SerializeTo→CommitReply → 发往 "axon/rpc/rep/{client_id}"
 
@@ -358,8 +438,8 @@ sequenceDiagram
 
 - `PeerClientId()`：读取通用通道请求前缀中携带的调用方 `client_id`（0 表示未知），供 `IServiceAccessController` 授权与 `CallContext` 会话绑定。
 - `Reply(payload)` / `ReplyError(error)`：常规一次性应答；底层发布失败时回滚 `replied_`，允许调用方安全回退到错误应答；重复应答返回 `kAlreadyExists`。
-- `SupportsLoanReply()`：通用通道（InProc / SHM）返回 `true`；直连模式（`IDirectRpcTransport`）返回 `false`。
-- `LoanReplyBuffer(payload_size)`：两阶段零拷贝第一阶段，从预分配 Slab 借用可写响应缓冲；直连模式/通道不可用返回 `kUnavailable`，超限返回 `kInvalidArgument`。
+- `SupportsLoanReply()`：通用通道（`InProc` / `FastDDS` / `Iceoryx` / `ZMQ`）返回 `true`；直连模式（`IDirectRpcTransport`）返回 `false`。
+- `LoanReplyBuffer(payload_size)`：两阶段零拷贝第一阶段，向底层 `ITransport::LoanSendBuffer(reply_topic_, payload_size)` 借用可写响应缓冲；直连模式/通道不可用返回 `kUnavailable`，超限返回 `kInvalidArgument`。
 - `CommitReply(std::move(buffer))`：第二阶段，提交 `LoanedBuffer` 并发布响应；提交失败回滚 `replied_` 并归还缓冲；成功或回滚后均可用 `HasReplied()` 查询状态。
 - 契约：单次请求至多一次最终应答；仅当 `!ctx.HasReplied()` 时可发送正常或错误应答。
 
@@ -396,7 +476,7 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant Ext as 外部主线程 / ~CommRuntime
-    participant CbTh as 受管回调线程 (EventLoop / ThreadPool / SHM rx)
+    participant CbTh as 受管回调线程 (EventLoop / ThreadPool / Transport rx)
     participant RT as CommRuntime
     participant Tr as ITransport 实例列表
     participant TP as ThreadPool
@@ -405,7 +485,7 @@ sequenceDiagram
     alt 场景 A: 回调线程内直接调用 rt.Stop() (防自汇合/UAF/terminate)
         CbTh->>RT: Stop()
         RT->>RT: IsOnManagedThreadLocked() == true → 置 running_=false
-        RT->>Tr: RequestStopAsync() (非阻塞标失活并唤醒 rx 线程)
+        RT->>Tr: RequestStopAsync() (非阻塞标失活并唤醒接收/WaitSet线程)
         RT->>TP: RequestStopAsync() (保持 drain_on_stop_=true 释放已入队节点)
         RT->>EL: RequestStopAsync() (停机后跳过周期定时器，仅排空即时队列)
         RT-->>CbTh: 立即返回，保留对象存活
@@ -416,11 +496,11 @@ sequenceDiagram
     Ext->>RT: Stop()
     RT->>RT: 锁内移出 transports_/pool_/loop_ 并登记只读 stopping_* 观察指针，置 stopping_=true
     RT->>RT: 安装 thread_local StoppingRuntimeGuard (防 TransportStateCallback(kStopped) 重入自死锁)
-    RT->>Tr: 1. 逐一 Stop() (停 SHM rx 线程 + 排空全部 kInline/异步回调)
-    RT->>TP: 2. Stop(true) (排空全部已入队节点归还池与 SHM Chunk，汇合全部 worker)
+    RT->>Tr: 1. 逐一 Stop() (注销三方 Listener / 停 WaitSet 线程 + 排空全部在途回调)
+    RT->>TP: 2. Stop(true) (排空全部已入队节点归还池与零拷贝样本，汇合全部 worker)
     RT->>EL: 3. Stop() (汇合 EventLoop 线程并清空队列)
     RT->>RT: 4. 锁内清除 stopping_* 观察指针 → 锁外销毁 pool/loop/transports → stopping_=false + NotifyAll()
-    RT-->>Ext: 返回 (0 线程残留, 0 回调残留, 0 Chunk 泄漏)
+    RT-->>Ext: 返回 (0 线程残留, 0 回调残留, 0 样本租约泄漏)
 ```
 
 ---
@@ -433,10 +513,10 @@ sequenceDiagram
 stateDiagram-v2
     [*] --> kStopped
     kStopped --> kStarting: Start()
-    kStarting --> kReady: 资源就绪 / CAS kStarting→kReady
+    kStarting --> kReady: 资源与底层栈就绪 / CAS kStarting→kReady
     kStarting --> kStopping: 启动并发 RequestStopAsync()
-    kReady --> kDegraded: SHM 写端卡死超时 / 读端失槽
-    kDegraded --> kReady: 收到有效帧或写端心跳恢复 / 失槽重注册自愈
+    kReady --> kDegraded: 底层链路断开 / RouDi 心跳异常 / 对端不可达
+    kDegraded --> kReady: 底层自动重连或对端重新匹配恢复
     kReady --> kStopping: Stop() / RequestStopAsync()
     kDegraded --> kStopping: Stop() / RequestStopAsync()
     kStopping --> kStopped: 线程汇合 + 在途回调归零 + 状态通知完成
@@ -446,14 +526,16 @@ stateDiagram-v2
 
 1. **严格锁序（自上而下，严禁逆向加锁）**：
    `CommRuntime::lifecycle_mutex_` → `RpcClient::pending_mutex_` / `RpcServer::mutex_` → `ITransport::lifecycle_mutex_` → `ITransport::route_lock_` → `Slot::inflight_mutex` / `AsyncPools::dispatch_mutex`
-2. **禁止持锁回调**：任何用户回调（`MessageCallback`、`RpcMethodHandler`、`RpcResponseCallback`、`MonitorCallback`、`TransportStateCallback`）均在释放内部锁后触发；`TransportStateCallback` 通过 `std::shared_ptr<const TransportStateCallback>` 快照实现零堆拷贝。
+2. **禁止持锁回调与三方线程直调业务**：
+   - 任何用户回调（`MessageCallback`、`RpcMethodHandler`、`RpcResponseCallback`、`MonitorCallback`、`TransportStateCallback`）均在释放内部锁后触发；
+   - 三方栈自有后台线程（如 FastDDS 内部监听线程、vsomeip 派发线程）必须经 `EventLoop` / `ThreadPool` 中转，避免三方内部锁与业务锁发生逆向死锁。
 3. **析构与线程池契约**：
    - 允许在受管回调线程内调用 `CommRuntime::Stop()` 触发非阻塞停机，但**严禁**在受管回调线程内直接析构 `CommRuntime` / `ITransport` 实例本身（Debug 下 `assert` 拦截）；
-   - 承载 `axon::comm` 派发节点的 `ThreadPool` 必须通过 `Stop(true)` 或 `RequestStopAsync()` 排空，禁止裸用 `Stop(false)` 丢弃队列导致池节点/Chunk 泄漏。
+   - 承载 `axon::comm` 派发节点的 `ThreadPool` 必须通过 `Stop(true)` 或 `RequestStopAsync()` 排空，禁止裸用 `Stop(false)` 丢弃队列导致池节点或零拷贝样本租约泄漏。
 
 ---
 
-## 7. 公开配置项、环境变量与后续扩展
+## 7. 公开配置项、Conan 依赖治理与环境变量
 
 ### 7.1 公开核心配置速查（零空壳字段）
 
@@ -465,39 +547,45 @@ stateDiagram-v2
 | `QosPolicy` | `max_pending_rpc` | `RpcClient` 预分配定长挂起槽位池容量 |
 | `QosPolicy` | `transport_name` | `CommRuntime` 路由到对应命名后端，空串走 `default_transport_name` |
 | `QosPolicy` | `e2e` | Pub/Sub 端到端 CRC32 + DataID + Alive Counter 保护 |
-| `ShmTransportConfig` | `channel_name` / `slot_count` / `max_payload_bytes` / `slab_tiers` | SHM 段映射与多档 Slab 规划（`slot_count` 须为 2 的幂次） |
-| `ShmTransportConfig` | `spin_iterations` / `stalled_ring_timeout_ms` / `reader_stale_timeout_ms` / `rx_thread_priority` / `unlink_on_stop` | 短自旋次数、卡死降级阈值、死读端槽位回收（下限 200ms）、线程优先级、停机清理 |
+| `FastDdsTransportConfig` | `domain_id` / `participant_name` / `enable_shm` / `enable_udp` / `shm_segment_size` | FastDDS 域隔离、同机 SHM 与跨机 UDP 传输描述符及内存预算配置 |
+| `FastDdsTransportConfig` | `reliable` / `transient_local` / `history_depth` / `whitelist_interfaces` / `initial_peers` / `shared_rpc_reply_topic` | QoS 可靠性/历史缓存、网卡白名单、单播初始对等列表与动态 RPC 回复通道复用开关 |
+| `IceoryxTransportConfig` | `app_name` / `service_name` / `instance_name` | Iceoryx `PoshRuntime` 进程唯一名与通信域分组标识 |
+| `IceoryxTransportConfig` | `subscriber_queue_capacity` / `history_request` / `history_capacity` / `max_cached_publishers` / `poll_timeout_ms` | Per-Topic 队列深度、晚加入历史帧、动态 Publisher LRU 上限与 `WaitSet` 阻塞超时 |
+| `ZmqTransportConfig`（**选配**） | `pub_endpoint` / `sub_endpoints` / `bind_pub` / `bind_sub` / `enable_proxy` / `proxy_frontend_endpoint` / `proxy_backend_endpoint` / `io_threads` / `snd_hwm` / `rcv_hwm` / `poll_timeout_ms` | 仅在 `with_zmq=True` 时生效，配置点对点或内置 XSUB/XPUB 代理拓扑与高水位背压 |
+| `SomeIpTransportConfig`（**选配**） | `app_name` / `config_file` | 仅在 `with_vsomeip=True` 时生效，指定 vsomeip 应用名与 JSON 路由配置 |
 
-### 7.2 环境变量约定（统一 `AXON_*` 前缀）
+### 7.2 `conanfile.py` 三方依赖分层与按平台默认开关
+
+为避免依赖膨胀与跨平台构建失败，三方库统一在 `conanfile.py` 声明版本锚点，并按“当前阶段是否消费 + OS 兼容性”控制默认值：
+
+| Conan Option | 三方依赖版本 | 协议 | 默认值（Linux/QNX） | 默认值（Windows） | 引入批次 / 说明 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `with_iceoryx` | `iceoryx/2.0.8` | Apache-2.0 | **`True`** | `False` | **Step 1（当前 P0）** Linux/QNX 车规 FFI 真零拷贝主力，直接替代自研 SHM（MSVC 默认关） |
+| `with_fastdds` | `fast-dds/2.14.3` | Apache-2.0 | `False`（Step 2 升 `True`） | `False`（Step 2 升 `True`） | **Step 2** 引入，待 `Iceoryx` 全量验收完成后接入，补齐跨机总线与 Windows 跨进程闭环 |
+| `with_zmq` | `zeromq/4.3.5` + `cppzmq/4.11.0` | LGPLv3 | `False` | `False` | **Step 3 选配**轻量消息插件，启用时严格动态链接隔离 |
+| `with_vsomeip` | `vsomeip/3.5.3`（联动 `boost`） | MPL-2.0 | `False` | `False` | **Step 3 选配**跨 ECU 车载以太网 SOME/IP（仅开启时引入 `boost`） |
+| `with_dlt` / `with_fmt` / `with_jsoncpp` / `with_openssl` / `with_sqlite3` / `with_zlib` / `with_zstd` | 对应稳定版 | 友好开源协议 | `False` | `False` | Phase 4（`log`/`datacollect`/`iam`/`vm`）落地时按模块逐一启用 |
+
+### 7.3 环境变量约定（统一 `AXON_*` 前缀）
 
 | 环境变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `AXON_COMM_DEFAULT_TRANSPORT` | 默认传输后端（`inproc` / `shm`） | `inproc` |
-| `AXON_COMM_SHM_PREFIX` | 共享内存段命名前缀（用于多实例/多测试隔离） | `axon_comm` |
+| `AXON_COMM_DEFAULT_TRANSPORT` | 默认传输后端（`inproc` / `fastdds` / `iceoryx` / 选配 `zmq`） | `inproc` |
+| `AXON_COMM_DDS_DOMAIN_ID` | 覆写 FastDDS 默认通信域 ID（多实例/多测试隔离） | `0` |
+| `AXON_COMM_ICEORYX_SERVICE` | 覆写 Iceoryx 默认 Service 通信域前缀 | `AxonComm` |
 | `AXON_COMM_CONFIG` | 可选外部配置文件路径 | 空 |
 | `AXON_ECU_NAME` | 当前节点/ECU 逻辑标识 | `local_ecu` |
 
-### 7.3 后续传输后端扩展路线
-
-| 扩展后端 | 计划阶段 | Conan 开关 | 模式与对接方式 |
-| :--- | :--- | :---: | :--- |
-| **`TcpTransport`** | Phase 2.2b | 内置 | 基于 `axon::osal` Socket，`kGeneral` 模式帧边界定界 |
-| **`ZmqTransport`** | Phase 2.2b | `with_zmq` | 插件注册至 `TransportRegistry`，异常在适配器边界捕获转换 |
-| **`SomeIpTransport`（`vsomeip3`）** | Phase 3 后期 | `with_someip` | `kDirect` + `IDirectRpcTransport`，衔接 `CodecConfig::SomeIp()` 与 `axon::soa` |
-| **`FdbusTransport`** | Phase 3 后期 | `with_fdbus` | `kDirect` + `IDirectRpcTransport`，支撑跨 OS 分布式服务总线 |
-| **`IceoryxTransport` / `DdsTransport`** | Phase 5 | `with_iceoryx` / `with_dds` | 分别面向 MB 级图像/点云超大帧与跨芯片高吞吐数据总线 |
-
 ---
 
-## 8. 实测验证矩阵（全部通过）
+## 8. 验证与迁移验收矩阵
 
-| 测试套件 | 测试项（20+ 用例） | 验证结论 |
+| 测试套件 | 测试项 | 状态 |
 | :--- | :--- | :---: |
-| `tests/unit/comm/test_comm.cpp` | 帧头 CRC/魔数/截断拦截、InProc Pub/Sub & 广播、Typed Serde 往返、RPC 同步/异步/超时/错误码、CommMonitor 周期采样与闭嘴排空 | **通过** |
-| `tests/unit/comm/test_comm.cpp` | 全尺寸零堆热路径（4K/16K/128K `TypedPublisher` & 大载荷 RPC、`kInProcMaxPayloadBytes = 1 MiB` 边界、单主题 64 订阅上限） | **通过** |
-| `tests/unit/comm/test_comm.cpp` | SHM v6 多写者高并发竞争 0 Chunk 泄漏、64 槽 Per-Reader 精准广播唤醒与死槽回收、卡死槽降级 `kDegraded` 与自愈 `kReady` | **通过** |
-| `tests/unit/comm/test_comm.cpp` | 车规 E2E 全状态机（`kInitial`/`kOk`/`kRepeated`/`kWrongSequence`/`kError`）、`E2E + kThreadPool` 自动保序、`lifespan_ms` 过期丢弃 | **通过** |
-| `tests/unit/comm/test_comm.cpp` | 并发与防死锁对抗：EventLoop 线程同步 RPC 拒回、三种受管回调线程内调用 `rt.Stop()`、外部并发 `Stop()` 竞态、状态回调重入 `Stop()`/`Start()`、`RpcClient::Stop()` 双 worker 并发回调排空、`noexcept` 停机/注销 0 堆分配 | **通过** |
-| `tests/unit/comm/test_comm.cpp` | `RpcContext` 两阶段零拷贝应答（`TestRpcContextLoanReplyAndCommit`）：直连模式 `SupportsLoanReply()==false` 拒绝借用、通用通道 8KiB 借用/序列化/提交、超大与前缀缓冲拒绝、`Reply`/`ReplyError`/`CommitReply` 发布失败统一回滚 `replied_` 防重发守卫 | **通过** |
-| `tests/integration/test_shm_cross_process.cpp` | 双独立进程基于 SHM v6 的跨进程 Pub/Sub 广播与强类型 RPC 端到端闭环 | **通过** |
-| 质量门禁 | 洁净室合规扫描（0 违规）、MSVC Release 0 警告、多轮独立 Red-Team 审计（0 P0 / 0 P1） | **通过** |
+| `tests/unit/comm/test_comm.cpp`（核心通用项） | 帧头 CRC/魔数/截断拦截、`InProc` 3 档全尺寸零堆（4K/16K/128K/1M）、单主题 64 订阅上限、Typed Serde 往返、RPC 同步/异步/超时/两阶段 `RpcContext::LoanReplyBuffer`、车规 E2E 全状态机、`lifespan_ms`、并发停机防死锁对抗、`CommMonitor` 闭嘴排空 | **已通过（基线）** |
+| `tests/unit/comm/test_comm.cpp`（`Iceoryx` 专项，Linux/QNX） | `LoanSendBuffer(topic, size)` → `UntypedPublisher::loan` 端到端真零拷贝、未提交 `Abort()` 零泄漏、动态回复端 Publisher LRU 淘汰防超 `MAX_PUBLISHERS`、`WaitSet` 0% 空闲 CPU 唤醒 | **Step 1 优先验收** |
+| `tests/integration/test_ipc_cross_process.cpp` | 原 `test_shm_cross_process.cpp` 迁移：Step 1 基于 `Iceoryx`（Linux/QNX）完成双进程 Pub/Sub + 强类型 RPC 闭环与子进程强杀 `iox-roudi` 自动回收验收；Step 2 扩展 `FastDDS` 全平台验收 | **Step 1 → Step 2** |
+| `tests/integration/soa/test_soa_cross_process.cpp` | 21 进程跨进程 SOA 扇出、强杀 TTL 自愈、重启 Field 重同步、多域隔离与高频突发背压控制面韧性（Step 1 先于 Linux/QNX `Iceoryx` 验收，Step 2 扩展全平台 `FastDDS`） | **Step 1 → Step 2** |
+| `tests/unit/comm/test_comm.cpp`（`FastDDS` 专项） | `LoanSendBuffer(topic, size)` 接口契约、EDP 匹配与 `TRANSIENT_LOCAL` 防丢首包、共享 RPC 回复通道低延迟闭环、同机多域 `domain_id` 隔离、并发 `Stop()` 确定性排空无 Listener UAF | **Step 2 验收** |
+| `tests/unit/comm/test_comm.cpp`（`ZMQ` 选配专项） | `with_zmq=True` 时点对点与内置 `XSUB/XPUB` Proxy 收发、HWM 背压、优雅停机（默认关时不编入） | **Step 3 选配验收** |
+| 质量门禁 | 洁净室合规扫描（0 违规）、MSVC/GCC/QNX Release 0 告警、独立 Red-Team 审计（0 P0 / 0 P1） | **持续门禁** |
