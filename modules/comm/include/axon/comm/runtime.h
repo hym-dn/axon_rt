@@ -59,7 +59,7 @@ public:
 
     /**
      * @brief 析构函数，自动按反序执行确定性停机。
-     * @warning 允许在受管回调线程（EventLoop / ThreadPool / SHM rx）内调用 `Stop()` 触发非阻塞停机，
+     * @warning 允许在受管回调线程（EventLoop / ThreadPool / Transport rx）内调用 `Stop()` 触发非阻塞停机，
      *          但**严禁**在受管回调线程内直接析构 `CommRuntime` 实例本身；对象析构必须在外部线程完成。
      */
     ~CommRuntime() noexcept;
@@ -87,16 +87,25 @@ public:
     /**
      * @brief 在运行期动态挂载一个命名传输后端并立即启动（支持同进程多后端共存）。
      *
+     * @param entry 完整的命名传输条目配置（支持 `kInProc` / `kIceoryx` 等后端参数）。
+     * @return 成功返回 `Result<void>::Ok()`；重名返回 `kAlreadyExists`，未运行返回
+     *         `kUnavailable`，入参非法返回 `kInvalidArgument`，内存不足返回 `kInternalError`。
+     */
+    [[nodiscard]] axon::core::Result<void> AddTransport(
+        const TransportEntryConfig& entry) noexcept;
+
+    /**
+     * @brief 在运行期动态挂载一个命名传输后端并立即启动（支持同进程多后端共存）。
+     *
      * @param name 传输实例逻辑名（不能为空，且不能与已有名称重复）。
-     * @param kind 目标传输后端类型（如 `TransportKind::kShm`）。
-     * @param shm_override 当 `kind == kShm` 时可选的独立共享内存配置（为空时使用 `ShmTransportConfig` 默认值）。
+     * @param kind 目标传输后端类型（如 `TransportKind::kInProc` / `TransportKind::kIceoryx`）。
      * @param mode 传输工作模式（默认 `kGeneral`）。
-     * @return 成功返回 `Result<void>::Ok()`；重名返回 `kAlreadyExists`，未运行返回 `kUnavailable`。
+     * @return 成功返回 `Result<void>::Ok()`；重名返回 `kAlreadyExists`，未运行返回
+     *         `kUnavailable`，入参非法返回 `kInvalidArgument`，内存不足返回 `kInternalError`。
      */
     [[nodiscard]] axon::core::Result<void> AddTransport(
         std::string_view name,
         TransportKind kind,
-        const ShmTransportConfig* shm_override = nullptr,
         TransportMode mode = TransportMode::kGeneral) noexcept;
 
     /**
@@ -174,45 +183,49 @@ public:
 
         const axon::serde::CodecConfig codec = qos.codec;
         auto metrics_ref = metrics_;
-        MessageCallback adapter = [cb = std::move(callback),
-                                   err_cb = std::move(on_error),
-                                   codec,
-                                   metrics_ref](const FrameView& frame) noexcept {
-            if (frame.e2e_status != E2ECheckStatus::kOk &&
-                frame.e2e_status != E2ECheckStatus::kInitial) {
-                if (metrics_ref != nullptr) {
-                    metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
-                }
-                if (err_cb) {
-                    try {
-                        err_cb(MakeCommError(axon::core::StatusCode::kSerializationFailed));
-                    } catch (...) {
-                        // 隔离用户错误回调异常
+        MessageCallback adapter{};
+        try {
+            adapter = [cb = std::move(callback), err_cb = std::move(on_error), codec,
+                       metrics_ref](const FrameView& frame) noexcept {
+                if (frame.e2e_status != E2ECheckStatus::kOk &&
+                    frame.e2e_status != E2ECheckStatus::kInitial) {
+                    if (metrics_ref != nullptr) {
+                        metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
                     }
-                }
-                return;
-            }
-            T obj{};
-            auto de = axon::serde::DeserializeFrom(frame.payload, obj, codec);
-            if (!de.HasValue()) {
-                if (metrics_ref != nullptr) {
-                    metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
-                }
-                if (err_cb) {
-                    try {
-                        err_cb(de.Error());
-                    } catch (...) {
-                        // 隔离用户错误回调异常
+                    if (err_cb) {
+                        try {
+                            err_cb(MakeCommError(axon::core::StatusCode::kSerializationFailed));
+                        } catch (...) {
+                            // 隔离用户错误回调异常
+                        }
                     }
+                    return;
                 }
-                return;
-            }
-            try {
-                cb(obj);
-            } catch (...) {
-                // 隔离用户业务回调异常，防止 noexcept 边界触发 std::terminate
-            }
-        };
+                T obj{};
+                auto de = axon::serde::DeserializeFrom(frame.payload, obj, codec);
+                if (!de.HasValue()) {
+                    if (metrics_ref != nullptr) {
+                        metrics_ref->serialize_errors.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                    if (err_cb) {
+                        try {
+                            err_cb(de.Error());
+                        } catch (...) {
+                            // 隔离用户错误回调异常
+                        }
+                    }
+                    return;
+                }
+                try {
+                    cb(obj);
+                } catch (...) {
+                    // 隔离用户业务回调异常，防止 noexcept 边界触发 std::terminate
+                }
+            };
+        } catch (const std::bad_alloc&) {
+            return axon::core::Result<TypedSubscriber<T>>::Err(
+                MakeCommError(axon::core::StatusCode::kInternalError));
+        }
 
         auto sub_res = CreateSubscriber(topic, std::move(adapter), qos);
         if (!sub_res.HasValue()) {

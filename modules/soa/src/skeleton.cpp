@@ -280,7 +280,15 @@ struct ServiceSkeleton::Impl {
             }
             frame_.impl_ptr = impl_.get();
             frame_.prev = g_active_skeleton_cb;
+#if defined(__GNUC__) && !defined(__clang__)
+            // 析构函数在 entered_ == true 时确定性恢复 g_active_skeleton_cb = frame_.prev
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
             g_active_skeleton_cb = &frame_;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             entered_ = true;
         }
 
@@ -340,7 +348,15 @@ struct ServiceSkeleton::Impl {
             }
             frame_.impl_ptr = impl_.get();
             frame_.prev = g_active_e2e_cb;
+#if defined(__GNUC__) && !defined(__clang__)
+            // 析构函数在 entered_ == true 时确定性恢复 g_active_e2e_cb = frame_.prev
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
             g_active_e2e_cb = &frame_;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             entered_ = true;
         }
 

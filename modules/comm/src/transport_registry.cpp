@@ -32,7 +32,7 @@ RegistryState& GetRegistryState() noexcept {
 }
 
 /**
- * @brief 在持锁状态下懒初始化内置传输后端（`kInProc` 与 `kShm`）的工厂函数。
+ * @brief 在持锁状态下懒初始化内置与已启用的传输后端工厂函数。
  *
  * @param state 待初始化的注册表状态对象。
  * @note 调用方须已持有 `state.mutex`。
@@ -44,8 +44,10 @@ void EnsureBuiltinsLocked(RegistryState& state) noexcept {
     try {
         state.creators[TransportKind::kInProc] =
             [](const TransportCreateContext& ctx) { return CreateInProcTransport(ctx); };
-        state.creators[TransportKind::kShm] =
-            [](const TransportCreateContext& ctx) { return CreateShmTransport(ctx); };
+#if defined(AXON_WITH_ICEORYX)
+        state.creators[TransportKind::kIceoryx] =
+            [](const TransportCreateContext& ctx) { return CreateIceoryxTransport(ctx); };
+#endif
         state.builtins_initialized = true;
     } catch (...) {
         // 注册内置后端失败时保持未初始化状态，下次重试
@@ -68,7 +70,7 @@ axon::core::Result<void> TransportRegistry::Register(
         state.creators[kind] = std::move(creator);
     } catch (const std::bad_alloc&) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     } catch (...) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInternalError));
@@ -96,7 +98,7 @@ axon::core::Result<std::unique_ptr<ITransport>> TransportRegistry::Create(
         return creator(ctx);
     } catch (const std::bad_alloc&) {
         return axon::core::Result<std::unique_ptr<ITransport>>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     } catch (...) {
         return axon::core::Result<std::unique_ptr<ITransport>>::Err(
             MakeCommError(axon::core::StatusCode::kInternalError));

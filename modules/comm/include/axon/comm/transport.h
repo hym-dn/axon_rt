@@ -1,7 +1,7 @@
 /**
  * @file transport.h
- * @brief 定义可插拔传输层接口 `ITransport`、创建器 `TransportCreator` 与后端注册表
- * `TransportRegistry`。
+ * @brief 定义可插拔传输层主接口 `ITransport`、可选原生 RPC 扩展子接口 `IDirectRpcExtension`、
+ *        创建器 `TransportCreator` 与后端注册表 `TransportRegistry`。
  */
 
 #pragma once
@@ -231,12 +231,17 @@ private:
 };
 
 /**
- * @brief 直连原生协议栈（`SOME/IP` / `FDBus` / `DDS`）的可选 RPC 扩展子接口。
+ * @brief 依附于 `ITransport` 的可选原生 RPC 能力扩展子接口（非独立传输后端）。
  *
- * @note 采用能力查询模式：仅原生自带 RPC/SD 语义的 `kDirect` 后端实现本接口并通过
- *       `ITransport::AsDirectRpc()` 暴露；`InProc` / `SHM` / `TCP` 等通用后端无需实现。
+ * @note 采用能力查询模式，不替代 `ITransport`：
+ *       - 仅原生协议自带 Method Request/Response 语义的 `kDirect` 后端（如 `SOME/IP` / `FDBus`）
+ *         在**同时实现 `ITransport`（负责生命周期、Event/PubSub 与统计）的基础上**额外实现本接口，
+ *         并通过 `ITransport::AsDirectRpc()` 暴露；
+ *       - 当 `AsDirectRpc()` 返回非空时，`RpcServer` / `RpcClient` 将绕过 `ITransport` 的
+ *         Pub/Sub 主题映射，直接调用原生协议栈的 Method RPC；
+ *       - `InProc` / `Iceoryx` / `FastDDS` / `ZeroMQ` 等 `kGeneral` 通用后端无需实现本接口。
  */
-class IDirectRpcTransport : private axon::core::NonMovable {
+class IDirectRpcExtension : private axon::core::NonMovable {
 public:
     using DirectRpcHandler = std::function<void(
         const FrameHeader& req_header, axon::core::ConstByteSpan request_payload,
@@ -246,7 +251,7 @@ public:
     using DirectRpcCallback =
         std::function<void(axon::core::Result<axon::core::ConstByteSpan> response)>;
 
-    virtual ~IDirectRpcTransport() noexcept = default;
+    virtual ~IDirectRpcExtension() noexcept = default;
 
     /**
      * @brief 在原生协议栈注册服务端方法。
@@ -284,10 +289,13 @@ public:
 };
 
 /**
- * @brief 传输层统一插件抽象接口。
+ * @brief 传输层统一插件主抽象接口（所有传输后端的必选基座）。
  *
- * @note 所有内置后端（`InProc` / `SHM` / `TCP`）与可选三方插件（`ZeroMQ` / `SOME/IP` / `FDBus` /
- * `DDS` / `Iceoryx`） 均实现本接口，保证上层业务代码与具体传输协议完全解耦。
+ * @note 所有内置后端（`InProc`）与三方传输后端（`Iceoryx` / `FastDDS` / `ZeroMQ` / `SOME/IP`
+ *       / `FDBus` 等）**均须实现本接口**，统一承载生命周期管理、Pub/Sub 收发、两阶段零拷贝
+ *       `Loan/Commit` 与统计指标；`kGeneral` 后端仅实现本接口即可支持完整 Pub/Sub 与 RPC，
+ *       `kDirect` 原生 RPC 后端在此基础上额外实现 `IDirectRpcExtension` 并通过 `AsDirectRpc()`
+ *       暴露原生 Method 能力。
  */
 class ITransport : private axon::core::NonMovable {
 public:
@@ -361,7 +369,7 @@ public:
      *
      * @param listener 状态变更回调（传入空函数表示清除监听）。
      */
-    virtual void SetStateListener(TransportStateCallback listener) noexcept { (void)listener; }
+    virtual void SetStateListener([[maybe_unused]] TransportStateCallback listener) noexcept {}
 
     /**
      * @brief 向指定主题发布一帧通信数据。
@@ -378,22 +386,23 @@ public:
         axon::core::ConstByteSpan payload) noexcept = 0;
 
     /**
-     * @brief 两阶段零拷贝第一阶段：向传输后端借用指定长度的可写发送缓冲。
+     * @brief 两阶段零拷贝第一阶段：按目标主题向传输后端借用指定长度的可写发送缓冲。
      *
+     * @param topic 目标发布主题名称（不能为空；供 Per-Topic 零拷贝后端定位对应发布池）。
      * @param payload_size 期望写入的业务载荷字节数（允许为 0）。
-     * @return 成功返回独占 `LoanedBuffer`；未运行返回 `kUnavailable`，超限返回
+     * @return 成功返回独占 `LoanedBuffer`；未运行返回 `kUnavailable`，主题为空或超限返回
      *         `kInvalidArgument`，默认回退路径内存分配失败返回 `kInternalError`。
      * @note 默认实现提供托管堆缓冲回退（供无原生缓冲池的网络/Mock 后端兼容两阶段 API）；
-     *       `InProc` / `SHM` / `Iceoryx` 后端均已覆写为直接借用预分配 Slab / 共享内存槽位
+     *       `InProc` / `Iceoryx` 后端均覆写为直接借用预分配 Slab / Per-Topic 共享内存槽位
      *       （热路径零堆分配）。
      */
     [[nodiscard]] virtual axon::core::Result<LoanedBuffer> LoanSendBuffer(
-        std::size_t payload_size) noexcept {
+        std::string_view topic, std::size_t payload_size) noexcept {
         if (!IsRunning()) {
             return axon::core::Result<LoanedBuffer>::Err(
                 MakeCommError(axon::core::StatusCode::kUnavailable));
         }
-        if (payload_size > kMaxFramePayloadSize) {
+        if (topic.empty() || payload_size > kMaxFramePayloadSize) {
             return axon::core::Result<LoanedBuffer>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
@@ -434,11 +443,11 @@ public:
     }
 
     /**
-     * @brief 查询该传输后端是否支持直连原生 RPC 扩展能力（`kDirect` 模式）。
+     * @brief 查询该传输后端是否提供直连原生 RPC 扩展能力（`kDirect` 模式可选扩展）。
      *
-     * @return 支持时返回非空 `IDirectRpcTransport*`，通用后端默认返回 `nullptr`。
+     * @return 支持时返回非空 `IDirectRpcExtension*`，`kGeneral` 通用后端默认返回 `nullptr`。
      */
-    [[nodiscard]] virtual IDirectRpcTransport* AsDirectRpc() noexcept { return nullptr; }
+    [[nodiscard]] virtual IDirectRpcExtension* AsDirectRpc() noexcept { return nullptr; }
 
     /**
      * @brief 订阅指定主题，返回唯一退订句柄。
@@ -473,10 +482,10 @@ public:
  * @brief 创建传输后端实例时传入的上下文依赖。
  */
 struct TransportCreateContext {
-    const CommConfig* config{nullptr};              ///< 运行时总配置（非空）
-    const ShmTransportConfig* shm_config{nullptr};  ///< 当 kind == kShm 时传入的共享内存配置
-    TransportMode mode{TransportMode::kGeneral};    ///< 期望的传输工作模式
-    axon::io::EventLoop* loop{nullptr};             ///< 托管事件循环（可为空，为空时回退内联派发）
+    const CommConfig* config{nullptr};                      ///< 运行时总配置（非空）
+    const IceoryxTransportConfig* iceoryx_config{nullptr};  ///< 当 kind == kIceoryx 时传入的配置
+    TransportMode mode{TransportMode::kGeneral};            ///< 期望的传输工作模式
+    axon::io::EventLoop* loop{nullptr};   ///< 托管事件循环（可为空，为空时回退内联派发）
     axon::io::ThreadPool* pool{nullptr};  ///< 托管线程池（可为空；若直接外部管理，销毁前须先停
                                           ///< Transport 或调用 Stop(true) 排空）
 };
@@ -503,7 +512,8 @@ public:
                                                            TransportCreator creator) noexcept;
 
     /**
-     * @brief 按类型创建传输后端实例（内置 `kInProc` 与 `kShm` 开箱即用）。
+     * @brief 按类型创建传输后端实例（内置 `kInProc`，启用 `AXON_WITH_ICEORYX` 时自动注册
+     * `kIceoryx`）。
      *
      * @param kind 目标传输后端类型。
      * @param ctx 创建上下文。
@@ -531,12 +541,13 @@ public:
     const TransportCreateContext& ctx) noexcept;
 
 /**
- * @brief 直接创建内置跨进程共享内存零拷贝传输后端 `ShmTransport` 实例。
+ * @brief 创建 Eclipse iceoryx 车规级跨进程零拷贝传输后端 `IceoryxTransport` 实例。
  *
- * @param ctx 创建上下文（传入 `ShmTransportConfig`、`EventLoop` 与 `ThreadPool` 指针）。
- * @return 成功返回 `std::unique_ptr<ITransport>`。
+ * @param ctx 创建上下文（传入 `IceoryxTransportConfig`、`EventLoop` 与 `ThreadPool` 指针）。
+ * @return 成功返回 `std::unique_ptr<ITransport>`；未启用 `AXON_WITH_ICEORYX` 编译时返回
+ *         `kUnavailable`，配置或模式非法返回 `kInvalidArgument`，内存不足返回 `kInternalError`。
  */
-[[nodiscard]] axon::core::Result<std::unique_ptr<ITransport>> CreateShmTransport(
+[[nodiscard]] axon::core::Result<std::unique_ptr<ITransport>> CreateIceoryxTransport(
     const TransportCreateContext& ctx) noexcept;
 
 }  // namespace axon::comm

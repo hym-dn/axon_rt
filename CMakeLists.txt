@@ -27,6 +27,12 @@ option(AXON_BUILD_TESTS       "Build unit and integration tests" ON)
 option(AXON_BUILD_EXAMPLES    "Build example applications" ON)
 option(AXON_BUILD_RUNTIME     "Build runtime daemon executables" OFF)
 option(AXON_BUILD_DOCS        "Enable strict Doxygen API documentation target" OFF)
+if(WIN32)
+    set(_AXON_DEFAULT_ICEORYX OFF)
+else()
+    set(_AXON_DEFAULT_ICEORYX ON)
+endif()
+option(AXON_WITH_ICEORYX      "Enable Eclipse iceoryx zero-copy transport backend" ${_AXON_DEFAULT_ICEORYX})
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(AxonModule)
@@ -46,6 +52,12 @@ add_subdirectory(modules/soa)
 # 后续按阶段启用：
 # add_subdirectory(modules/platform)
 # add_subdirectory(modules/hal)
+
+if(AXON_WITH_ICEORYX)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/configs/roudi_config.toml"
+        DESTINATION share/axon_rt/configs
+    )
+endif()
 
 if(AXON_BUILD_TESTS)
     enable_testing()

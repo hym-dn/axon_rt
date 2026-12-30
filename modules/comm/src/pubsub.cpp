@@ -80,7 +80,7 @@ axon::core::Result<void> Publisher::Publish(axon::core::ConstByteSpan payload) n
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
-        auto loan_res = transport->LoanSendBuffer(kE2EHeaderBytes + payload.Size());
+        auto loan_res = transport->LoanSendBuffer(topic_, kE2EHeaderBytes + payload.Size());
         if (!loan_res.HasValue()) {
             return axon::core::Result<void>::Err(loan_res.Error());
         }
@@ -136,13 +136,13 @@ axon::core::Result<LoanedBuffer> Publisher::Loan(std::size_t payload_size) noexc
             MakeCommError(axon::core::StatusCode::kUnavailable));
     }
     if (!qos_.e2e.enabled) {
-        return transport->LoanSendBuffer(payload_size);
+        return transport->LoanSendBuffer(topic_, payload_size);
     }
     if (payload_size > (kMaxFramePayloadSize - kE2EHeaderBytes)) {
         return axon::core::Result<LoanedBuffer>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
-    auto loan_res = transport->LoanSendBuffer(kE2EHeaderBytes + payload_size);
+    auto loan_res = transport->LoanSendBuffer(topic_, kE2EHeaderBytes + payload_size);
     if (!loan_res.HasValue()) {
         return loan_res;
     }
@@ -265,7 +265,9 @@ void Subscriber::Stop() noexcept {
     if (tok != kInvalidToken) {
         state_.store(EndpointState::kStopping, std::memory_order_release);
         if (auto transport = transport_.lock()) {
-            (void)transport->Unsubscribe(tok);
+            if (!transport->Unsubscribe(tok).HasValue()) {
+                // 停机或重复退订时忽略
+            }
         }
     }
     state_.store(EndpointState::kStopped, std::memory_order_release);

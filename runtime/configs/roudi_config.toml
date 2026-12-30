@@ -1,0 +1,42 @@
+# AxonRT Eclipse iceoryx RouDi 目标板共享内存池配置模板（Linux / QNX）
+#
+# 使用方式：
+#   iox-roudi -c runtime/configs/roudi_config.toml
+#
+# 规划说明：
+#   1. 权限与 FFI 隔离说明：
+#      - 本默认模板省略 reader/writer 字段（默认使用当前用户组），便于本地开发与 CI 直接运行；
+#      - 量产实车部署时，按安全域拆分多个 [[segment]] 并显式配置不同 POSIX 用户组以启用硬件
+#        MMU PROT_READ 只读 FFI 隔离，例如：
+#          [[segment]]
+#          reader = "axon_sub"
+#          writer = "axon_pub"
+#   2. 单帧载荷上限说明：
+#      - 本模板最高档位为 4 MiB（4194304 B，扣除 40 B FrameHeader 后可承载最大 ~4 MiB 载荷）；
+#      - 若业务需发送 4 MiB ~ 16 MiB（kMaxFramePayloadSize）超大帧，请在实车配置中追加 16 MiB 档。
+#   3. 总内存估算（以下 4 档约 112 MiB，另为 Management Segment 与系统余量预留 >= 40 MiB）：
+#      - Tier 0 (小控/心跳/RPC):  2048 B × 4096  ≈   8.0 MiB
+#      - Tier 1 (常规结构体):      8192 B × 2048  ≈  16.0 MiB
+#      - Tier 2 (中大载荷/点云): 262144 B ×  128  ≈  32.0 MiB
+#      - Tier 3 (超大帧/图像):  4194304 B ×   16  ≈  64.0 MiB
+
+[general]
+version = 1
+
+[[segment]]
+
+[[segment.mempool]]
+size = 2048
+count = 4096
+
+[[segment.mempool]]
+size = 8192
+count = 2048
+
+[[segment.mempool]]
+size = 262144
+count = 128
+
+[[segment.mempool]]
+size = 4194304
+count = 16

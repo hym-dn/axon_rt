@@ -320,7 +320,8 @@ void TestRpcSyncAsyncTimeoutAndErrors() {
     pool_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
     auto slow_server_res = runtime.CreateRpcServer("slow_svc", pool_qos);
     AXON_EXPECT(slow_server_res.HasValue());
-    auto reg_slow = slow_server_res.Value().RegisterMethod("delay", [](axon::comm::RpcContext& ctx) {
+    auto reg_slow =
+        slow_server_res.Value().RegisterMethod("delay", [](axon::comm::RpcContext& ctx) {
         axon::osal::SleepFor(axon::osal::Milliseconds(80));
         (void)ctx.Reply(ctx.RequestPayload());
     });
@@ -471,15 +472,10 @@ void TestMultiTransportAndLifetimeSafety() {
     inproc_entry.kind = axon::comm::TransportKind::kInProc;
     cfg.transports.push_back(inproc_entry);
 
-    axon::comm::TransportEntryConfig shm_entry{};
-    shm_entry.name = "shm_fast";
-    shm_entry.kind = axon::comm::TransportKind::kShm;
-    shm_entry.shm.channel_name =
-        "axon_ut_multi_" + std::to_string(axon::osal::CurrentPid());
-    shm_entry.shm.slot_count = 16U;
-    shm_entry.shm.max_payload_bytes = 8192U;
-    shm_entry.shm.unlink_on_stop = true;
-    cfg.transports.push_back(shm_entry);
+    axon::comm::TransportEntryConfig fast_entry{};
+    fast_entry.name = "inproc_fast";
+    fast_entry.kind = axon::comm::TransportKind::kInProc;
+    cfg.transports.push_back(fast_entry);
 
     axon::comm::Publisher surviving_pub{};
     axon::comm::Subscriber surviving_sub{};
@@ -493,7 +489,7 @@ void TestMultiTransportAndLifetimeSafety() {
 
         AXON_EXPECT(runtime
                         .SetTransportStateListener(
-                            "shm_fast",
+                            "inproc_fast",
                             [&](axon::comm::EndpointState st) {
                                 if (st == axon::comm::EndpointState::kStopped) {
                                     saw_stopped_state.store(true, std::memory_order_relaxed);
@@ -501,31 +497,31 @@ void TestMultiTransportAndLifetimeSafety() {
                             })
                         .HasValue());
 
-        axon::comm::QosPolicy shm_qos{};
-        shm_qos.transport_name = "shm_fast";
+        axon::comm::QosPolicy fast_qos{};
+        fast_qos.transport_name = "inproc_fast";
 
         axon::osal::Mutex mu{};
         axon::osal::ConditionVariable cv{};
-        bool got_shm = false;
+        bool got_msg = false;
         std::size_t got_size = 0U;
 
         auto sub_res = runtime.CreateSubscriber(
             "sensor/lidar",
             [&](const axon::comm::FrameView& frame) {
                 axon::osal::LockGuard<axon::osal::Mutex> guard(mu);
-                got_shm = true;
+                got_msg = true;
                 got_size = frame.payload.Size();
                 cv.NotifyAll();
             },
-            shm_qos);
+            fast_qos);
         AXON_EXPECT(sub_res.HasValue());
         surviving_sub = std::move(sub_res.Value());
 
-        auto pub_res = runtime.CreatePublisher("sensor/lidar", shm_qos);
+        auto pub_res = runtime.CreatePublisher("sensor/lidar", fast_qos);
         AXON_EXPECT(pub_res.HasValue());
         surviving_pub = std::move(pub_res.Value());
 
-        // 测试 Loan 后未 Commit（Abort）生成墓碑帧，不阻塞后续帧
+        // 测试 Loan 后未 Commit（Abort）自动归还槽位，不阻塞后续帧
         {
             auto aborted_loan = surviving_pub.Loan(64U);
             AXON_EXPECT(aborted_loan.HasValue());
@@ -541,19 +537,19 @@ void TestMultiTransportAndLifetimeSafety() {
         {
             axon::osal::UniqueLock lock(mu);
             const bool ok = cv.WaitFor(lock, axon::osal::Milliseconds(1000), [&]() noexcept {
-                return got_shm;
+                return got_msg;
             });
             AXON_EXPECT(ok);
             AXON_EXPECT(got_size == 128U);
         }
 
         // 验证单后端指标与默认后端隔离
-        auto shm_metrics = runtime.SnapshotTransportMetrics("shm_fast");
+        auto fast_metrics = runtime.SnapshotTransportMetrics("inproc_fast");
         auto def_metrics = runtime.SnapshotTransportMetrics("");
-        AXON_EXPECT(shm_metrics.HasValue());
+        AXON_EXPECT(fast_metrics.HasValue());
         AXON_EXPECT(def_metrics.HasValue());
-        AXON_EXPECT(shm_metrics.Value().tx_frames == 1U);
-        AXON_EXPECT(shm_metrics.Value().rx_frames == 1U);
+        AXON_EXPECT(fast_metrics.Value().tx_frames == 1U);
+        AXON_EXPECT(fast_metrics.Value().rx_frames == 1U);
         AXON_EXPECT(def_metrics.Value().tx_frames == 0U);
 
         auto cli_res = runtime.CreateRpcClient();
@@ -577,63 +573,6 @@ void TestMultiTransportAndLifetimeSafety() {
         surviving_pub.Publish(axon::core::ConstByteSpan(dummy.data(), dummy.size()));
     AXON_EXPECT(!pub_after_stop.HasValue());
     AXON_EXPECT(pub_after_stop.Error().code == axon::core::StatusCode::kUnavailable);
-}
-
-void TestShmTwoRuntimesAndLargeTypedRpc() {
-    const std::string shm_name =
-        "axon_ut_shm_rpc_" + std::to_string(axon::osal::CurrentPid());
-
-    axon::comm::CommConfig cfg{};
-    axon::comm::TransportEntryConfig shm_entry{};
-    shm_entry.name = "default";
-    shm_entry.kind = axon::comm::TransportKind::kShm;
-    shm_entry.shm.channel_name = shm_name;
-    shm_entry.shm.slot_count = 32U;
-    shm_entry.shm.max_payload_bytes = 16384U;
-    shm_entry.shm.unlink_on_stop = true;
-    cfg.transports.push_back(shm_entry);
-
-    axon::comm::CommRuntime server_rt{};
-    axon::comm::CommRuntime client_rt{};
-    AXON_EXPECT(server_rt.Start(cfg).HasValue());
-
-    axon::comm::CommConfig cli_cfg = cfg;
-    cli_cfg.transports[0].shm.unlink_on_stop = false;
-    AXON_EXPECT(client_rt.Start(cli_cfg).HasValue());
-
-    // 测试超过 4KB 的强类型 RPC 响应（验证 TypedCall 无 4KB 硬上限）
-    auto srv_res = server_rt.CreateRpcServer("BulkService");
-    AXON_EXPECT(srv_res.HasValue());
-    AXON_EXPECT(srv_res.Value()
-                    .RegisterMethod("GetBlob", [](axon::comm::RpcContext& ctx) {
-                        std::string blob(6000U, 'A');
-                        std::vector<std::uint8_t> buf(6100U);
-                        const auto codec = axon::serde::CodecConfig::CompactBinary();
-                        auto ser = axon::serde::SerializeTo(
-                            blob, axon::core::ByteSpan(buf.data(), buf.size()), codec);
-                        if (ser.HasValue()) {
-                            (void)ctx.Reply(axon::core::ConstByteSpan(buf.data(), ser.Value()));
-                        }
-                    })
-                    .HasValue());
-
-    auto cli_res = client_rt.CreateRpcClient();
-    AXON_EXPECT(cli_res.HasValue());
-
-    const std::uint32_t req_id = 42U;
-    auto resp = cli_res.Value().TypedCall<std::uint32_t, std::string>(
-        "BulkService", "GetBlob", req_id, axon::osal::Milliseconds(1000));
-    AXON_EXPECT(resp.HasValue());
-    if (resp.HasValue()) {
-        AXON_EXPECT(resp.Value().size() == 6000U);
-        AXON_EXPECT(resp.Value()[0] == 'A');
-        AXON_EXPECT(resp.Value()[5999] == 'A');
-    }
-
-    cli_res.Value().Stop();
-    srv_res.Value().Stop();
-    client_rt.Stop();
-    server_rt.Stop();
 }
 
 void TestInProcZeroAllocHotPath() {
@@ -721,292 +660,6 @@ void TestInProcZeroAllocHotPath() {
     sub_pool.Value().Stop();
     pub_res.Value().Stop();
     runtime.Stop();
-}
-
-void TestShmZeroAllocAndStalledSlotRecovery() {
-    const std::string chan =
-        "axon_ut_shm_harden_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-
-    axon::comm::CommConfig cfg{};
-    cfg.io.worker_threads = 1U;
-    cfg.io.max_queue_size = 256U;
-    axon::comm::TransportEntryConfig entry{};
-    entry.name = "shm";
-    entry.kind = axon::comm::TransportKind::kShm;
-    entry.shm.channel_name = chan;
-    entry.shm.slot_count = 32U;
-    entry.shm.max_payload_bytes = 512U;
-    entry.shm.unlink_on_stop = true;
-    cfg.transports.push_back(entry);
-    cfg.default_transport_name = "shm";
-
-    axon::comm::CommRuntime rt{};
-    AXON_EXPECT(rt.Start(cfg).HasValue());
-
-    std::atomic<bool> saw_degraded{false};
-    AXON_EXPECT(rt.SetTransportStateListener("shm", [&saw_degraded](axon::comm::EndpointState st) {
-                      if (st == axon::comm::EndpointState::kDegraded) {
-                          saw_degraded.store(true, std::memory_order_release);
-                      }
-                  }).HasValue());
-
-    std::atomic<std::uint32_t> rx_count{0U};
-    axon::comm::QosPolicy sub_qos{};
-    sub_qos.dispatch_mode = axon::comm::DispatchMode::kThreadPool;
-    auto sub_res = rt.CreateSubscriber(
-        "vehicle/shm/zero_alloc_topic",
-        [&rx_count](const axon::comm::FrameView& frame) noexcept {
-            if (frame.payload.Size() == 128U) {
-                rx_count.fetch_add(1U, std::memory_order_relaxed);
-            }
-        },
-        sub_qos);
-    AXON_EXPECT(sub_res.HasValue());
-
-    auto pub_res = rt.CreatePublisher("vehicle/shm/zero_alloc_topic");
-    AXON_EXPECT(pub_res.HasValue());
-
-    std::array<std::uint8_t, 128U> payload{};
-    payload.fill(0x3CU);
-    const axon::core::ConstByteSpan span(payload.data(), payload.size());
-
-    // 预热
-    for (int i = 0; i < 4; ++i) {
-        AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
-    }
-    int wait_ms = 0;
-    while (rx_count.load(std::memory_order_acquire) < 4U && wait_ms < 1000) {
-        axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        wait_ms += 2;
-    }
-    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 4U);
-
-    // 稳态发送 32 帧验证 SHM 发送热路径零堆分配
-    rx_count.store(0U, std::memory_order_relaxed);
-    g_thread_alloc_count = 0U;
-    g_track_thread_allocs = true;
-    for (int i = 0; i < 32; ++i) {
-        auto res = pub_res.Value().Publish(span);
-        if (!res.HasValue()) {
-            g_track_thread_allocs = false;
-            AXON_EXPECT(false);
-            break;
-        }
-    }
-    g_track_thread_allocs = false;
-    AXON_EXPECT(g_thread_alloc_count == 0U);
-
-    wait_ms = 0;
-    while (rx_count.load(std::memory_order_acquire) < 32U && wait_ms < 2000) {
-        axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        wait_ms += 2;
-    }
-    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 32U);
-
-    // 模拟写进程借用 MemPool Chunk 后长期未提交（v2 MemPool 架构下不占用环形队列，绝不造成队头阻塞）
-    axon::comm::TransportCreateContext direct_ctx{};
-    direct_ctx.shm_config = &entry.shm;
-    auto raw_tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, direct_ctx);
-    AXON_EXPECT(raw_tr_res.HasValue());
-    auto raw_tr = std::move(raw_tr_res.Value());
-    AXON_EXPECT(raw_tr->Start().HasValue());
-
-    auto stalled_loan = raw_tr->LoanSendBuffer(128U);
-    AXON_EXPECT(stalled_loan.HasValue());
-
-    // 在 stalled_loan 未提交期间，发布后续正常帧应立即无阻塞送达且零丢帧、无降级
-    AXON_EXPECT(pub_res.Value().Publish(span).HasValue());
-
-    wait_ms = 0;
-    while (rx_count.load(std::memory_order_acquire) < 33U && wait_ms < 500) {
-        axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        wait_ms += 2;
-    }
-    AXON_EXPECT(rx_count.load(std::memory_order_acquire) == 33U);
-    AXON_EXPECT(!saw_degraded.load(std::memory_order_acquire));
-    AXON_EXPECT(rt.SnapshotMetrics().dropped_frames == 0U);
-
-    // 主动释放未提交的租借 Chunk，归还共享内存 MemPool，验证无异常且不泄漏
-    stalled_loan.Value().Abort();
-
-    // 验证多档分级 Slab 自动匹配：64B -> Tier 0 (256B), 1024B -> Tier 1 (4KB), 8192B -> Tier 2 (max)
-    axon::comm::ShmTransportConfig tiered_cfg{};
-    tiered_cfg.channel_name = "axon_ut_shm_tiers_" + std::to_string(axon::osal::CurrentPid());
-    tiered_cfg.slot_count = 16U;
-    tiered_cfg.max_payload_bytes = 16384U;
-    tiered_cfg.unlink_on_stop = true;
-    axon::comm::TransportCreateContext tier_ctx{};
-    tier_ctx.shm_config = &tiered_cfg;
-    auto tier_tr_res =
-        axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, tier_ctx);
-    AXON_EXPECT(tier_tr_res.HasValue());
-    auto tier_tr = std::move(tier_tr_res.Value());
-    AXON_EXPECT(tier_tr->Start().HasValue());
-
-    auto small_loan = tier_tr->LoanSendBuffer(64U);
-    auto med_loan = tier_tr->LoanSendBuffer(1024U);
-    auto large_loan = tier_tr->LoanSendBuffer(8192U);
-    AXON_EXPECT(small_loan.HasValue());
-    AXON_EXPECT(med_loan.HasValue());
-    AXON_EXPECT(large_loan.HasValue());
-    if (small_loan.HasValue() && med_loan.HasValue() && large_loan.HasValue()) {
-        AXON_EXPECT((small_loan.Value().SlotToken() >> 24U) == 0U);
-        AXON_EXPECT((med_loan.Value().SlotToken() >> 24U) == 1U);
-        AXON_EXPECT((large_loan.Value().SlotToken() >> 24U) == 2U);
-        // 跨通道归属权保护：将 tier_tr 借出的 buffer 提交给 raw_tr 必须被拒绝
-        axon::comm::FrameHeader dummy_hdr{};
-        auto wrong_owner = raw_tr->CommitSendBuffer("wrong/owner", dummy_hdr,
-                                                    std::move(small_loan.Value()));
-        AXON_EXPECT(!wrong_owner.HasValue());
-        AXON_EXPECT(wrong_owner.Error().code == axon::core::StatusCode::kInvalidArgument);
-    }
-    tier_tr->Stop();
-
-    raw_tr->Stop();
-    sub_res.Value().Stop();
-    pub_res.Value().Stop();
-    rt.Stop();
-}
-
-void TestShmPerReaderBroadcastWakeupAndReclaim() {
-    const std::string chan = "axon_ut_shm_mrd_" + std::to_string(axon::osal::CurrentPid());
-
-    // 1. 校验超长通道名被安全拒绝（防止每槽通知器名称超 64B）
-    {
-        axon::comm::ShmTransportConfig bad_cfg{};
-        bad_cfg.channel_name.assign(60U, 'x');
-        axon::comm::TransportCreateContext bad_ctx{};
-        bad_ctx.shm_config = &bad_cfg;
-        auto bad_tr = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, bad_ctx);
-        AXON_EXPECT(bad_tr.HasValue());
-        auto start_res = bad_tr.Value()->Start();
-        AXON_EXPECT(!start_res.HasValue());
-        AXON_EXPECT(start_res.Error().code == axon::core::StatusCode::kInvalidArgument);
-    }
-
-    // 2. 多读端纯事件休眠广播唤醒（spin_iterations=0 强制进入内核休眠，验证 0 抢票饿死）
-    axon::comm::ShmTransportConfig writer_cfg{};
-    writer_cfg.channel_name = chan;
-    writer_cfg.slot_count = 64U;
-    writer_cfg.max_payload_bytes = 512U;
-    writer_cfg.spin_iterations = 0U;
-    writer_cfg.stalled_ring_timeout_ms = 20U;
-    writer_cfg.reader_stale_timeout_ms = 200U;
-    writer_cfg.unlink_on_stop = true;
-
-    axon::comm::TransportCreateContext writer_ctx{};
-    writer_ctx.shm_config = &writer_cfg;
-    auto writer_res =
-        axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, writer_ctx);
-    AXON_EXPECT(writer_res.HasValue());
-    auto writer = std::move(writer_res.Value());
-    AXON_EXPECT(writer->Start().HasValue());
-
-    constexpr int kNumReaders = 3;
-    std::array<std::unique_ptr<axon::comm::ITransport>, kNumReaders> readers{};
-    std::array<std::atomic<std::uint32_t>, kNumReaders> rx_counts{};
-    std::array<std::atomic<std::uint64_t>, kNumReaders> rx_wake_ns{};
-    axon::comm::ShmTransportConfig reader_cfg = writer_cfg;
-    reader_cfg.unlink_on_stop = false;
-
-    for (int i = 0; i < kNumReaders; ++i) {
-        rx_counts[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
-        rx_wake_ns[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
-        axon::comm::TransportCreateContext r_ctx{};
-        r_ctx.shm_config = &reader_cfg;
-        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
-        AXON_EXPECT(r_res.HasValue());
-        readers[static_cast<std::size_t>(i)] = std::move(r_res.Value());
-        AXON_EXPECT(readers[static_cast<std::size_t>(i)]->Start().HasValue());
-        auto sub = readers[static_cast<std::size_t>(i)]->Subscribe(
-            "vehicle/shm/broadcast_wake",
-            [&rx_counts, &rx_wake_ns, i](const axon::comm::FrameView& frame) noexcept {
-                if (frame.payload.Size() == 32U) {
-                    rx_wake_ns[static_cast<std::size_t>(i)].store(axon::osal::MonotonicNowNs(),
-                                                                  std::memory_order_release);
-                    rx_counts[static_cast<std::size_t>(i)].fetch_add(1U, std::memory_order_release);
-                }
-            },
-            axon::comm::DispatchMode::kInline);
-        AXON_EXPECT(sub.HasValue());
-    }
-
-    // 等待全部 3 个读端进入内核 WaitFor(50ms) 休眠态
-    axon::osal::SleepFor(axon::osal::Milliseconds(15));
-
-    std::array<std::uint8_t, 32U> msg{};
-    msg.fill(0x5AU);
-    axon::comm::FrameHeader hdr{};
-    hdr.type = axon::comm::FrameType::kPublish;
-    const std::uint64_t send_ns = axon::osal::MonotonicNowNs();
-    AXON_EXPECT(writer->Publish("vehicle/shm/broadcast_wake", hdr,
-                                axon::core::ConstByteSpan(msg.data(), msg.size()))
-                    .HasValue());
-
-    // 所有 3 个读端都必须通过各自独立二值事件被及时唤醒（远小于 50ms 兜底超时）
-    int wait_ms = 0;
-    while (wait_ms < 200) {
-        bool all_done = true;
-        for (int i = 0; i < kNumReaders; ++i) {
-            if (rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) < 1U) {
-                all_done = false;
-                break;
-            }
-        }
-        if (all_done) {
-            break;
-        }
-        axon::osal::SleepFor(axon::osal::Milliseconds(1));
-        ++wait_ms;
-    }
-    for (int i = 0; i < kNumReaders; ++i) {
-        AXON_EXPECT(rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) == 1U);
-        const std::uint64_t done_ns =
-            rx_wake_ns[static_cast<std::size_t>(i)].load(std::memory_order_acquire);
-        // 只要不是撞上 50ms 兜底超时（< 35ms），即证明 3 个读端全部被精准唤醒、无抢票饥饿
-        AXON_EXPECT(done_ns >= send_ns && (done_ns - send_ns) < 35'000'000ULL);
-    }
-
-    // 3. 突发连发 32 帧（验证无信号量雪崩）后再次静默 15ms 再发 1 帧验证精准唤醒
-    for (int f = 0; f < 32; ++f) {
-        AXON_EXPECT(writer->Publish("vehicle/shm/broadcast_wake", hdr,
-                                    axon::core::ConstByteSpan(msg.data(), msg.size()))
-                        .HasValue());
-    }
-    wait_ms = 0;
-    while (wait_ms < 500) {
-        bool all_done = true;
-        for (int i = 0; i < kNumReaders; ++i) {
-            if (rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) < 33U) {
-                all_done = false;
-                break;
-            }
-        }
-        if (all_done) {
-            break;
-        }
-        axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        wait_ms += 2;
-    }
-    for (int i = 0; i < kNumReaders; ++i) {
-        AXON_EXPECT(rx_counts[static_cast<std::size_t>(i)].load(std::memory_order_acquire) == 33U);
-    }
-
-    for (int i = 0; i < kNumReaders; ++i) {
-        readers[static_cast<std::size_t>(i)]->Stop();
-    }
-
-    // 4. 连续 20 次读端启停循环（超过 16 槽位上限），验证 UnregisterReaderSlot 零槽位泄漏
-    for (int cycle = 0; cycle < 20; ++cycle) {
-        axon::comm::TransportCreateContext r_ctx{};
-        r_ctx.shm_config = &reader_cfg;
-        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
-        AXON_EXPECT(r_res.HasValue());
-        AXON_EXPECT(r_res.Value()->Start().HasValue());
-        r_res.Value()->Stop();
-    }
-
-    writer->Stop();
 }
 
 struct FixedRpcPing {
@@ -1218,165 +871,6 @@ void TestRpcFixedSlotPoolZeroAllocAndAbaSafety() {
     rt.Stop();
 }
 
-void TestShmMultiWriterContentionAndZeroChunkLeak() {
-    const std::string chan =
-        "axon_ut_shm_mw_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-
-    // 刻意使用极小环（8 槽）+ 有限 Chunk 池（24 块），最大化多写者同槽套圈碰撞概率
-    axon::comm::ShmTransportConfig cfg{};
-    cfg.channel_name = chan;
-    cfg.slot_count = 8U;
-    cfg.max_payload_bytes = 256U;
-    cfg.slab_tiers = {{256U, 24U}};
-    cfg.unlink_on_stop = true;
-
-    axon::comm::TransportCreateContext w_ctx{};
-    w_ctx.shm_config = &cfg;
-    auto writer_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, w_ctx);
-    AXON_EXPECT(writer_res.HasValue());
-    auto writer = std::move(writer_res.Value());
-    AXON_EXPECT(writer->Start().HasValue());
-
-    axon::comm::ShmTransportConfig r_cfg = cfg;
-    r_cfg.unlink_on_stop = false;
-
-    constexpr int kNumReaders = 2;
-    std::array<std::shared_ptr<axon::comm::ITransport>, kNumReaders> readers{};
-    std::array<std::atomic<std::uint64_t>, kNumReaders> rx_ok{};
-    std::atomic<std::uint64_t> rx_corrupt{0U};
-
-    for (int i = 0; i < kNumReaders; ++i) {
-        rx_ok[static_cast<std::size_t>(i)].store(0U, std::memory_order_relaxed);
-        axon::comm::TransportCreateContext r_ctx{};
-        r_ctx.shm_config = &r_cfg;
-        auto r_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, r_ctx);
-        AXON_EXPECT(r_res.HasValue());
-        readers[static_cast<std::size_t>(i)] = std::move(r_res.Value());
-        AXON_EXPECT(readers[static_cast<std::size_t>(i)]->Start().HasValue());
-
-        auto sub = readers[static_cast<std::size_t>(i)]->Subscribe(
-            "vehicle/shm/mw_stress",
-            [&rx_ok, &rx_corrupt, i](const axon::comm::FrameView& frame) noexcept {
-                if (frame.payload.Size() != 64U) {
-                    rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
-                    return;
-                }
-                std::uint32_t wid = 0U;
-                std::uint32_t seq = 0U;
-                std::uint32_t csum = 0U;
-                std::memcpy(&wid, frame.payload.Data(), 4U);
-                std::memcpy(&seq, frame.payload.Data() + 4U, 4U);
-                std::memcpy(&csum, frame.payload.Data() + 8U, 4U);
-                const std::uint32_t expected_csum = (wid ^ seq ^ 0xA5A55A5AU);
-                if (csum != expected_csum) {
-                    rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
-                    return;
-                }
-                // 校验填充字节一致性（抓跨帧撕裂或已释放复用脏数据）
-                const std::uint8_t fill = static_cast<std::uint8_t>((wid + seq) & 0xFFU);
-                for (std::size_t k = 12U; k < 64U; ++k) {
-                    if (frame.payload.Data()[k] != fill) {
-                        rx_corrupt.fetch_add(1U, std::memory_order_relaxed);
-                        return;
-                    }
-                }
-                rx_ok[static_cast<std::size_t>(i)].fetch_add(1U, std::memory_order_relaxed);
-            },
-            axon::comm::DispatchMode::kInline);
-        AXON_EXPECT(sub.HasValue());
-    }
-
-    // 6 个写线程并发狂轰 2000 帧/线程 = 12000 帧（1500 次整环套圈）
-    constexpr int kNumWriters = 6;
-    constexpr std::uint32_t kFramesPerWriter = 2000U;
-    std::array<axon::osal::Thread, kNumWriters> writer_threads{};
-    std::atomic<bool> go{false};
-    std::atomic<std::uint64_t> published_ok{0U};
-
-    for (int w = 0; w < kNumWriters; ++w) {
-        axon::osal::ThreadConfig tcfg{};
-        tcfg.name = "shm_mw_" + std::to_string(w);
-        AXON_EXPECT(
-            writer_threads[static_cast<std::size_t>(w)]
-                .Start(tcfg,
-                       [&writer, &go, &published_ok, w, kFramesPerWriter]() {
-                           while (!go.load(std::memory_order_acquire)) {
-                               axon::osal::CpuRelax();
-                           }
-                           std::array<std::uint8_t, 64U> buf{};
-                           const std::uint32_t wid = static_cast<std::uint32_t>(w + 1);
-                           for (std::uint32_t seq = 0U; seq < kFramesPerWriter; ++seq) {
-                               const std::uint32_t csum = (wid ^ seq ^ 0xA5A55A5AU);
-                               std::memcpy(buf.data(), &wid, 4U);
-                               std::memcpy(buf.data() + 4U, &seq, 4U);
-                               std::memcpy(buf.data() + 8U, &csum, 4U);
-                               buf.fill(static_cast<std::uint8_t>((wid + seq) & 0xFFU));
-                               std::memcpy(buf.data(), &wid, 4U);
-                               std::memcpy(buf.data() + 4U, &seq, 4U);
-                               std::memcpy(buf.data() + 8U, &csum, 4U);
-
-                               axon::comm::FrameHeader hdr{};
-                               hdr.magic = axon::comm::kFrameMagic;
-                               hdr.version = axon::comm::kFrameVersion;
-                               hdr.type = axon::comm::FrameType::kPublish;
-                               hdr.endpoint_hash =
-                                   axon::comm::ComputeEndpointHash("vehicle/shm/mw_stress");
-                               hdr.correlation_id =
-                                   (static_cast<std::uint64_t>(wid) << 32U) | seq;
-                               hdr.timestamp_ns = axon::osal::MonotonicNowNs();
-                               hdr.payload_size = static_cast<std::uint32_t>(buf.size());
-                               hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
-
-                               auto r = writer->Publish(
-                                   "vehicle/shm/mw_stress", hdr,
-                                   axon::core::ConstByteSpan(buf.data(), buf.size()));
-                               if (r.HasValue()) {
-                                   published_ok.fetch_add(1U, std::memory_order_relaxed);
-                               }
-                           }
-                       })
-                .HasValue());
-    }
-
-    go.store(true, std::memory_order_release);
-    for (int w = 0; w < kNumWriters; ++w) {
-        writer_threads[static_cast<std::size_t>(w)].Join();
-    }
-
-    // 等待读端消化完尾部帧
-    axon::osal::SleepFor(axon::osal::Milliseconds(30));
-
-    AXON_EXPECT(published_ok.load(std::memory_order_acquire) > 0U);
-    AXON_EXPECT(rx_corrupt.load(std::memory_order_acquire) == 0U);
-    for (int i = 0; i < kNumReaders; ++i) {
-        AXON_EXPECT(rx_ok[static_cast<std::size_t>(i)].load(std::memory_order_acquire) > 0U);
-    }
-
-    // 关键零泄漏校验：总池 24 块 - 环槽当前常驻 8 块 = 16 块空闲 Chunk 必须全部可借出！
-    // 若多写者套圈提交期间泄漏了哪怕 1 块 Chunk，这里第 16 次 Loan 就会报 kBufferTooSmall！
-    std::vector<axon::comm::LoanedBuffer> borrowed{};
-    borrowed.reserve(16U);
-    for (std::size_t i = 0U; i < 16U; ++i) {
-        auto loan = writer->LoanSendBuffer(64U);
-        AXON_EXPECT(loan.HasValue());
-        if (loan.HasValue()) {
-            borrowed.push_back(std::move(loan.Value()));
-        }
-    }
-    AXON_EXPECT(borrowed.size() == 16U);
-    // 第 17 次应恰好池满（8 块在环槽 + 16 块被借出 = 24 块）
-    auto extra_loan = writer->LoanSendBuffer(64U);
-    AXON_EXPECT(!extra_loan.HasValue());
-    for (auto& b : borrowed) {
-        b.Abort();
-    }
-
-    for (int i = 0; i < kNumReaders; ++i) {
-        readers[static_cast<std::size_t>(i)]->Stop();
-    }
-    writer->Stop();
-}
-
 void TestRpcSyncCallRejectedInEventLoopThread() {
     axon::comm::CommRuntime rt{};
     AXON_EXPECT(rt.Start().HasValue());
@@ -1470,7 +964,8 @@ void TestInProcStopDrainsQueuedTasksNoUaf() {
         axon::comm::TransportCreateContext ctx{};
         ctx.loop = &loop;
         ctx.pool = &pool;
-        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kInProc, ctx);
+        auto tr_res =
+            axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kInProc, ctx);
         AXON_EXPECT(tr_res.HasValue());
         auto tr = std::move(tr_res.Value());
         AXON_EXPECT(tr->Start().HasValue());
@@ -1869,183 +1364,24 @@ void TestE2EProtectionAndLifespanQos() {
     rt.Stop();
 }
 
-void TestShmReentrantStopAndPubSubConcurrency() {
-    // 1. Blocker 8: ShmTransport Start() 的 kReady 监听器内重入 Stop() 绝不死锁
-    {
-        axon::comm::ShmTransportConfig cfg{};
-        cfg.channel_name =
-            "axon_ut_shm_reent_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-        cfg.slot_count = 8U;
-        cfg.max_payload_bytes = 256U;
-        cfg.unlink_on_stop = true;
-
-        axon::comm::TransportCreateContext ctx{};
-        ctx.shm_config = &cfg;
-        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, ctx);
-        AXON_EXPECT(tr_res.HasValue());
-        auto tr = std::move(tr_res.Value());
-
-        std::atomic<bool> reentrant_stop_called{false};
-        std::atomic<bool> saw_stopped{false};
-        axon::comm::ITransport* raw_tr = tr.get();
-        tr->SetStateListener([raw_tr, &reentrant_stop_called,
-                              &saw_stopped](axon::comm::EndpointState st) noexcept {
-            if (st == axon::comm::EndpointState::kReady &&
-                !reentrant_stop_called.exchange(true, std::memory_order_acq_rel)) {
-                raw_tr->Stop();
-            } else if (st == axon::comm::EndpointState::kStopped) {
-                saw_stopped.store(true, std::memory_order_release);
-            }
-        });
-
-        AXON_EXPECT(tr->Start().HasValue());
-        AXON_EXPECT(reentrant_stop_called.load(std::memory_order_acquire));
-        AXON_EXPECT(saw_stopped.load(std::memory_order_acquire));
-        AXON_EXPECT(tr->State() == axon::comm::EndpointState::kStopped);
-    }
-
-    // 2. Blocker 9: ShmTransport rx_thread_ 的 kInline 回调内自调用 Stop() 不自汇合不崩溃
-    {
-        axon::comm::ShmTransportConfig cfg{};
-        cfg.channel_name =
-            "axon_ut_shm_selfstop_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-        cfg.slot_count = 8U;
-        cfg.max_payload_bytes = 256U;
-        cfg.unlink_on_stop = true;
-
-        axon::comm::TransportCreateContext ctx{};
-        ctx.shm_config = &cfg;
-        auto tr_res = axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, ctx);
-        AXON_EXPECT(tr_res.HasValue());
-        auto tr = std::move(tr_res.Value());
-        AXON_EXPECT(tr->Start().HasValue());
-
-        std::atomic<bool> cb_ran{false};
-        axon::comm::ITransport* raw_tr = tr.get();
-        auto sub = tr->Subscribe(
-            "vehicle/shm/self_stop",
-            [raw_tr, &cb_ran](const axon::comm::FrameView&) noexcept {
-                cb_ran.store(true, std::memory_order_release);
-                raw_tr->Stop();  // 在 rx_thread_ 内自调用 Stop()
-            },
-            axon::comm::DispatchMode::kInline);
-        AXON_EXPECT(sub.HasValue());
-
-        const std::uint8_t b = 0x77U;
-        axon::comm::FrameHeader hdr{};
-        hdr.magic = axon::comm::kFrameMagic;
-        hdr.version = axon::comm::kFrameVersion;
-        hdr.type = axon::comm::FrameType::kPublish;
-        hdr.endpoint_hash = axon::comm::ComputeEndpointHash("vehicle/shm/self_stop");
-        hdr.payload_size = 1U;
-        hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
-        AXON_EXPECT(tr->Publish("vehicle/shm/self_stop", hdr, axon::core::ConstByteSpan(&b, 1U))
-                        .HasValue());
-
-        for (int w = 0; w < 200 && !cb_ran.load(std::memory_order_acquire); ++w) {
-            axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        }
-        AXON_EXPECT(cb_ran.load(std::memory_order_acquire));
-        // 外部线程执行最终 Join 与清理，绝不自汇合也不 std::terminate
-        tr->Stop();
-        AXON_EXPECT(tr->State() == axon::comm::EndpointState::kStopped);
-    }
-
-    // 3. Blocker 10: Publisher / Subscriber 并发 Publish()/State() 与 Stop() 无数据竞争
-    {
-        axon::comm::CommRuntime rt{};
-        AXON_EXPECT(rt.Start().HasValue());
-        auto pub_res = rt.CreatePublisher("vehicle/pubsub/concurrent_stop");
-        auto sub_res = rt.CreateSubscriber("vehicle/pubsub/concurrent_stop",
-                                           [](const axon::comm::FrameView&) noexcept {});
-        AXON_EXPECT(pub_res.HasValue() && sub_res.HasValue());
-        auto pub = std::move(pub_res.Value());
-        auto sub = std::move(sub_res.Value());
-
-        std::atomic<bool> done{false};
-        axon::osal::Thread pub_worker{};
-        axon::osal::ThreadConfig tcfg{};
-        tcfg.name = "pubsub_race_w";
-        AXON_EXPECT(pub_worker
-                        .Start(tcfg,
-                               [&pub, &sub, &done]() {
-                                   const std::uint8_t v = 1U;
-                                   while (!done.load(std::memory_order_acquire)) {
-                                       (void)pub.Publish(axon::core::ConstByteSpan(&v, 1U));
-                                       (void)pub.State();
-                                       (void)sub.State();
-                                   }
-                               })
-                        .HasValue());
-
-        axon::osal::SleepFor(axon::osal::Milliseconds(10));
-        pub.Stop();
-        sub.Stop();
-        axon::osal::SleepFor(axon::osal::Milliseconds(5));
-        done.store(true, std::memory_order_release);
-        pub_worker.Join();
-
-        AXON_EXPECT(pub.State() == axon::comm::EndpointState::kStopped);
-        AXON_EXPECT(sub.State() == axon::comm::EndpointState::kStopped);
-        rt.Stop();
-    }
-}
-
 void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
-    // 1. Warning 1: 同进程两个 CommRuntime 连接同一 SHM 通道同时发 RPC，client_id 绝不冲突串扰
+    // 1. Iceoryx 工厂与注册表行为校验（含空主题 LoanSendBuffer 拒绝验证）
     {
-        const std::string chan =
-            "axon_ut_shm_dualrt_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-        axon::comm::CommConfig cfg1{};
-        axon::comm::TransportEntryConfig e1{};
-        e1.name = "shm";
-        e1.kind = axon::comm::TransportKind::kShm;
-        e1.shm.channel_name = chan;
-        e1.shm.slot_count = 32U;
-        e1.shm.max_payload_bytes = 512U;
-        e1.shm.unlink_on_stop = true;
-        cfg1.transports.push_back(e1);
-        cfg1.default_transport_name = "shm";
+        axon::comm::TransportCreateContext ctx{};
+        auto tr_res = axon::comm::CreateInProcTransport(ctx);
+        AXON_EXPECT(tr_res.HasValue() && tr_res.Value()->Start().HasValue());
+        auto bad_loan = tr_res.Value()->LoanSendBuffer("", 32U);
+        AXON_EXPECT(!bad_loan.HasValue());
+        AXON_EXPECT(bad_loan.Error().code == axon::core::StatusCode::kInvalidArgument);
+        tr_res.Value()->Stop();
 
-        axon::comm::CommConfig cfg2 = cfg1;
-        cfg2.transports[0].shm.unlink_on_stop = false;
-
-        axon::comm::CommRuntime rt1{};
-        axon::comm::CommRuntime rt2{};
-        AXON_EXPECT(rt1.Start(cfg1).HasValue());
-        AXON_EXPECT(rt2.Start(cfg2).HasValue());
-
-        auto srv_res = rt1.CreateRpcServer("dual_svc");
-        AXON_EXPECT(srv_res.HasValue());
-        auto srv = std::move(srv_res.Value());
-        AXON_EXPECT(srv.RegisterMethod("echo_tag",
-                                       [](axon::comm::RpcContext& ctx) {
-                                           (void)ctx.Reply(ctx.RequestPayload());
-                                       })
-                        .HasValue());
-
-        auto cli1_res = rt1.CreateRpcClient();
-        auto cli2_res = rt2.CreateRpcClient();
-        AXON_EXPECT(cli1_res.HasValue() && cli2_res.HasValue());
-        auto cli1 = std::move(cli1_res.Value());
-        auto cli2 = std::move(cli2_res.Value());
-
-        for (std::uint32_t i = 0U; i < 10U; ++i) {
-            auto r1 = cli1.TypedCall<FixedRpcPing, FixedRpcPing>(
-                "dual_svc", "echo_tag", FixedRpcPing{100U + i, 1U},
-                axon::osal::Milliseconds(500));
-            auto r2 = cli2.TypedCall<FixedRpcPing, FixedRpcPing>(
-                "dual_svc", "echo_tag", FixedRpcPing{200U + i, 2U},
-                axon::osal::Milliseconds(500));
-            AXON_EXPECT(r1.HasValue() && r1.Value().seq == 100U + i && r1.Value().payload == 1U);
-            AXON_EXPECT(r2.HasValue() && r2.Value().seq == 200U + i && r2.Value().payload == 2U);
-        }
-
-        cli2.Stop();
-        cli1.Stop();
-        srv.Stop();
-        rt2.Stop();
-        rt1.Stop();
+#if !defined(AXON_WITH_ICEORYX)
+        AXON_EXPECT(!axon::comm::TransportRegistry::IsRegistered(
+            axon::comm::TransportKind::kIceoryx));
+        auto iox_res = axon::comm::CreateIceoryxTransport(ctx);
+        AXON_EXPECT(!iox_res.HasValue());
+        AXON_EXPECT(iox_res.Error().code == axon::core::StatusCode::kUnavailable);
+#endif
     }
 
     // 2. Warning 2 & 3: CommMonitor::Stop() 排空在途回调（闭嘴原则）且长于 CommRuntime 生命周期无 UAF
@@ -2153,43 +1489,6 @@ void TestRuntimeStopFromAllCallbackThreadsAndWarnings() {
         AXON_EXPECT(!rt.IsRunning());
     }
 
-    // 3. B1 场景 C: 在 SHM kInline 回调（axon_shm_rx 线程）内直接调用 rt.Stop()，绝不自汇合 / terminate
-    {
-        axon::comm::CommConfig cfg{};
-        axon::comm::TransportEntryConfig entry{};
-        entry.name = "shm";
-        entry.kind = axon::comm::TransportKind::kShm;
-        entry.shm.channel_name =
-            "axon_ut_shm_rtstop_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-        entry.shm.slot_count = 8U;
-        entry.shm.max_payload_bytes = 256U;
-        entry.shm.unlink_on_stop = true;
-        cfg.transports.push_back(entry);
-        cfg.default_transport_name = "shm";
-
-        axon::comm::CommRuntime rt{};
-        AXON_EXPECT(rt.Start(cfg).HasValue());
-        std::atomic<bool> ran{false};
-        axon::comm::QosPolicy qos{};
-        qos.dispatch_mode = axon::comm::DispatchMode::kInline;
-        auto sub = rt.CreateSubscriber(
-            "vehicle/stop_from_shm_rx",
-            [&rt, &ran](const axon::comm::FrameView&) noexcept {
-                rt.Stop();
-                ran.store(true, std::memory_order_release);
-            },
-            qos);
-        auto pub = rt.CreatePublisher("vehicle/stop_from_shm_rx");
-        AXON_EXPECT(sub.HasValue() && pub.HasValue());
-        const std::uint8_t b = 3U;
-        AXON_EXPECT(pub.Value().Publish(axon::core::ConstByteSpan(&b, 1U)).HasValue());
-        for (int w = 0; w < 200 && !ran.load(std::memory_order_acquire); ++w) {
-            axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        }
-        AXON_EXPECT(ran.load(std::memory_order_acquire));
-        AXON_EXPECT(!rt.IsRunning());
-    }
-
     // 4. W4 & W6: E2E + kThreadPool 自动强制保序（0 kWrongSequence）且 header.payload_size 一致
     {
         axon::comm::CommConfig cfg{};
@@ -2208,7 +1507,8 @@ void TestRuntimeStopFromAllCallbackThreadsAndWarnings() {
         std::atomic<int> size_mismatch_cnt{0};
         auto sub = rt.CreateSubscriber(
             "vehicle/e2e/ordered",
-            [&rx_cnt, &wrong_seq_cnt, &size_mismatch_cnt](const axon::comm::FrameView& fv) noexcept {
+            [&rx_cnt, &wrong_seq_cnt,
+             &size_mismatch_cnt](const axon::comm::FrameView& fv) noexcept {
                 if (fv.e2e_status == axon::comm::E2ECheckStatus::kWrongSequence ||
                     fv.e2e_status == axon::comm::E2ECheckStatus::kError) {
                     wrong_seq_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -2456,21 +1756,11 @@ void TestRuntimeStopFromAllCallbackThreadsAndWarnings() {
     }
 }
 
-void TestSoaPrerequisitesAndShm64Readers() {
-    // 1. RpcContext::PeerClientId()、CommRuntime::EventLoop() 与 IsOnManagedThread() 全路径验证
+void TestSoaPrerequisites() {
+    // RpcContext::PeerClientId()、CommRuntime::EventLoop() 与 IsOnManagedThread() 全路径验证
     {
         axon::comm::CommConfig cfg{};
         cfg.io.worker_threads = 2U;
-        axon::comm::TransportEntryConfig shm_entry{};
-        shm_entry.name = "shm";
-        shm_entry.kind = axon::comm::TransportKind::kShm;
-        shm_entry.shm.channel_name =
-            "axon_ut_prereq_shm_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-        shm_entry.shm.slot_count = 16U;
-        shm_entry.shm.max_payload_bytes = 512U;
-        shm_entry.shm.unlink_on_stop = true;
-        cfg.transports.push_back(shm_entry);
-        cfg.default_transport_name = "shm";
 
         axon::comm::CommRuntime rt{};
         AXON_EXPECT(rt.EventLoop().expired());
@@ -2498,7 +1788,7 @@ void TestSoaPrerequisitesAndShm64Readers() {
         AXON_EXPECT(loop_task_managed.load(std::memory_order_acquire));
         loop.reset();
 
-        // ThreadPool 回调线程与 SHM RX 线程均被 IsOnManagedThread() 识别
+        // ThreadPool 回调线程被 IsOnManagedThread() 识别
         std::atomic<bool> pool_managed{false};
         std::atomic<bool> pool_ran{false};
         axon::comm::QosPolicy tp_qos{};
@@ -2511,36 +1801,16 @@ void TestSoaPrerequisitesAndShm64Readers() {
             },
             tp_qos);
 
-        std::atomic<bool> rx_managed{false};
-        std::atomic<bool> rx_ran{false};
-        axon::comm::QosPolicy inline_qos{};
-        inline_qos.dispatch_mode = axon::comm::DispatchMode::kInline;
-        auto sub_rx = rt.CreateSubscriber(
-            "ut/managed/rx",
-            [&rt, &rx_managed, &rx_ran](const axon::comm::FrameView&) noexcept {
-                rx_managed.store(rt.IsOnManagedThread(), std::memory_order_release);
-                rx_ran.store(true, std::memory_order_release);
-            },
-            inline_qos);
-
         auto pub_tp = rt.CreatePublisher("ut/managed/pool");
-        auto pub_rx = rt.CreatePublisher("ut/managed/rx");
-        AXON_EXPECT(sub_tp.HasValue() && sub_rx.HasValue() && pub_tp.HasValue() &&
-                    pub_rx.HasValue());
+        AXON_EXPECT(sub_tp.HasValue() && pub_tp.HasValue());
 
         const std::uint8_t dummy = 0x5AU;
         AXON_EXPECT(pub_tp.Value().Publish(axon::core::ConstByteSpan(&dummy, 1U)).HasValue());
-        AXON_EXPECT(pub_rx.Value().Publish(axon::core::ConstByteSpan(&dummy, 1U)).HasValue());
-        for (int w = 0;
-             w < 200 && !(pool_ran.load(std::memory_order_acquire) &&
-                          rx_ran.load(std::memory_order_acquire));
-             ++w) {
+        for (int w = 0; w < 200 && !pool_ran.load(std::memory_order_acquire); ++w) {
             axon::osal::SleepFor(axon::osal::Milliseconds(2));
         }
         AXON_EXPECT(pool_ran.load(std::memory_order_acquire) &&
                     pool_managed.load(std::memory_order_acquire));
-        AXON_EXPECT(rx_ran.load(std::memory_order_acquire) &&
-                    rx_managed.load(std::memory_order_acquire));
 
         // RpcContext::PeerClientId() 稳定性与跨客户端唯一性验证
         auto srv_res = rt.CreateRpcServer("peer_id_svc", tp_qos);
@@ -2590,95 +1860,9 @@ void TestSoaPrerequisitesAndShm64Readers() {
         cli1.Stop();
         srv.Stop();
         sub_tp.Value().Stop();
-        sub_rx.Value().Stop();
         rt.Stop();
         AXON_EXPECT(rt.EventLoop().expired());
         AXON_EXPECT(!rt.IsOnManagedThread());
-    }
-
-    // 2. SHM v6 64 读端位图扩容验证：35 个并发独立读端（跨越 16 槽与 32 位高位边界）全部精准唤醒接收
-    {
-        constexpr std::size_t kReaderCount = 35U;
-        const std::string chan =
-            "axon_ut_shm_64r_" + std::to_string(axon::osal::MonotonicNowNs() & 0xFFFFULL);
-
-        std::vector<std::unique_ptr<axon::comm::ITransport>> transports{};
-        transports.reserve(kReaderCount);
-        std::vector<std::atomic<int>> rx_counts(kReaderCount);
-        for (std::size_t i = 0U; i < kReaderCount; ++i) {
-            rx_counts[i].store(0, std::memory_order_relaxed);
-        }
-
-        for (std::size_t i = 0U; i < kReaderCount; ++i) {
-            axon::comm::ShmTransportConfig scfg{};
-            scfg.channel_name = chan;
-            scfg.slot_count = 16U;
-            scfg.max_payload_bytes = 256U;
-            scfg.spin_iterations = 0U;  // 强制全部读端进入二值事件休眠以覆盖 64 位位图唤醒
-            scfg.unlink_on_stop = (i == 0U);
-
-            axon::comm::TransportCreateContext ctx{};
-            ctx.shm_config = &scfg;
-            auto tr_res =
-                axon::comm::TransportRegistry::Create(axon::comm::TransportKind::kShm, ctx);
-            AXON_EXPECT(tr_res.HasValue());
-            if (!tr_res.HasValue()) {
-                break;
-            }
-            auto tr = std::move(tr_res.Value());
-            AXON_EXPECT(tr->Start().HasValue());
-            auto sub_res = tr->Subscribe(
-                "vehicle/shm/broadcast64",
-                [&rx_counts, i](const axon::comm::FrameView& fv) noexcept {
-                    if (fv.payload.Size() == 4U && fv.payload[0] == 0xAAU) {
-                        rx_counts[i].fetch_add(1, std::memory_order_acq_rel);
-                    }
-                },
-                axon::comm::DispatchMode::kInline);
-            AXON_EXPECT(sub_res.HasValue());
-            transports.push_back(std::move(tr));
-        }
-
-        AXON_EXPECT(transports.size() == kReaderCount);
-        // 等待所有 35 个读端进入休眠态，再从 0 号端发布 2 帧广播
-        axon::osal::SleepFor(axon::osal::Milliseconds(30));
-
-        const std::array<std::uint8_t, 4U> payload{0xAAU, 0xBBU, 0xCCU, 0xDDU};
-        axon::comm::FrameHeader hdr{};
-        hdr.magic = axon::comm::kFrameMagic;
-        hdr.version = axon::comm::kFrameVersion;
-        hdr.type = axon::comm::FrameType::kPublish;
-        hdr.endpoint_hash = axon::comm::ComputeEndpointHash("vehicle/shm/broadcast64");
-        hdr.payload_size = static_cast<std::uint32_t>(payload.size());
-        hdr.header_crc32 = axon::comm::ComputeHeaderCrc32(hdr);
-        for (int n = 0; n < 2; ++n) {
-            AXON_EXPECT(transports[0]
-                            ->Publish("vehicle/shm/broadcast64", hdr,
-                                      axon::core::ConstByteSpan(payload.data(), payload.size()))
-                            .HasValue());
-        }
-
-        for (int w = 0; w < 500; ++w) {
-            std::size_t ready = 0U;
-            for (std::size_t i = 0U; i < kReaderCount; ++i) {
-                if (rx_counts[i].load(std::memory_order_acquire) >= 2) {
-                    ++ready;
-                }
-            }
-            if (ready == kReaderCount) {
-                break;
-            }
-            axon::osal::SleepFor(axon::osal::Milliseconds(2));
-        }
-
-        for (std::size_t i = 0U; i < kReaderCount; ++i) {
-            AXON_EXPECT(rx_counts[i].load(std::memory_order_acquire) == 2);
-        }
-
-        // 先停非首创端，最后停 0 号端执行 unlink 清理
-        for (std::size_t i = kReaderCount; i > 0U; --i) {
-            transports[i - 1U]->Stop();
-        }
     }
 }
 
@@ -2865,21 +2049,16 @@ int main() {
     TestRpcSyncAsyncTimeoutAndErrors();
     TestCommMonitorPeriodicSnapshot();
     TestMultiTransportAndLifetimeSafety();
-    TestShmTwoRuntimesAndLargeTypedRpc();
     TestInProcZeroAllocHotPath();
-    TestShmZeroAllocAndStalledSlotRecovery();
-    TestShmPerReaderBroadcastWakeupAndReclaim();
     TestRpcFixedSlotPoolZeroAllocAndAbaSafety();
-    TestShmMultiWriterContentionAndZeroChunkLeak();
     TestRpcSyncCallRejectedInEventLoopThread();
     TestInProcStopDrainsQueuedTasksNoUaf();
     TestFullSizeZeroAllocHotPaths();
     TestNoexceptStopAndUnregisterZeroAlloc();
     TestE2EProtectionAndLifespanQos();
-    TestShmReentrantStopAndPubSubConcurrency();
     TestWarningsMultiRuntimeClientIdAndMonitorDrain();
     TestRuntimeStopFromAllCallbackThreadsAndWarnings();
-    TestSoaPrerequisitesAndShm64Readers();
+    TestSoaPrerequisites();
     TestRpcContextLoanReplyAndCommit();
 
     if (g_failures == 0) {

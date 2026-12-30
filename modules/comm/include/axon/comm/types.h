@@ -29,24 +29,22 @@ namespace axon::comm {
  * @brief 传输后端类型枚举。
  */
 enum class TransportKind : std::uint8_t {
-    kInProc = 0U,       ///< 进程内直接路由（Phase 2.2a，零外部依赖）
-    kShm = 1U,          ///< 跨进程共享内存无锁环形队列（Phase 2.2a，零外部依赖）
-    kTcp = 2U,          ///< 原生 TCP 跨主机传输（Phase 2.2b）
+    kInProc = 0U,       ///< 进程内直接路由（零外部依赖，适合同进程与快速回归测试）
+    kTcp = 2U,          ///< 原生 TCP 跨主机传输（预留）
     kLocalSocket = 3U,  ///< 本地套接字（预留）
-    kZmq = 4U,          ///< ZeroMQ 可选插件（Phase 2.2b）
-    kSomeIp = 5U,       ///< SOME/IP 可选插件（Phase 3 后期）
-    kFdbus = 6U,        ///< FDBus 可选插件（Phase 3 后期 / 按需）
-    kIceoryx = 7U,      ///< Iceoryx 大帧零拷贝插件（Phase 5）
-    kDds = 8U,          ///< DDS 可选插件（Phase 5）
+    kZmq = 4U,          ///< ZeroMQ 可选插件（选配，动态链接隔离）
+    kSomeIp = 5U,       ///< SOME/IP 可选插件（vsomeip3，选配）
+    kFdbus = 6U,        ///< FDBus 可选插件（预留）
+    kIceoryx = 7U,      ///< Eclipse iceoryx 车规级同机零拷贝共享内存后端（Linux / QNX）
+    kDds = 8U,          ///< DDS 可选插件（FastDDS，Step 2 引入）
 };
 
 /**
  * @brief 传输工作模式枚举。
  */
 enum class TransportMode : std::uint8_t {
-    kGeneral = 0U,  ///< 通用封装模式：携带统一 FrameHeader（InProc / SHM / TCP / ZMQ）
-    kDirect =
-        1U,  ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / FDBus / DDS）
+    kGeneral = 0U,  ///< 通用封装模式：携带统一 FrameHeader（InProc / Iceoryx / FastDDS / ZMQ）
+    kDirect = 1U,   ///< 直连原生栈模式：绕过 FrameHeader 直接映射原生协议端点（SOME/IP / FDBus）
 };
 
 /**
@@ -70,29 +68,20 @@ enum class DispatchMode : std::uint8_t {
 };
 
 /**
- * @brief 共享内存分级 Slab 档位配置。
+ * @brief Eclipse iceoryx 零拷贝共享内存传输后端配置（Linux / QNX）。
+ *
+ * @note 依赖运行面 `iox-roudi` 守护进程管理跨进程共享内存池与崩溃租约回收，天然提供
+ *       Per-Topic 独立队列、无跨 Topic 误唤醒与读端数据页只读隔离（MMU FFI）。
  */
-struct ShmSlabTierConfig {
-    std::uint32_t payload_bytes{0U};  ///< 本档单 Chunk 最大业务载荷字节数
-    std::uint32_t chunk_count{0U};    ///< 本档预分配 Chunk 数量（须 >= 2）
-};
-
-/**
- * @brief 共享内存传输后端配置（支持自动多档分级或自定义 Slab 档位）。
- */
-struct ShmTransportConfig {
-    std::string channel_name{"axon_default_shm"};  ///< 共享内存通道逻辑名（长度 <= 56 字符）
-    std::uint32_t slot_count{64U};                 ///< 环形索引队列容量（须为 2 的幂次）
-    std::uint32_t max_payload_bytes{4096U};        ///< 单帧最大业务载荷字节数
-    std::uint32_t spin_iterations{
-        200U};  ///< 读端进入内核阻塞前的纯用户态短自旋次数（0=纯事件唤醒）
-    std::uint32_t stalled_ring_timeout_ms{
-        50U};  ///< 写端未提交槽位超时跳过阈值（毫秒，防写进程崩溃卡死）
-    std::uint32_t reader_stale_timeout_ms{5000U};  ///< 死读端槽位心跳超时回收阈值（毫秒）
-    std::int32_t rx_thread_priority{0};            ///< 后台接收线程相对调度优先级（0=系统默认）
-    bool unlink_on_stop{false};                    ///< 停机时是否清理共享内存与每槽唤醒事件对象
-    std::vector<ShmSlabTierConfig>
-        slab_tiers{};  ///< 可选自定义分级 Slab（为空时按 max_payload_bytes 自动分级）
+struct IceoryxTransportConfig {
+    std::string app_name{};                        ///< Iceoryx 运行时应用名（空串自动按 PID 唯一生成）
+    std::string service_name{"AxonComm"};          ///< Iceoryx Service 分组名（通信域隔离）
+    std::string instance_name{"default"};          ///< Iceoryx Instance 逻辑实例名
+    std::uint32_t subscriber_queue_capacity{64U};  ///< 单主题订阅队列容量（Per-Topic 独立）
+    std::uint32_t history_request{0U};             ///< 订阅时向发布端请求的历史帧数
+    std::uint32_t history_capacity{0U};            ///< 发布端保留的历史帧数（支持晚加入同步）
+    std::uint32_t max_cached_publishers{128U};     ///< 缓存 Publisher 上限（超限按 LRU 淘汰）
+    std::uint32_t poll_timeout_ms{0U};             ///< WaitSet 等待超时（0=纯事件阻塞, 0% 空闲 CPU）
 };
 
 /**
@@ -135,7 +124,7 @@ struct TransportEntryConfig {
     std::string name{"default"};                  ///< 传输实例逻辑名（默认后端为 "default"）
     TransportKind kind{TransportKind::kInProc};   ///< 后端类型
     TransportMode mode{TransportMode::kGeneral};  ///< 工作模式
-    ShmTransportConfig shm{};                     ///< 当 kind == kShm 时生效的配置
+    IceoryxTransportConfig iceoryx{};             ///< 当 kind == kIceoryx 时生效的配置
 };
 
 /**

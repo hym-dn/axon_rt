@@ -5,8 +5,8 @@
 .DESCRIPTION
     在 Windows (MSVC) 环境下自动完成：
     1. 洁净室标识符合规扫描（可选跳过）；
-    2. Conan 2 依赖安装与工具链生成（首次构建或指定 -InstallDeps 时触发）；
-    3. CMake 配置与并行编译；
+    2. Conan 2 依赖安装与工具链生成（输出至 build/win-x64/conan，不污染仓库根目录）；
+    3. CMake 配置与并行编译（产物输出至 build/win-x64/{bin,lib}/<Config>）；
     4. CTest 单元测试执行（可选跳过）。
 
 .EXAMPLE
@@ -15,7 +15,7 @@
 
 .EXAMPLE
     .\tools\build_win.ps1 -Config Debug -Clean -InstallDeps
-    清理 build 目录，重新拉取 Debug 依赖并完整构建与测试。
+    仅清理 build/win-x64 目录（不影响 Linux 构建产物），重新拉取 Debug 依赖并完整构建与测试。
 
 .EXAMPLE
     .\tools\build_win.ps1 -SkipTests -SkipCleanroom
@@ -38,8 +38,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BuildDir = Join-Path $RepoRoot "build"
-$ToolchainFile = Join-Path $BuildDir "generators\conan_toolchain.cmake"
+$BuildDir = Join-Path $RepoRoot "build\win-x64"
+$ConanOutDir = Join-Path $BuildDir "conan"
+$ToolchainFile = Join-Path $ConanOutDir "build\generators\conan_toolchain.cmake"
 $CleanroomScript = Join-Path $RepoRoot ".agents\skills\verifying-axon-quality\scripts\check_cleanroom.py"
 $RedlineScript = Join-Path $RepoRoot ".agents\skills\verifying-axon-quality\scripts\check_coding_redlines.py"
 
@@ -60,7 +61,7 @@ function Invoke-Step {
 Push-Location $RepoRoot
 try {
     if ($Clean -and (Test-Path $BuildDir)) {
-        Write-Host "=== [AxonRT] 清理构建目录: $BuildDir ===" -ForegroundColor Yellow
+        Write-Host "=== [AxonRT] 清理 Windows 构建目录: $BuildDir ===" -ForegroundColor Yellow
         Remove-Item -Path $BuildDir -Recurse -Force
     }
 
@@ -90,16 +91,27 @@ try {
             exit 1
         }
         Invoke-Step "Conan 2 安装依赖与生成工具链 ($Config)" {
-            conan install . --build=missing -s "build_type=$Config" -s compiler.cppstd=17
+            conan install . `
+                -of $ConanOutDir `
+                --build=missing `
+                -s "build_type=$Config" `
+                -s compiler.cppstd=17 `
+                -c "tools.cmake.cmaketoolchain:user_presets="
+        }
+    }
+
+    if (-not (Test-Path $ToolchainFile)) {
+        $AltToolchain = Join-Path $ConanOutDir "generators\conan_toolchain.cmake"
+        if (Test-Path $AltToolchain) {
+            $ToolchainFile = $AltToolchain
+        } else {
+            Write-Host "[ERROR] 未找到 Conan 工具链文件: $ToolchainFile" -ForegroundColor Red
+            exit 1
         }
     }
 
     Invoke-Step "CMake 配置 ($Config)" {
-        if (Test-Path (Join-Path $BuildDir "generators\CMakePresets.json")) {
-            cmake --preset conan-default
-        } else {
-            cmake -S $RepoRoot -B $BuildDir
-        }
+        cmake -S $RepoRoot -B $BuildDir "-DCMAKE_TOOLCHAIN_FILE=$ToolchainFile"
     }
 
     Invoke-Step "CMake 并行编译 ($Config)" {

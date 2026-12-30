@@ -59,7 +59,7 @@ struct RuntimeSnapshotHub {
 
 namespace {
 
-/// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在共享 SHM 上 client_id
+/// @brief 进程级全局 RPC 客户端发号器（避免同进程多 CommRuntime 实例在跨进程共享传输上 client_id
 /// 冲突）。
 std::atomic<std::uint32_t> g_process_rpc_client_seq{1U};
 
@@ -175,7 +175,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
     } catch (const std::bad_alloc&) {
         rollback();
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
 
     auto loop_res = event_loop_->Start(config_.io.event_loop_thread);
@@ -199,19 +199,18 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
         pool_started_ = true;
     }
 
-    auto mount_one = [this](std::string_view name, TransportKind kind,
-                            const ShmTransportConfig* shm_override,
-                            TransportMode mode) noexcept -> axon::core::Result<void> {
-        if (name.empty()) {
+    auto mount_one = [this](
+                         const TransportEntryConfig& entry) noexcept -> axon::core::Result<void> {
+        if (entry.name.empty()) {
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
         std::string key;
         try {
-            key = std::string(name);
+            key = entry.name;
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                MakeCommError(axon::core::StatusCode::kInternalError));
         }
         if (transports_.find(key) != transports_.end()) {
             return axon::core::Result<void>::Err(
@@ -220,12 +219,12 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
 
         TransportCreateContext ctx{};
         ctx.config = &config_;
-        ctx.shm_config = shm_override;
-        ctx.mode = mode;
+        ctx.iceoryx_config = &entry.iceoryx;
+        ctx.mode = entry.mode;
         ctx.loop = event_loop_.get();
         ctx.pool = pool_started_ ? thread_pool_.get() : nullptr;
 
-        auto tr_res = TransportRegistry::Create(kind, ctx);
+        auto tr_res = TransportRegistry::Create(entry.kind, ctx);
         if (!tr_res.HasValue()) {
             return axon::core::Result<void>::Err(tr_res.Error());
         }
@@ -235,7 +234,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             shared_tr = std::shared_ptr<ITransport>(std::move(tr_res.Value()));
         } catch (const std::bad_alloc&) {
             return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                MakeCommError(axon::core::StatusCode::kInternalError));
         }
         auto start_res = shared_tr->Start();
         if (!start_res.HasValue()) {
@@ -260,7 +259,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
                 shared_tr->Stop();
             }
             return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                MakeCommError(axon::core::StatusCode::kInternalError));
         }
         return axon::core::Result<void>::Ok();
     };
@@ -272,18 +271,27 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             } catch (const std::bad_alloc&) {
                 rollback();
                 return axon::core::Result<void>::Err(
-                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                    MakeCommError(axon::core::StatusCode::kInternalError));
             }
         }
-        auto def_res = mount_one(config_.default_transport_name, TransportKind::kInProc, nullptr,
-                                 TransportMode::kGeneral);
+        TransportEntryConfig def_entry{};
+        try {
+            def_entry.name = config_.default_transport_name;
+        } catch (const std::bad_alloc&) {
+            rollback();
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInternalError));
+        }
+        def_entry.kind = TransportKind::kInProc;
+        def_entry.mode = TransportMode::kGeneral;
+        auto def_res = mount_one(def_entry);
         if (!def_res.HasValue()) {
             rollback();
             return def_res;
         }
     } else {
         for (const auto& entry : config_.transports) {
-            auto res = mount_one(entry.name, entry.kind, &entry.shm, entry.mode);
+            auto res = mount_one(entry);
             if (!res.HasValue()) {
                 rollback();
                 return res;
@@ -295,7 +303,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
             } catch (const std::bad_alloc&) {
                 rollback();
                 return axon::core::Result<void>::Err(
-                    MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                    MakeCommError(axon::core::StatusCode::kInternalError));
             }
         }
         if (transports_.find(config_.default_transport_name) == transports_.end()) {
@@ -308,24 +316,23 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
     return axon::core::Result<void>::Ok();
 }
 
-axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, TransportKind kind,
-                                                   const ShmTransportConfig* shm_override,
-                                                   TransportMode mode) noexcept {
+axon::core::Result<void> CommRuntime::AddTransport(
+    const TransportEntryConfig& entry) noexcept {
     axon::osal::LockGuard<axon::osal::Mutex> guard(lifecycle_mutex_);
     if (!running_) {
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kUnavailable));
     }
-    if (name.empty()) {
+    if (entry.name.empty()) {
         return axon::core::Result<void>::Err(
             MakeCommError(axon::core::StatusCode::kInvalidArgument));
     }
 
     std::string key;
     try {
-        key = std::string(name);
+        key = entry.name;
     } catch (const std::bad_alloc&) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
     if (transports_.find(key) != transports_.end()) {
         return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kAlreadyExists));
@@ -333,12 +340,12 @@ axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, Transp
 
     TransportCreateContext ctx{};
     ctx.config = &config_;
-    ctx.shm_config = shm_override;
-    ctx.mode = mode;
+    ctx.iceoryx_config = &entry.iceoryx;
+    ctx.mode = entry.mode;
     ctx.loop = event_loop_.get();
     ctx.pool = pool_started_ ? thread_pool_.get() : nullptr;
 
-    auto tr_res = TransportRegistry::Create(kind, ctx);
+    auto tr_res = TransportRegistry::Create(entry.kind, ctx);
     if (!tr_res.HasValue()) {
         return axon::core::Result<void>::Err(tr_res.Error());
     }
@@ -348,7 +355,7 @@ axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, Transp
         shared_tr = std::shared_ptr<ITransport>(std::move(tr_res.Value()));
     } catch (const std::bad_alloc&) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
     auto start_res = shared_tr->Start();
     if (!start_res.HasValue()) {
@@ -373,9 +380,23 @@ axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, Transp
             shared_tr->Stop();
         }
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
     return axon::core::Result<void>::Ok();
+}
+
+axon::core::Result<void> CommRuntime::AddTransport(std::string_view name, TransportKind kind,
+                                                   TransportMode mode) noexcept {
+    TransportEntryConfig entry{};
+    try {
+        entry.name = std::string(name);
+    } catch (const std::bad_alloc&) {
+        return axon::core::Result<void>::Err(
+            MakeCommError(axon::core::StatusCode::kInternalError));
+    }
+    entry.kind = kind;
+    entry.mode = mode;
+    return AddTransport(entry);
 }
 
 axon::core::Result<void> CommRuntime::SetTransportStateListener(
@@ -523,7 +544,7 @@ void CommRuntime::Stop() noexcept {
         return;
     }
 
-    // 检测是否在任一受管回调/接收线程（EventLoop / ThreadPool / SHM rx）内触发 Stop()：
+    // 检测是否在任一受管回调/接收线程（EventLoop / ThreadPool / Transport rx）内触发 Stop()：
     // 严禁在回调线程上自汇合或直接析构 Transport/Pool/Loop（会引发 std::terminate 或 UAF）；
     // 仅发出非阻塞异步停机信号并保留对象存活，待外部线程 Stop() 或 ~CommRuntime() 完整 Join 清理。
     if (IsOnManagedThreadLocked()) {
@@ -606,7 +627,7 @@ axon::core::Result<Publisher> CommRuntime::CreatePublisher(std::string_view topi
         return axon::core::Result<Publisher>::Ok(std::move(pub));
     } catch (const std::bad_alloc&) {
         return axon::core::Result<Publisher>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     } catch (...) {
         return axon::core::Result<Publisher>::Err(
             MakeCommError(axon::core::StatusCode::kInternalError));
@@ -687,7 +708,7 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(std::string_view to
             };
         } catch (const std::bad_alloc&) {
             return axon::core::Result<Subscriber>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                MakeCommError(axon::core::StatusCode::kInternalError));
         }
     }
 
@@ -706,9 +727,11 @@ axon::core::Result<Subscriber> CommRuntime::CreateSubscriber(std::string_view to
         Subscriber sub(transport, std::string(topic), sub_res.Value());
         return axon::core::Result<Subscriber>::Ok(std::move(sub));
     } catch (const std::bad_alloc&) {
-        (void)transport->Unsubscribe(sub_res.Value());
+        if (!transport->Unsubscribe(sub_res.Value()).HasValue()) {
+            // 停机或退订已失效时忽略
+        }
         return axon::core::Result<Subscriber>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
 }
 

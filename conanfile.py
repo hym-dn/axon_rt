@@ -1,4 +1,5 @@
 from conan import ConanFile
+from conan.errors import ConanInvalidConfiguration
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 
 
@@ -7,7 +8,7 @@ class AxonRtConan(ConanFile):
     version = "0.1.0"
     license = "Apache-2.0"
     description = "Open-source automotive SOA middleware runtime (Linux / QNX)"
-    topics = ("automotive", "soa", "middleware", "ipc", "someip", "cpp17")
+    topics = ("automotive", "soa", "middleware", "ipc", "iceoryx", "someip", "cpp17")
 
     settings = "os", "compiler", "build_type", "arch"
     options = {
@@ -15,7 +16,8 @@ class AxonRtConan(ConanFile):
         "fPIC": [True, False],
         "with_tests": [True, False],
         "with_examples": [True, False],
-        # Optional third-party backends enabled progressively by phase
+        # Transport & optional third-party backends enabled progressively by phase
+        "with_iceoryx": [True, False],
         "with_fmt": [True, False],
         "with_json": [True, False],
         "with_zmq": [True, False],
@@ -27,6 +29,8 @@ class AxonRtConan(ConanFile):
         "fPIC": True,
         "with_tests": True,
         "with_examples": True,
+        # Step 1 (Phase 2.2b-1): Eclipse iceoryx enabled by default on Linux/QNX
+        "with_iceoryx": True,
         "with_fmt": False,
         "with_json": False,
         "with_zmq": False,
@@ -38,6 +42,7 @@ class AxonRtConan(ConanFile):
         "CMakeLists.txt",
         "cmake/*",
         "modules/*",
+        "runtime/*",
         "tests/*",
         "examples/*",
         "LICENSE",
@@ -46,15 +51,31 @@ class AxonRtConan(ConanFile):
     def config_options(self):
         if self.settings.os == "Windows":
             self.options.rm_safe("fPIC")
+            # Iceoryx 2.0.x production zero-copy IPC targets POSIX (Linux/QNX);
+            # default off on Windows MSVC (explicit -o with_iceoryx=True is rejected in validate()).
+            self.options.with_iceoryx = False
 
     def configure(self):
         if self.options.shared:
             self.options.rm_safe("fPIC")
+            if self.options.with_iceoryx and self.settings.os != "Windows":
+                # Keep iceoryx shared alongside libaxon_comm.so so PoshRuntime
+                # singletons are not duplicated across library and test binaries.
+                self.options["iceoryx"].shared = True
+
+    def validate(self):
+        if self.options.with_iceoryx and self.settings.os == "Windows":
+            raise ConanInvalidConfiguration(
+                "AxonRT Iceoryx transport targets POSIX (Linux/QNX); "
+                "use -o with_iceoryx=False on Windows."
+            )
 
     def layout(self):
         cmake_layout(self)
 
     def requirements(self):
+        if self.options.with_iceoryx and self.settings.os != "Windows":
+            self.requires("iceoryx/2.0.8")
         if self.options.with_fmt:
             self.requires("fmt/11.0.2")
         if self.options.with_json:
@@ -74,6 +95,7 @@ class AxonRtConan(ConanFile):
         tc.cache_variables["AXON_BUILD_SHARED_LIBS"] = bool(self.options.shared)
         tc.cache_variables["AXON_BUILD_TESTS"] = bool(self.options.with_tests)
         tc.cache_variables["AXON_BUILD_EXAMPLES"] = bool(self.options.with_examples)
+        tc.cache_variables["AXON_WITH_ICEORYX"] = bool(self.options.with_iceoryx)
         tc.generate()
 
     def build(self):
@@ -106,7 +128,10 @@ class AxonRtConan(ConanFile):
 
         self.cpp_info.components["comm"].set_property("cmake_target_name", "axon::comm")
         self.cpp_info.components["comm"].libs = ["axon_comm"]
-        self.cpp_info.components["comm"].requires = ["base", "osal", "io", "serde"]
+        comm_requires = ["base", "osal", "io", "serde"]
+        if self.options.with_iceoryx:
+            comm_requires.append("iceoryx::iceoryx_posh")
+        self.cpp_info.components["comm"].requires = comm_requires
 
         self.cpp_info.components["soa"].set_property("cmake_target_name", "axon::soa")
         self.cpp_info.components["soa"].libs = ["axon_soa"]

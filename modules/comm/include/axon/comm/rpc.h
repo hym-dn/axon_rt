@@ -24,6 +24,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace axon::io {
@@ -57,7 +58,7 @@ public:
                std::uint64_t peer_client_id = 0U) noexcept;
 
     /**
-     * @brief 构造直连模式（`IDirectRpcTransport`）RPC 请求上下文。
+     * @brief 构造直连模式（`IDirectRpcExtension`）RPC 请求上下文。
      *
      * @param header 请求帧头。
      * @param payload 纯业务请求载荷。
@@ -116,7 +117,7 @@ public:
      * @param payload_size 期望写入的响应载荷字节数。
      * @return 成功返回 `LoanedBuffer`；重复应答返回 `kAlreadyExists`，载荷超限返回
      *         `kInvalidArgument`，直连模式或通道不可用返回 `kUnavailable`。
-     * @note 通用通道模式（InProc / SHM）下全尺寸走预分配 Slab 池，热路径零堆分配与零额外拷贝。
+     * @note 通用通道模式（InProc / Iceoryx）下全尺寸走预分配 Slab / 共享内存池，热路径零堆分配与零额外拷贝。
      */
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanReplyBuffer(
         std::size_t payload_size) noexcept;
@@ -353,7 +354,7 @@ public:
 
         // 两阶段零拷贝：直接向底层传输借用缓冲并原地序列化，全尺寸零中间缓冲、零堆分配
         std::size_t payload_offset = 0U;
-        auto loan_res = LoanRequestBuffer(req_size_res.Value(), payload_offset);
+        auto loan_res = LoanRequestBuffer(service, method, req_size_res.Value(), payload_offset);
         if (!loan_res.HasValue()) {
             return axon::core::Result<Resp>::Err(loan_res.Error());
         }
@@ -404,6 +405,8 @@ public:
         };
         static_assert(sizeof(sync_cb) <= sizeof(void*) * 2U,
                       "TypedCall callback must fit inside std::function SBO");
+        static_assert(std::is_trivially_copyable_v<decltype(sync_cb)>,
+                      "TypedCall callback must be trivially copyable for libstdc++ SBO");
 
         auto async_res = AsyncCallLoaned(service, method, std::move(loaned), payload_offset,
                                          timeout, std::move(sync_cb));
@@ -450,7 +453,7 @@ public:
         }
 
         std::size_t payload_offset = 0U;
-        auto loan_res = LoanRequestBuffer(req_size_res.Value(), payload_offset);
+        auto loan_res = LoanRequestBuffer(service, method, req_size_res.Value(), payload_offset);
         if (!loan_res.HasValue()) {
             return axon::core::Result<void>::Err(loan_res.Error());
         }
@@ -488,7 +491,7 @@ public:
         } catch (const std::bad_alloc&) {
             loaned.Abort();
             return axon::core::Result<void>::Err(
-                MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+                MakeCommError(axon::core::StatusCode::kInternalError));
         }
 
         return AsyncCallLoaned(service, method, std::move(loaned), payload_offset, timeout,
@@ -537,7 +540,8 @@ private:
 
     [[nodiscard]] bool IsInEventLoopThread() const noexcept;
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanRequestBuffer(
-        std::size_t user_payload_size, std::size_t& out_payload_offset) noexcept;
+        std::string_view service, std::string_view method, std::size_t user_payload_size,
+        std::size_t& out_payload_offset) noexcept;
     [[nodiscard]] axon::core::Result<void> AsyncCallLoaned(std::string_view service,
                                                            std::string_view method,
                                                            LoanedBuffer&& loaned,

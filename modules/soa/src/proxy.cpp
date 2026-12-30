@@ -340,7 +340,15 @@ struct EventSubscription::Impl {
             }
             frame_.impl_ptr = sub_.get();
             frame_.prev = g_active_sub_cb;
+#if defined(__GNUC__) && !defined(__clang__)
+            // 析构函数在 entered_ == true 时确定性恢复 g_active_sub_cb = frame_.prev
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
             g_active_sub_cb = &frame_;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             entered_ = true;
         }
 
@@ -464,7 +472,15 @@ struct ServiceProxy::Impl : public std::enable_shared_from_this<ServiceProxy::Im
             }
             link_.impl_ptr = impl_.get();
             link_.prev = g_active_proxy_cb;
+#if defined(__GNUC__) && !defined(__clang__)
+            // 析构函数在 entered_ == true 时确定性恢复 g_active_proxy_cb = link_.prev
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
             g_active_proxy_cb = &link_;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             entered_ = true;
         }
 

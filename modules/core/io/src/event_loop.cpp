@@ -58,6 +58,15 @@ axon::core::Result<void> EventLoop::Start(std::string_view thread_name) noexcept
         stop_requested_ = false;
         running_ = true;
         starting_ = true;
+        try {
+            // 启动阶段一次性预留即时队列与定时器容器容量，确保稳态 Post/ScheduleOnce 零堆分配
+            immediate_queue_.clear();
+            immediate_queue_.reserve(512U);
+            timers_.clear();
+            timers_.reserve(64U);
+        } catch (...) {
+            // 预留失败不阻断启动，运行期按需扩展
+        }
     }
 
     auto res = worker_.Start(axon::osal::ThreadConfig{thread_name, 0},
@@ -267,7 +276,7 @@ void EventLoop::RunLoop() noexcept {
 
     std::vector<Task> ready_tasks;
     try {
-        ready_tasks.reserve(32U);
+        ready_tasks.reserve(512U);
     } catch (...) {
         // 预留失败不影响正确性
     }
@@ -284,14 +293,9 @@ void EventLoop::RunLoop() noexcept {
                                [](const TimerEntry& e) noexcept { return e.cancelled; }),
                 timers_.end());
 
-            // 收集所有即时任务
-            while (!immediate_queue_.empty()) {
-                try {
-                    ready_tasks.push_back(std::move(immediate_queue_.front()));
-                } catch (...) {
-                    break;
-                }
-                immediate_queue_.pop_front();
+            // O(1) 交换批量取走即时任务，避免 std::deque 分块释放/重分配造成热路径堆抖动
+            if (!immediate_queue_.empty()) {
+                ready_tasks.swap(immediate_queue_);
             }
 
             // 收集所有已到期的定时任务（若已请求停机则不再触发新定时任务，仅排空 immediate_queue_）
@@ -345,10 +349,12 @@ void EventLoop::RunLoop() noexcept {
                     if (earliest > current) {
                         const auto wait_ns =
                             std::chrono::duration_cast<axon::osal::Nanoseconds>(earliest - current);
-                        (void)cv_.WaitFor(lock, wait_ns, [this, observed_epoch]() noexcept {
-                            return stop_requested_ || !immediate_queue_.empty() ||
-                                   timer_epoch_ != observed_epoch;
-                        });
+                        if (!cv_.WaitFor(lock, wait_ns, [this, observed_epoch]() noexcept {
+                                return stop_requested_ || !immediate_queue_.empty() ||
+                                       timer_epoch_ != observed_epoch;
+                            })) {
+                            // 等待超时到期，进入下一轮扫描触发定时器
+                        }
                     }
                 }
                 continue;

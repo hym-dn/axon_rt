@@ -14,7 +14,6 @@
 #include <axon/osal/thread.h>
 
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <string_view>
 #include <vector>
@@ -134,7 +133,7 @@ private:
     std::uint64_t next_timer_id_{1U};
     std::uint32_t next_generation_{1U};
     std::uint64_t timer_epoch_{0U};
-    std::deque<Task> immediate_queue_{};
+    std::vector<Task> immediate_queue_{};
     std::vector<TimerEntry> timers_{};
 };
 

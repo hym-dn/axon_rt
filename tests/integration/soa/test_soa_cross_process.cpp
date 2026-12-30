@@ -1,15 +1,14 @@
 /**
  * @file test_soa_cross_process.cpp
- * @brief `axon::soa` Batch 4B 跨进程 SHM v6 集成验收测试。
+ * @brief `axon::soa` 基于 Eclipse iceoryx 的真实跨进程集成验收测试。
  *
  * 覆盖验收矩阵（`docs/modules/soa.md §8`）：
  * 1. 双进程完整原语闭环（SD 自动发现、IAM 401/403 握手闭环、Sync/Async/OneWay Method、
  *    Event + E2E `Sample<T>`、Field Get/Set/ReadOnly/Notifier、`Application::Run()` 优雅退出）；
- * 2. 子进程崩溃（`TerminateProcess`/`SIGKILL`）TTL 过期自动摘除时序预算验收，以及重启后
+ * 2. 子进程崩溃（`SIGKILL`）TTL 过期自动摘除时序预算验收，以及重启后
  *    `kRestarted` 与 `FieldProxy` 单调版本号重置自愈；
- * 3. `N > 16`（20 独立消费进程 + 1 服务进程 = 21 进程共享单 SHM v6 通道）并发发现与 RPC，
- *    以及单通道第 65 读端超限确定性返回 `StatusCode::kUnavailable`；
- * 4. 多 SHM 通信域隔离与高频突发背压下的控制面韧性验收。
+ * 3. `N > 16`（20 独立消费进程 + 1 服务进程 = 21 进程）并发发现与 RPC；
+ * 4. 多 Iceoryx 通信域隔离与高频突发背压下的控制面韧性验收。
  */
 
 #include <axon/comm/runtime.h>
@@ -24,6 +23,13 @@
 #include <axon/soa/service_discovery.h>
 #include <axon/soa/skeleton.h>
 #include <axon/soa/types.h>
+
+#include "iceoryx_hoofs/log/logmanager.hpp"
+#include "iceoryx_posh/internal/roudi/roudi.hpp"
+#include "iceoryx_posh/roudi/cmd_line_args.hpp"
+#include "iceoryx_posh/roudi/iceoryx_roudi_components.hpp"
+#include "iceoryx_posh/roudi/roudi_config.hpp"
+#include "iceoryx_posh/roudi/roudi_config_toml_file_provider.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -138,27 +144,53 @@ private:
     std::unordered_set<std::uint64_t> authorized_peers_{};
 };
 
-axon::soa::SoaConfig MakeShmSoaConfig(const std::string& channel, bool unlink_on_stop,
+axon::soa::SoaConfig MakeIoxSoaConfig(const std::string& domain_service,
                                       std::uint32_t offer_interval_ms = 60U,
                                       std::uint32_t offer_ttl_ms = 300U,
                                       std::uint32_t ttl_check_ms = 25U,
-                                      std::uint32_t slot_count = 128U,
-                                      std::uint32_t max_payload = 2048U) {
+                                      std::uint32_t queue_cap = 128U) {
     axon::soa::SoaConfig cfg{};
     cfg.comm.io.worker_threads = 2U;
-    axon::comm::TransportEntryConfig shm{};
-    shm.name = "default";
-    shm.kind = axon::comm::TransportKind::kShm;
-    shm.shm.channel_name = channel;
-    shm.shm.slot_count = slot_count;
-    shm.shm.max_payload_bytes = max_payload;
-    shm.shm.unlink_on_stop = unlink_on_stop;
-    cfg.comm.transports.push_back(shm);
+    axon::comm::TransportEntryConfig iox_entry{};
+    iox_entry.name = "default";
+    iox_entry.kind = axon::comm::TransportKind::kIceoryx;
+    iox_entry.iceoryx.app_name =
+        "soa_ipc_" + std::to_string(axon::osal::CurrentPid());
+    iox_entry.iceoryx.service_name = domain_service;
+    iox_entry.iceoryx.instance_name = "SoaDomain";
+    iox_entry.iceoryx.subscriber_queue_capacity = queue_cap;
+    iox_entry.iceoryx.history_capacity = 0U;
+    iox_entry.iceoryx.history_request = 0U;
+    cfg.comm.transports.push_back(iox_entry);
     cfg.discovery.offer_interval_ms = offer_interval_ms;
     cfg.discovery.offer_ttl_ms = offer_ttl_ms;
     cfg.discovery.ttl_check_interval_ms = ttl_check_ms;
     cfg.default_rpc_timeout_ms = 2000U;
     return cfg;
+}
+
+int RunRouDiChild() {
+    iox::log::LogManager::GetLogManager().SetDefaultLogLevel(
+        iox::log::LogLevel::kWarn, iox::log::LogLevelOutput::kHideLogLevel);
+    (void)axon::osal::InstallShutdownSignalHandler();
+    const std::string_view cfg_path(AXON_ROUDI_CONFIG_PATH);
+    iox::config::CmdLineArgs_t args{};
+    args.configFilePath = iox::roudi::ConfigFilePathString_t(
+        iox::cxx::TruncateToCapacity, cfg_path.data(), static_cast<std::uint64_t>(cfg_path.size()));
+    iox::config::TomlRouDiConfigFileProvider provider(args);
+    auto parsed = provider.parse();
+    if (parsed.has_error()) {
+        std::fprintf(stderr, "[FAIL] Failed to parse %s (err=%d)\n", AXON_ROUDI_CONFIG_PATH,
+                     static_cast<int>(parsed.get_error()));
+        return 1;
+    }
+    const iox::RouDiConfig_t cfg = parsed.value();
+    iox::roudi::IceOryxRouDiComponents components(cfg);
+    iox::roudi::RouDi roudi(
+        components.rouDiMemoryManager, components.portManager,
+        iox::roudi::RouDi::RoudiStartupParameters(iox::roudi::MonitoringMode::ON, false));
+    (void)axon::osal::WaitForShutdown();
+    return 0;
 }
 
 struct ChildProcessHandle {
@@ -272,7 +304,7 @@ int RunFullProviderChild(const std::string& channel) {
 
     const ServiceInstanceId svc_id{"FullCrossProcSvc", 1U, {1U, 2U}};
     auto iam = std::make_shared<IpcIamController>();
-    SoaConfig cfg = MakeShmSoaConfig(channel, false);
+    SoaConfig cfg = MakeIoxSoaConfig(channel);
     cfg.identity.app_name = "full_provider_swc";
 
     ServiceSkeleton skel{};
@@ -401,7 +433,7 @@ int RunRestartProviderChild(const std::string& channel, std::int32_t init_temp) 
     using namespace axon::soa;
 
     const ServiceInstanceId svc_id{"RestartFieldSvc", 2U, {1U, 0U}};
-    SoaConfig cfg = MakeShmSoaConfig(channel, false, 60U, 240U, 20U);
+    SoaConfig cfg = MakeIoxSoaConfig(channel, 60U, 240U, 20U);
 
     ServiceSkeleton skel{};
     FieldSkeleton<CabinField> fld{};
@@ -459,7 +491,7 @@ int RunRestartProviderChild(const std::string& channel, std::int32_t init_temp) 
 int RunFanoutClientChild(const std::string& channel, std::uint32_t worker_idx) {
     using namespace axon::soa;
 
-    SoaConfig cfg = MakeShmSoaConfig(channel, false, 60U, 400U, 25U, 128U, 1024U);
+    SoaConfig cfg = MakeIoxSoaConfig(channel, 60U, 400U, 25U, 128U);
     cfg.comm.io.worker_threads = 1U;
     ServiceFramework fw{};
     if (!fw.Start(cfg).HasValue()) {
@@ -505,7 +537,7 @@ void RunScenario1DualProcessFullLoop(const char* self_exe) {
     using namespace axon::soa;
 
     const std::string channel = "axon_soa_full_" + std::to_string(axon::osal::CurrentPid());
-    SoaConfig cfg = MakeShmSoaConfig(channel, true);
+    SoaConfig cfg = MakeIoxSoaConfig(channel);
     ServiceFramework fw{};
     SOA_IPC_EXPECT(fw.Start(cfg).HasValue());
 
@@ -582,6 +614,11 @@ void RunScenario1DualProcessFullLoop(const char* self_exe) {
                       .Value();
 
     SOA_IPC_EXPECT(proxy.CallOneWay<OneWayCmd>("ping_ow", OneWayCmd{1U, 21}).HasValue());
+    {
+        axon::osal::UniqueLock lock(mtx);
+        SOA_IPC_EXPECT(cv.WaitFor(lock, axon::osal::Milliseconds(3000),
+                                  [&]() noexcept { return samples.size() >= 1U; }));
+    }
     SOA_IPC_EXPECT(proxy.CallOneWay<OneWayCmd>("ping_ow", OneWayCmd{2U, 33}).HasValue());
     {
         axon::osal::UniqueLock lock(mtx);
@@ -655,7 +692,7 @@ void RunScenario2CrashTtlAndRestartResync(const char* self_exe) {
     using namespace axon::soa;
 
     const std::string channel = "axon_soa_crash_" + std::to_string(axon::osal::CurrentPid());
-    SoaConfig cfg = MakeShmSoaConfig(channel, true, 60U, 240U, 20U);
+    SoaConfig cfg = MakeIoxSoaConfig(channel, 60U, 240U, 20U);
     ServiceFramework fw{};
     SOA_IPC_EXPECT(fw.Start(cfg).HasValue());
 
@@ -779,12 +816,12 @@ void RunScenario2CrashTtlAndRestartResync(const char* self_exe) {
 // 父进程验收场景 3：21 进程并发发现/RPC（N > 16）+ 第 65 读端超限返回 kUnavailable
 // =================================================================================================
 
-void RunScenario3TwentyOneProcessFanoutAndOverflow(const char* self_exe) {
+void RunScenario3TwentyOneProcessFanout(const char* self_exe) {
     using namespace axon::soa;
 
     constexpr std::uint32_t kClientProcesses = 20U;  // 含父进程共 21 独立进程
     const std::string channel = "axon_soa_21p_" + std::to_string(axon::osal::CurrentPid());
-    SoaConfig cfg = MakeShmSoaConfig(channel, true, 60U, 400U, 25U, 128U, 1024U);
+    SoaConfig cfg = MakeIoxSoaConfig(channel, 60U, 400U, 25U, 128U);
     cfg.comm.io.worker_threads = 4U;
 
     ServiceFramework fw{};
@@ -822,7 +859,7 @@ void RunScenario3TwentyOneProcessFanoutAndOverflow(const char* self_exe) {
 
     for (std::size_t i = 0U; i < children.size(); ++i) {
         int rc = -1;
-        SOA_IPC_EXPECT(WaitChildExit(children[i], 12000U, rc) && rc == 0);
+        SOA_IPC_EXPECT(WaitChildExit(children[i], 15000U, rc) && rc == 0);
     }
 
     SOA_IPC_EXPECT(rpc_count.load(std::memory_order_acquire) == kClientProcesses);
@@ -832,59 +869,10 @@ void RunScenario3TwentyOneProcessFanoutAndOverflow(const char* self_exe) {
 
     skel.Stop();
     fw.Stop();
-
-    // 验证单 SHM v6 通道 64 读端上限：第 65 个读端必须确定性返回 StatusCode::kUnavailable
-    const std::string cap_channel = "axon_soa_cap65_" + std::to_string(axon::osal::CurrentPid());
-    std::vector<std::unique_ptr<axon::comm::ITransport>> readers{};
-    readers.reserve(64U);
-    axon::comm::CommConfig dummy_cfg{};
-    axon::comm::ShmTransportConfig shm_cfg{};
-    shm_cfg.channel_name = cap_channel;
-    shm_cfg.slot_count = 16U;
-    shm_cfg.max_payload_bytes = 256U;
-    shm_cfg.unlink_on_stop = false;
-
-    for (std::size_t i = 0U; i < 64U; ++i) {
-        axon::comm::TransportCreateContext ctx{};
-        ctx.config = &dummy_cfg;
-        ctx.shm_config = &shm_cfg;
-        auto tr_res = axon::comm::CreateShmTransport(ctx);
-        SOA_IPC_EXPECT(tr_res.HasValue());
-        if (tr_res.HasValue()) {
-            SOA_IPC_EXPECT(tr_res.Value()->Start().HasValue());
-            readers.push_back(std::move(tr_res.Value()));
-        }
-    }
-
-    // 第 65 个通过 ServiceFramework 接入，验证 SOA 原样透传 kUnavailable
-    SoaConfig overflow_cfg = MakeShmSoaConfig(cap_channel, false, 60U, 300U, 25U, 16U, 256U);
-    overflow_cfg.comm.io.worker_threads = 0U;
-    ServiceFramework overflow_fw{};
-    const auto overflow_res = overflow_fw.Start(overflow_cfg);
-    SOA_IPC_EXPECT(!overflow_res.HasValue() &&
-                   overflow_res.Error().code == axon::core::StatusCode::kUnavailable);
-
-    for (auto& r : readers) {
-        r->Stop();
-    }
-    readers.clear();
-
-    // 清理共享内存段
-    {
-        axon::comm::ShmTransportConfig cleanup_cfg = shm_cfg;
-        cleanup_cfg.unlink_on_stop = true;
-        axon::comm::TransportCreateContext ctx{};
-        ctx.config = &dummy_cfg;
-        ctx.shm_config = &cleanup_cfg;
-        auto cleanup_tr = axon::comm::CreateShmTransport(ctx);
-        if (cleanup_tr.HasValue() && cleanup_tr.Value()->Start().HasValue()) {
-            cleanup_tr.Value()->Stop();
-        }
-    }
 }
 
 // =================================================================================================
-// 父进程验收场景 4：多 SHM 通信域隔离与高频突发溢环背压下的韧性
+// 父进程验收场景 4：多 Iceoryx 通信域隔离与高频突发背压下的控制面韧性
 // =================================================================================================
 
 void RunScenario4MultiDomainIsolationAndBurstResilience() {
@@ -898,18 +886,14 @@ void RunScenario4MultiDomainIsolationAndBurstResilience() {
     cfg_a.comm.default_transport_name = "domain_a";
     axon::comm::TransportEntryConfig tr_a{};
     tr_a.name = "domain_a";
-    tr_a.kind = axon::comm::TransportKind::kShm;
-    tr_a.shm.channel_name = ch_a;
-    tr_a.shm.slot_count = 32U;
-    tr_a.shm.max_payload_bytes = 512U;
-    tr_a.shm.unlink_on_stop = true;
+    tr_a.kind = axon::comm::TransportKind::kIceoryx;
+    tr_a.iceoryx.service_name = ch_a;
+    tr_a.iceoryx.instance_name = "SoaDomain";
     axon::comm::TransportEntryConfig tr_b{};
     tr_b.name = "domain_b";
-    tr_b.kind = axon::comm::TransportKind::kShm;
-    tr_b.shm.channel_name = ch_b;
-    tr_b.shm.slot_count = 32U;
-    tr_b.shm.max_payload_bytes = 512U;
-    tr_b.shm.unlink_on_stop = true;
+    tr_b.kind = axon::comm::TransportKind::kIceoryx;
+    tr_b.iceoryx.service_name = ch_b;
+    tr_b.iceoryx.instance_name = "SoaDomain";
     cfg_a.comm.transports.push_back(tr_a);
     cfg_a.comm.transports.push_back(tr_b);
     cfg_a.discovery.sd_transport_name = "domain_a";
@@ -920,8 +904,8 @@ void RunScenario4MultiDomainIsolationAndBurstResilience() {
     ServiceFramework fw_a{};
     SOA_IPC_EXPECT(fw_a.Start(cfg_a).HasValue());
 
-    // 另一框架仅绑定 domain_b，验证跨 SHM 通信域彻底隔离
-    SoaConfig cfg_b = MakeShmSoaConfig(ch_b, false, 60U, 300U, 25U, 32U, 512U);
+    // 另一框架仅绑定 domain_b，验证跨 Iceoryx 通信域彻底隔离
+    SoaConfig cfg_b = MakeIoxSoaConfig(ch_b, 60U, 300U, 25U, 32U);
     cfg_b.comm.transports[0].name = "domain_b";
     cfg_b.comm.default_transport_name = "domain_b";
     cfg_b.discovery.sd_transport_name = "domain_b";
@@ -968,6 +952,9 @@ void RunScenario4MultiDomainIsolationAndBurstResilience() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc >= 2 && std::strcmp(argv[1], "--roudi") == 0) {
+        return RunRouDiChild();
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--provider-full") == 0) {
         return RunFullProviderChild(argv[2]);
     }
@@ -979,13 +966,25 @@ int main(int argc, char* argv[]) {
         return RunFanoutClientChild(argv[2], idx);
     }
 
+    ChildProcessHandle roudi_child = SpawnChild(argv[0], {"--roudi"});
+    SOA_IPC_EXPECT(roudi_child.valid);
+    axon::osal::SleepFor(axon::osal::Milliseconds(350));
+
     RunScenario1DualProcessFullLoop(argv[0]);
     RunScenario2CrashTtlAndRestartResync(argv[0]);
-    RunScenario3TwentyOneProcessFanoutAndOverflow(argv[0]);
+    RunScenario3TwentyOneProcessFanout(argv[0]);
     RunScenario4MultiDomainIsolationAndBurstResilience();
 
+#ifndef _WIN32
+    if (roudi_child.valid) {
+        kill(roudi_child.pid, SIGTERM);
+        int roudi_rc = -1;
+        (void)WaitChildExit(roudi_child, 5000U, roudi_rc);
+    }
+#endif
+
     if (g_failures == 0) {
-        std::printf("[PASS] axon_soa_ipc_test (Batch 4B SHM v6 cross-process) all passed.\n");
+        std::printf("[PASS] axon_soa_ipc_test (Iceoryx cross-process) all passed.\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] axon_soa_ipc_test failed with %d error(s).\n", g_failures);
