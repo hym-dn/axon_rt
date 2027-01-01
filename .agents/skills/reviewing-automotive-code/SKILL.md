@@ -11,7 +11,7 @@ description: >-
 
 ## 快速开始
 
-对任意变更集或模块执行代码评审时，先运行 `verifying-axon-quality` 的静态门禁脚本（`check_cleanroom.py` + `check_coding_redlines.py`）获取机械基线，再对照 [references/review-checklist.md](references/review-checklist.md) 逐项深度审计，按 **Blocker（P0/P1 阻塞合并）/ Warning（P2 建议修复）/ Suggestion（优化建议）** 分级输出结论。
+对任意变更集或模块执行代码评审时，先运行 `verifying-axon-quality` 的静态门禁脚本（`check_cleanroom.py` + `check_coding_redlines.py`）与 `auditing-sdk-parity-and-resilience` 的生产韧性扫描脚本（`check_production_resilience.py`）获取机械基线，再对照 [references/review-checklist.md](references/review-checklist.md) 逐项深度审计，按 **Blocker（P0/P1 阻塞合并）/ Warning（P2 建议修复）/ Suggestion（优化建议）** 分级输出结论。
 
 ## 执行步骤
 
@@ -30,7 +30,7 @@ description: >-
 
 - **禁止**泛泛而谈的“代码不错”，每条结论必须对应具体代码位置与工程证据。
 - **禁止**接受代码注释对硬红线的“自我豁免”（如注释声称“此处 `std::function` / `std::string` 仅注册期或低频回调可忽略”），除非 `docs/coding-standard.md` 已有正式豁免条款。
-- 发现以下任一情况必须标记为 **Blocker**：公开 API 抛异常、热路径或回调分派存在堆分配/预分配槽位含动态成员、存在无生产消费方的空壳公开类型/死配置字段、`static_cast<void>` 丢弃 `Result`、数据竞争/死锁/UAF/ABA、缓冲区越界、破坏单向依赖、洁净室违规。
+- 发现以下任一情况必须标记为 **Blocker**：公开 API 抛异常、热路径或回调分派存在堆分配/预分配槽位含动态成员、存在无生产消费方的空壳公开类型/死配置字段、`static_cast<void>` 丢弃 `Result`、数据竞争/死锁/UAF/ABA、缓冲区越界、破坏单向依赖、洁净室违规、**未经用户批准静默删减双参考基线能力**、**硬编码不可配池容量/缺失背压策略/单一丢帧桶/单通道无上限抽干队头阻塞/热路径懒创建 LRU 抖动/空壳 `kDegraded` 状态**。
 
 ## 参考资料
 

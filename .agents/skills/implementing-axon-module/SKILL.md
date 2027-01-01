@@ -15,7 +15,9 @@ description: >-
 
 ## 执行步骤
 
-1. **核对设计与层间契约**：阅读 `axon_rt/docs/modules/<module>.md`（若尚不存在，先使用 `designing-cleanroom-architecture` 输出设计文档）以及 [references/layer-contracts.md](references/layer-contracts.md)。若发现设计文档中的热路径/回调参数/预分配槽位误用了 `std::string` / `std::vector` / `std::function`，**必须先修正设计文档再编码，严禁照抄缺陷签名**。
+1. **核对设计与层间契约**：阅读 `axon_rt/docs/modules/<module>.md`（若尚不存在，先使用 `designing-cleanroom-architecture` 输出含《参考基线能力对照矩阵》的设计文档）以及 [references/layer-contracts.md](references/layer-contracts.md)。若发现设计文档存在以下任一缺陷，**必须先修正设计文档再编码，严禁照抄缺陷签名或静默删减能力**：
+   - 热路径/回调参数/预分配槽位误用了 `std::string` / `std::vector` / `std::function`；
+   - 缺少双参考基线能力对照矩阵，或擅自删减了参考基线的配置化容量、背压流控、细分监控指标或故障降级路径。
 2. **按半小时人工评审量切分批次（严守按批零死符号铁律）**：
    - 将模块拆分为多个独立可验证的批次，**每批严格控制在 1~2 个高内聚组件、约 400~650 行有效实现代码**（匹配约 30 分钟人工深度评审节奏），严禁一次性倾倒整个大模块。
    - **按批剪裁公开头文件**：每一批**只能**在 `include/axon/<module>/` 中合入本批 `src/` 生产代码已有真实读写消费路径的公开头文件、类型、枚举与配置字段（**仅在 `tests/` 单测中构造或序列化不算生产消费**）。后续批次才消费的类型必须暂缓合入，并在 `docs/modules/<module>.md` 目录树中显式标注 `[Batch N 已落地]` / `[Batch M 规划，随实现合入]`。
@@ -36,6 +38,11 @@ description: >-
      - **嵌套回调自重入与跨后端归属校验**：线程局部重入检测严禁使用单指针覆盖（须用栈链表 `thread_local Scope*` 支持嵌套 `A → B → Unsubscribe(A)`，且按具体实例/池指针精确比对）；`CommitSendBuffer` 等接收不透明 `const void* OwnerPtr` 的接口严禁盲目 `static_cast` 解引用，必须先在本实例缓存中以原始指针地址核验归属；
      - **三方库 FATAL / 长阻塞与端口上限前置拦截**：凡三方库在守护进程未启动、非法标识符（如 `/leading_slash`）或端口超限时可能阻塞数十秒或触发 `FATAL`/`std::terminate`，必须在入口校验全部非法字符与真实容量上限（如 `min(MAX_SUBSCRIBERS, MAX_NUMBER_OF_ATTACHMENTS_PER_WAITSET - 1)`），并以静默非阻塞方式探测守护进程存活（如 `isOutdated()`，严禁发送未知进程心跳包污染守护进程日志），缺失时快速返回 `kUnavailable`；
      - **启动并发停机与缓存停机阻断**：`Start()` 须在进入 `kStarting` 前清停机标记并在初始化后复核，严禁吞掉启动并发的 `RequestStopAsync()`；`Stop()` 须在缓存锁内置停机标志阻断并发懒创建。
+   - **生产级容量、背压、可观测性与调度韧性铁律（详见 `auditing-sdk-parity-and-resilience`）**：
+     - **容量配置化与启动预分配**：严禁在 `.cpp` 匿名命名空间拍脑袋写死内存池、租约池、派发槽、大帧档位或路由容量；必须由配置结构体驱动并在 `Start()`/`Init()` 一次性预分配（热路径仍零堆），支持全局默认 + Per-Topic/Per-Service 覆盖；
+     - **显式背压与原生能力透传**：队列/池满禁止仅静默 drop，须提供可配过载策略（`BlockWithTimeout` / `DiscardOldest` / `RejectImmediate`）并透传底层传输栈原生背压选项；
+     - **细分监控指标与错误语义**：禁止把 MemPool 满、本地租约/派发池满、执行器拒收、帧头校验失败全揉进同一个 `dropped_frames` 或 `kBufferTooSmall`，须提供分因失败计数与池当前/高水位指标；
+     - **公平调度、服务发现预热与降级闭环**：单接收线程/事件循环严禁对单通道无上限 `while(Take())` 抽干（必须设 `max_batch_per_channel` 防队头阻塞）；带服务发现的后端禁止热路径懒创建 + LRU 淘汰且热路径不得跨通道争抢全局锁；已定义的 `kDegraded` 等故障态须具备真实检测与恢复迁移路径。
    - **Conan / CMake 依赖卫生**：`conanfile.py` 严禁擅改既有选项名或合入当前阶段无消费方的选项；平台不兼容的依赖须在 `requirements()` 中按 OS 过滤以确保 `validate()` 报错真实可达；运行面配置模板（如 `roudi_config.toml`）须同时接入 CMake `install()` 与测试真实解析加载（禁止测试跳过模板改用 `setDefaults()`）。
    - **严禁 `static_cast<void>` 吞返回值**：禁止对任何返回 `Result`、`ErrorCode` 或状态布尔值的调用使用 `static_cast<void>(...)` 或 `(void)...`；容量已前置校验的 `StaticVector::PushBack` 等统一封装 `AppendChecked`（`AXON_ASSERT(res.HasValue())`），`CancelTimer` 等仅在 `CancelTimerChecked` 中断言放行文档化的预期竞态码（如 `kNotFound`）。
    - **定宽类型与格式纪律**：循环下标、重试次数与协议字段统一使用 `std::size_t` / `<cstdint>` 定宽整型（禁混入裸 `int`）；所有文件保持 `<= 100` 列、4 空格缩进、0 Tab、0 行尾空白。
@@ -47,8 +54,8 @@ description: >-
      - 所有变长字段（服务名、传输名、方法名、事件名、主题名）均须同时传入 `> 32B` 长字符串绕过全平台 SSO，并完整覆盖：**编解码/路由 + 稳态收发/心跳/续租/TTL 巡检 + 查询即时回播 + 初始快照回调 + 全部状态边沿跃迁回调**，断言分配次数严格为 `0`。对于冷路径注册后投递到 `EventLoop` 的异步初始快照任务（`*SnapshotTask`），须采用 **`EventLoop` 屏障暂停 → 外部完成冷路径注册 → 开启全局 `operator new` 守卫 → 放行屏障** 的测法。
    - **跨进程测试健壮性**：进程就绪同步须用 `pipe` 等显式握手替代固定 `SleepFor`；强杀回收测试须先严格校验全部借用成功并实证目标内存池已 100% 耗尽（杜绝假阳性），子进程须带自退出看门狗防测试异常遗留孤儿进程。
 6. **执行自动化红线门禁与独立 Red-Team 自审**：
-   - 调用 `verifying-axon-quality` 依次运行 `check_cleanroom.py`、**`check_coding_redlines.py`**（拦截列宽/空白/`static_cast<void>`/缺失 `@return`/死公开类型/热路径动态成员）、CMake 零告警构建与 CTest。
-   - 交付人工评审前，**必须拉起独立只读子 Agent（干净上下文）**按 `reviewing-automotive-code` 完成量产 Red-Team 自审，清零全部 P0/P1（Blocker/Warning）。
+   - 调用 `verifying-axon-quality` 依次运行 `check_cleanroom.py`、**`check_coding_redlines.py`**（拦截列宽/空白/`static_cast<void>`/缺失 `@return`/死公开类型/热路径动态成员）、**`check_production_resilience.py`**（拦截硬编码池容量/无界抽干循环/单一丢帧桶/缺失降级路径）、CMake 零告警构建与 CTest。
+   - 交付人工评审前，**必须拉起独立只读子 Agent（干净上下文）**按 `reviewing-automotive-code` 与 `auditing-sdk-parity-and-resilience` 完成量产 Red-Team 自审，清零全部 P0/P1（Blocker/Warning）。
 7. **交付人工评审材料并暂停等待审批**：
    - 向用户提供本批改动的**架构/并发框图（Mermaid）、设计说明、关键风险自查结论与逐行评审导航**，暂停等待用户审批通过后再开启下一批。
 

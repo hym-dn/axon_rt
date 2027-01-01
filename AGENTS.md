@@ -43,7 +43,8 @@
 本项目的可复用工作流位于 `.agents/skills/`，严格遵循 Anthropic *Introduction to Agent Skills* 渐进披露规范：
 
 - `navigating-axon-architecture`：目录结构说明、分层架构解读、模块归属判定与架构文档同步
-- `designing-cleanroom-architecture`：基于参考架构做洁净室需求提炼与模块详细设计
+- `designing-cleanroom-architecture`：基于双参考基线做洁净室需求提炼、能力对照矩阵与模块详细设计
+- `auditing-sdk-parity-and-resilience`：双参考基线功能完整性（禁止静默删减）与生产级系统韧性（容量配置化、背压流控、细分监控水位、调度公平、降级闭环）专项审计
 - `scaffolding-axon-module`：创建新的 AxonRT 模块与标准目录/CMake 骨架
 - `authoring-idl-and-codegen`：定义 SOA 服务接口（IDL）、驱动代码生成与版本兼容性检查
 - `implementing-axon-module`：按车载规范实现各分层模块（`core`/`serde`/`comm`/`soa`/`platform`/`hal`）的 C++17/C 代码与单元测试

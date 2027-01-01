@@ -1,6 +1,6 @@
 # AxonRT Agent Skills 架构说明
 
-> 本文档说明 `axon_rt` 项目中 AI 协作规范（`AGENTS.md`）与模块化技能库（`.agents/skills/`）的整体架构、三层渐进披露机制、9 个内置 Skill 的职责分工及研发闭环协作方式。
+> 本文档说明 `axon_rt` 项目中 AI 协作规范（`AGENTS.md`）与模块化技能库（`.agents/skills/`）的整体架构、三层渐进披露机制、10 个内置 Skill 的职责分工及研发闭环协作方式。
 
 ---
 
@@ -31,13 +31,14 @@ axon_rt/
 
 ## 2. 研发全生命周期协作全景
 
-当前内置的 **9 个 Skill** 按软件研发闭环划分为五个阶段，彼此职责正交、上下游衔接：
+当前内置的 **10 个 Skill** 按软件研发闭环划分为五个阶段，彼此职责正交、上下游衔接：
 
 ```mermaid
 flowchart TD
     subgraph S1["1. 导航与设计"]
         NAV["navigating-axon-architecture<br/>架构导航 / 目录归属 / 文档同步"]
-        DES["designing-cleanroom-architecture<br/>洁净室需求提炼 / 模块详细设计"]
+        DES["designing-cleanroom-architecture<br/>双基线洁净室需求提炼 / 模块详细设计"]
+        AUD["auditing-sdk-parity-and-resilience<br/>双基线功能完整性 / 生产韧性审计"]
     end
 
     subgraph S2["2. 脚手架与契约"]
@@ -60,11 +61,13 @@ flowchart TD
     end
 
     NAV --> DES
-    DES --> SCAF
-    DES --> IDL
+    DES --> AUD
+    AUD --> SCAF
+    AUD --> IDL
     SCAF --> IMPL
     IDL --> IMPL
     IMPL --> REV
+    IMPL --> AUD
     IMPL --> VER
     REV --> VER
     VER --> BENCH
@@ -78,7 +81,8 @@ flowchart TD
 | 阶段 | Skill 名称 | 核心职责与典型触发场景 | 环境依赖（`compatibility`） | 附带 Level 3 资源 |
 | :--- | :--- | :--- | :--- | :--- |
 | **导航与设计** | `navigating-axon-architecture` | 解读目录结构与单向分层依赖、判定新文件归属；目录变更后同步维护 `README.md`、`docs/architecture.md`、`docs/roadmap.md` | 无 | 直接复用 `docs/architecture.md`、`docs/roadmap.md` |
-| **导航与设计** | `designing-cleanroom-architecture` | 以两阶段洁净室隔离方式提炼工程需求，产出 `docs/modules/<module>.md` 模块详细设计文档 | 无 | `references/module-mapping.md` |
+| **导航与设计** | `designing-cleanroom-architecture` | 以两阶段洁净室隔离方式从双参考基线提炼工程需求，产出含能力对照矩阵的 `docs/modules/<module>.md` 设计文档 | 无 | `references/module-mapping.md` |
+| **导航与设计 / 门禁** | `auditing-sdk-parity-and-resilience` | 对标双参考基线审计功能完整性（禁止静默删减）与生产级韧性（容量配置化、背压流控、监控水位、防队头阻塞、降级闭环） | `python3` | `references/parity-matrix-template.md`<br/>`references/production-resilience-rules.md`<br/>`scripts/check_production_resilience.py` |
 | **脚手架与契约** | `scaffolding-axon-module` | 一键生成符合规范的新模块目录、`CMakeLists.txt`、中文 Doxygen 头文件模板与源文件骨架 | `python3` | `scripts/new_module.py`<br/>`assets/CMakeLists.txt.tpl`<br/>`assets/module_header.h.tpl` |
 | **脚手架与契约** | `authoring-idl-and-codegen` | 遵循 Contract-First 编写/评审 SOA IDL，检查主/次版本兼容性，驱动 `tools/` 生成强类型 Proxy/Skeleton | 无 | `references/idl-evolution-rules.md` |
 | **核心实现** | `implementing-axon-module` | 按 `docs/coding-standard.md`（无异常 `Result<T>`、热路径零堆分配、中文 Doxygen）实现全部分层模块（`core`/`serde`/`comm`/`soa`/`platform`/`hal`） | 无 | `references/layer-contracts.md` |
