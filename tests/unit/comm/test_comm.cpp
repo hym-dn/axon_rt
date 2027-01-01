@@ -1451,9 +1451,21 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
             auto r6 = axon::comm::CreateIceoryxTransport(iox_ctx);
             AXON_EXPECT(!r6.HasValue() &&
                         r6.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            axon::comm::IceoryxTopicConfig ov_bad_hist{};
+            ov_bad_hist.topic = "bad/hist";
+            ov_bad_hist.override_subscriber_queue_capacity = true;
+            ov_bad_hist.subscriber_queue_capacity = 4U;
+            ov_bad_hist.override_history_request = true;
+            ov_bad_hist.history_request = 8U;
+            bad_cfg.topic_overrides.push_back(ov_bad_hist);
+            auto r7 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r7.HasValue() &&
+                        r7.Error().code == axon::core::StatusCode::kInvalidArgument);
         }
 
-        // InProcTransport 配置化 Slab（含自定义大帧档位）、背压与细分水位/失败指标验证
+        // InProcTransport 配置化 Slab（含自定义大帧档位）、跨档位背压唤醒、停机免污染与细分指标
         {
             axon::comm::InProcTransportConfig bad_ip{};
             bad_ip.dispatch_pool_capacity = 0U;
@@ -1462,6 +1474,20 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
             auto bad_ip_res = axon::comm::CreateInProcTransport(ip_ctx);
             AXON_EXPECT(!bad_ip_res.HasValue() &&
                         bad_ip_res.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            // 非法 Slab 非递增档位、订阅上限超 64、超时超上限拦截
+            bad_ip = axon::comm::InProcTransportConfig{};
+            bad_ip.slab_tiers = {{4096U, 2U}, {256U, 2U}};
+            AXON_EXPECT(!axon::comm::CreateInProcTransport(ip_ctx).HasValue());
+
+            bad_ip = axon::comm::InProcTransportConfig{};
+            bad_ip.max_subscribers_per_topic = 65U;
+            AXON_EXPECT(!axon::comm::CreateInProcTransport(ip_ctx).HasValue());
+
+            bad_ip = axon::comm::InProcTransportConfig{};
+            bad_ip.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+            bad_ip.pool_overflow_timeout_ms = 2000U;
+            AXON_EXPECT(!axon::comm::CreateInProcTransport(ip_ctx).HasValue());
 
             axon::comm::InProcTransportConfig custom_ip{};
             custom_ip.slab_tiers = {{256U, 2U}, {2U * 1024U * 1024U, 1U}};
@@ -1495,6 +1521,48 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
                                                    ip_m.header_decode_errors);
             big_loan.Value().Abort();
             ip_tr->Stop();
+
+            // P1-1 回归：多档 Slab 阻塞等待 tier0，释放 tier1 应立刻跨档位唤醒借用成功
+            axon::comm::InProcTransportConfig xtier_cfg{};
+            xtier_cfg.slab_tiers = {{256U, 1U}, {4096U, 1U}};
+            xtier_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+            xtier_cfg.pool_overflow_timeout_ms = 500U;
+            ip_ctx.inproc_config = &xtier_cfg;
+            auto xtr = axon::comm::CreateInProcTransport(ip_ctx).Value();
+            AXON_EXPECT(xtr->Start().HasValue());
+            auto hold_t0 = xtr->LoanSendBuffer("inproc/xt", 128U);
+            auto hold_t1 = xtr->LoanSendBuffer("inproc/xt", 1024U);
+            AXON_EXPECT(hold_t0.HasValue() && hold_t1.HasValue());
+            std::thread releaser([&]() {
+                axon::osal::SleepFor(axon::osal::Milliseconds(15));
+                hold_t1.Value().Abort();
+            });
+            auto borrowed_from_t1 = xtr->LoanSendBuffer("inproc/xt", 128U);
+            releaser.join();
+            AXON_EXPECT(borrowed_from_t1.HasValue());
+            borrowed_from_t1.Value().Abort();
+            hold_t0.Value().Abort();
+
+            // P2-3 回归：阻塞等待中被 RequestStopAsync() 唤醒应返回 kUnavailable 且不污染过载指标
+            auto stop_t0 = xtr->LoanSendBuffer("inproc/stop", 128U);
+            auto stop_t1 = xtr->LoanSendBuffer("inproc/stop", 1024U);
+            AXON_EXPECT(stop_t0.HasValue() && stop_t1.HasValue());
+            const auto before_stop_m = xtr->SnapshotMetrics();
+            std::thread stopper([&]() {
+                axon::osal::SleepFor(axon::osal::Milliseconds(15));
+                xtr->RequestStopAsync();
+            });
+            auto woken_res = xtr->LoanSendBuffer("inproc/stop", 128U);
+            stopper.join();
+            AXON_EXPECT(!woken_res.HasValue() &&
+                        woken_res.Error().code == axon::core::StatusCode::kUnavailable);
+            const auto after_stop_m = xtr->SnapshotMetrics();
+            AXON_EXPECT(after_stop_m.loan_failures == before_stop_m.loan_failures);
+            AXON_EXPECT(after_stop_m.flow_control_triggered ==
+                        before_stop_m.flow_control_triggered);
+            stop_t0.Value().Abort();
+            stop_t1.Value().Abort();
+            xtr->Stop();
         }
     }
 

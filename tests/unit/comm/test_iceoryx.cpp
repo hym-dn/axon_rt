@@ -1127,6 +1127,12 @@ void TestResiliencePoolsPrewarmAndWatermarks() {
     prewarm_ov.subscriber_queue_capacity = 16U;
     prewarm_ov.override_history_request = true;
     prewarm_ov.history_request = 0U;
+    prewarm_ov.override_history_capacity = true;
+    prewarm_ov.history_capacity = 1U;
+    prewarm_ov.override_queue_full_policy = true;
+    prewarm_ov.queue_full_policy = axon::comm::IceoryxQueueFullPolicy::kDiscardOldest;
+    prewarm_ov.override_consumer_too_slow_policy = true;
+    prewarm_ov.consumer_too_slow_policy = axon::comm::IceoryxConsumerTooSlowPolicy::kDiscardOldest;
     prewarm_ov.prewarm_publisher = true;
     cfg.topic_overrides.push_back(prewarm_ov);
 
@@ -1137,6 +1143,20 @@ void TestResiliencePoolsPrewarmAndWatermarks() {
     AXON_IOX_EXPECT(tr_res.HasValue());
     auto tr = std::move(tr_res.Value());
     AXON_IOX_EXPECT(tr->Start().HasValue());
+
+    // P1-2 回归：在 kInline 接收线程回调内调用 Start() 必须直接返回 kInvalidArgument（防自 join）
+    std::atomic<bool> inline_start_rejected{false};
+    AXON_IOX_EXPECT(tr->Subscribe(
+                          "iox/resil/inline_start_guard",
+                          [&](const axon::comm::FrameView&) noexcept {
+                              const auto st = tr->Start();
+                              if (!st.HasValue() &&
+                                  st.Error().code == axon::core::StatusCode::kInvalidArgument) {
+                                  inline_start_rejected.store(true, std::memory_order_release);
+                              }
+                          },
+                          axon::comm::DispatchMode::kInline)
+                        .HasValue());
 
     std::atomic<std::uint32_t> rx_count{0U};
     AXON_IOX_EXPECT(tr->Subscribe(
@@ -1150,6 +1170,14 @@ void TestResiliencePoolsPrewarmAndWatermarks() {
     // 触发其他临时主题的 LRU 淘汰，验证 pinned prewarm 通道不被驱逐且仍可正常零堆收发
     const std::array<std::uint8_t, 8U> payload{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
     axon::comm::FrameHeader hdr{};
+    PublishUntil(
+        [&]() {
+            (void)tr->Publish("iox/resil/inline_start_guard", hdr,
+                              axon::core::ConstByteSpan(payload.data(), payload.size()));
+        },
+        [&]() { return inline_start_rejected.load(std::memory_order_acquire); });
+    AXON_IOX_EXPECT(inline_start_rejected.load(std::memory_order_acquire));
+
     AXON_IOX_EXPECT(
         tr->Publish("iox/resil/ephemeral_a", hdr,
                     axon::core::ConstByteSpan(payload.data(), payload.size()))
@@ -1203,7 +1231,7 @@ void TestBackpressureExhaustionAndStopWakeup() {
     cfg.instance_name = "bp_01";
     cfg.rx_lease_pool_capacity = 1U;
     cfg.rx_dispatch_pool_capacity = 1U;
-    cfg.max_batch_per_channel = 4U;
+    cfg.max_batch_per_channel = 2U;
     cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
     cfg.pool_overflow_timeout_ms = 20U;
 
@@ -1256,7 +1284,12 @@ void TestBackpressureExhaustionAndStopWakeup() {
                     bp_m.loan_failures + bp_m.lease_pool_exhausted + bp_m.dispatch_pool_exhausted +
                         bp_m.executor_rejected + bp_m.header_decode_errors);
 
-    // 放行回调并停机，验证 Stop() 及时唤醒无死锁
+    // P2-3/P2-4 回归：保持 hold_gate 阻塞期间再灌包让 RX 线程进入 WaitFor，随后直接触发
+    // RequestStopAsync() 验证 NotifyStop() 立刻唤醒 RX 线程，再放行回调完成 Stop()
+    (void)tr->Publish("iox/bp/block_test", hdr,
+                      axon::core::ConstByteSpan(payload.data(), payload.size()));
+    axon::osal::SleepFor(axon::osal::Milliseconds(5));
+    tr->RequestStopAsync();
     hold_gate.store(false, std::memory_order_release);
     tr->Stop();
     loop.Stop();

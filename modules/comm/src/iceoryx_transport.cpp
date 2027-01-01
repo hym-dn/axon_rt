@@ -758,25 +758,35 @@ struct RxAsyncPools : public std::enable_shared_from_this<RxAsyncPools> {
      * @param raw_chunk Iceoryx `take()` 返回的共享内存样本指针。
      * @param initial_refs 初始引用计数（等于共享该样本的异步订阅者数）。
      * @param wait_budget 本次允许的最大背压等待时长（0 表示非阻塞尝试）。
-     * @param flow_ctrl_hit 若触发池满背压等待则置为 `true`。
-     * @return 成功返回租约索引，池满返回 `kInvalidPoolIdx`。
+     * @param flow_ctrl_hit 若触发非停机态池满背压等待则置为 `true`。
+     * @param woken_by_stop 若因停机信号提前唤醒退出则置为 `true`。
+     * @return 成功返回租约索引，停机或池满返回 `kInvalidPoolIdx`。
      */
     [[nodiscard]] std::uint32_t AcquireLease(const std::shared_ptr<SubChannel>& ch,
                                              const void* raw_chunk, std::uint32_t initial_refs,
                                              axon::osal::Nanoseconds wait_budget,
-                                             bool& flow_ctrl_hit) noexcept {
+                                             bool& flow_ctrl_hit, bool& woken_by_stop) noexcept {
         flow_ctrl_hit = false;
+        woken_by_stop = false;
         std::uint32_t idx = kInvalidPoolIdx;
         {
             axon::osal::UniqueLock lock(lease_mutex);
+            if (stopping.load(std::memory_order_acquire)) {
+                woken_by_stop = true;
+                return kInvalidPoolIdx;
+            }
             if (lease_free_head == kInvalidPoolIdx) {
                 if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout &&
-                    wait_budget.count() > 0LL && !stopping.load(std::memory_order_acquire)) {
-                    flow_ctrl_hit = true;
+                    wait_budget.count() > 0LL) {
                     const bool ready = lease_cv.WaitFor(lock, wait_budget, [this]() noexcept {
                         return lease_free_head != kInvalidPoolIdx ||
                                stopping.load(std::memory_order_acquire);
                     });
+                    if (stopping.load(std::memory_order_acquire)) {
+                        woken_by_stop = true;
+                        return kInvalidPoolIdx;
+                    }
+                    flow_ctrl_hit = true;
                     if (!ready || lease_free_head == kInvalidPoolIdx) {
                         return kInvalidPoolIdx;
                     }
@@ -828,23 +838,34 @@ struct RxAsyncPools : public std::enable_shared_from_this<RxAsyncPools> {
      * @brief 从预分配派发槽位池借出 1 个 POD 槽位。
      *
      * @param wait_budget 本次允许的最大背压等待时长（0 表示非阻塞尝试）。
-     * @param flow_ctrl_hit 若触发池满背压等待则置为 `true`。
-     * @return 成功返回槽位指针，池满返回 `nullptr`。
+     * @param flow_ctrl_hit 若触发非停机态池满背压等待则置为 `true`。
+     * @param woken_by_stop 若因停机信号提前唤醒退出则置为 `true`。
+     * @return 成功返回槽位指针，停机或池满返回 `nullptr`。
      */
     [[nodiscard]] RxDispatchSlot* AcquireDispatchSlot(axon::osal::Nanoseconds wait_budget,
-                                                      bool& flow_ctrl_hit) noexcept {
+                                                      bool& flow_ctrl_hit,
+                                                      bool& woken_by_stop) noexcept {
         flow_ctrl_hit = false;
+        woken_by_stop = false;
         std::uint32_t idx = kInvalidPoolIdx;
         {
             axon::osal::UniqueLock lock(dispatch_mutex);
+            if (stopping.load(std::memory_order_acquire)) {
+                woken_by_stop = true;
+                return nullptr;
+            }
             if (dispatch_free_head == kInvalidPoolIdx) {
                 if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout &&
-                    wait_budget.count() > 0LL && !stopping.load(std::memory_order_acquire)) {
-                    flow_ctrl_hit = true;
+                    wait_budget.count() > 0LL) {
                     const bool ready = dispatch_cv.WaitFor(lock, wait_budget, [this]() noexcept {
                         return dispatch_free_head != kInvalidPoolIdx ||
                                stopping.load(std::memory_order_acquire);
                     });
+                    if (stopping.load(std::memory_order_acquire)) {
+                        woken_by_stop = true;
+                        return nullptr;
+                    }
+                    flow_ctrl_hit = true;
                     if (!ready || dispatch_free_head == kInvalidPoolIdx) {
                         return nullptr;
                     }
@@ -1047,6 +1068,12 @@ public:
      *         运行时或线程启动失败返回 `kInternalError`。
      */
     [[nodiscard]] axon::core::Result<void> Start() noexcept override {
+        // 严禁在接收线程或受管回调线程内重入 Start()（防止对自身 rx_thread_ 自 join 异常）
+        if (IsInTransportThread() || IsOnCallbackThread()) {
+            return axon::core::Result<void>::Err(
+                MakeCommError(axon::core::StatusCode::kInvalidArgument));
+        }
+
         axon::osal::UniqueLock lock(lifecycle_mutex_);
         // 串行化并发 Start / Stop，并接管清理此前 RequestStopAsync() 遗留的未汇合线程
         while (starting_ || stopping_.load(std::memory_order_acquire)) {
@@ -2180,11 +2207,13 @@ private:
         };
 
         std::uint32_t lease_idx = kInvalidPoolIdx;
+        bool lease_woken_by_stop = false;
         if (async_count > 0U && pools != nullptr) {
             bool lease_fc_hit = false;
             // +1 引用确保在下方同步 kInline 回调执行期间样本不会被异步线程提前释放
             lease_idx = pools->AcquireLease(ch, raw_chunk, async_count + 1U,
-                                            remaining_wait_budget(), lease_fc_hit);
+                                            remaining_wait_budget(), lease_fc_hit,
+                                            lease_woken_by_stop);
             if (lease_fc_hit) {
                 counters_.flow_control_triggered.fetch_add(1U, std::memory_order_relaxed);
             }
@@ -2202,20 +2231,25 @@ private:
                 continue;
             }
             if (lease_idx == kInvalidPoolIdx) {
-                counters_.lease_pool_exhausted.fetch_add(1U, std::memory_order_relaxed);
+                if (!lease_woken_by_stop) {
+                    counters_.lease_pool_exhausted.fetch_add(1U, std::memory_order_relaxed);
+                }
                 continue;
             }
 
             bool dispatch_fc_hit = false;
-            RxDispatchSlot* slot =
-                pools->AcquireDispatchSlot(remaining_wait_budget(), dispatch_fc_hit);
+            bool dispatch_woken_by_stop = false;
+            RxDispatchSlot* slot = pools->AcquireDispatchSlot(
+                remaining_wait_budget(), dispatch_fc_hit, dispatch_woken_by_stop);
             if (dispatch_fc_hit) {
                 counters_.flow_control_triggered.fetch_add(1U, std::memory_order_relaxed);
             }
             if (slot == nullptr) {
                 frame_wait_exhausted = true;
                 pools->ReleaseLease(lease_idx);
-                counters_.dispatch_pool_exhausted.fetch_add(1U, std::memory_order_relaxed);
+                if (!dispatch_woken_by_stop) {
+                    counters_.dispatch_pool_exhausted.fetch_add(1U, std::memory_order_relaxed);
+                }
                 continue;
             }
             const std::uint32_t slot_idx = slot->pool_index;

@@ -8,10 +8,11 @@
  * 中的临时 `std::string` 分配；
  * 2. 严禁持锁回调：`Publish()` 在读锁内使用栈上 `axon::core::StaticVector`
  * 快照匹配槽位，释放读锁后再派发；
- * 3. 热路径零堆分配（AUTOSAR C++14 A18-5-5）：启动阶段一次性预分配固定容量的 3 档分级 Slab 池
- *    （4 KiB / 64 KiB / 1 MiB）与 `DispatchSlot` 异步派发槽位池（拥有型智能指针分离至并行定长
- *    `*_owners` 数组）；投递给 `EventLoop` / `ThreadPool` 的任务 lambda 仅捕获单指针（8B），
- *    编译期静态断言保证落入 `std::function` SBO，全尺寸稳态热路径零堆分配；
+ * 3. 热路径零堆分配（AUTOSAR C++14 A18-5-5）：启动阶段按 `InProcTransportConfig` 一次性预分配
+ *    分级 Slab 池（默认 4 KiB / 64 KiB / 1 MiB，可按配置扩展至 `kMaxFramePayloadSize`）与
+ *    `DispatchSlot` 异步派发槽位池（拥有型智能指针分离至启动期预分配的并行 `*_owners` 向量）；
+ *    投递给 `EventLoop` / `ThreadPool` 的任务 lambda 仅捕获单指针（8B），编译期静态断言保证落入
+ *    `std::function` SBO，全尺寸稳态热路径零堆分配；
  * 4. 闭嘴原则：`Unsubscribe()` / `Stop()` 在写锁内将槽位标记失活并移出路由表，释放写锁后等待
  *    该槽位在途回调计数 `inflight_count` 归零，确保返回后不再触发任何回调；
  * 5. 嵌套与自退订保护：通过线程局部 `g_active_callback_token` 支持 `kInline` 嵌套回调，并在
@@ -264,8 +265,6 @@ thread_local const AsyncPools* g_active_inproc_pool = nullptr;
  */
 struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     struct SlabTier {
-        axon::osal::Mutex mutex{};
-        axon::osal::ConditionVariable cv{};
         std::uint32_t free_head{kInvalidPoolIndex};
         std::size_t max_bytes{0U};
     };
@@ -282,16 +281,18 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
      * @return 预分配并初始化空闲链表成功返回 `true`，内存不足或配置溢出返回 `false`。
      */
     [[nodiscard]] bool Init(const InProcTransportConfig& cfg) noexcept {
-        std::vector<InProcSlabTierConfig> effective_tiers = cfg.slab_tiers;
-        if (effective_tiers.empty()) {
-            try {
+        std::vector<InProcSlabTierConfig> effective_tiers{};
+        try {
+            if (cfg.slab_tiers.empty()) {
                 effective_tiers.push_back(InProcSlabTierConfig{4096U, 256U});
                 effective_tiers.push_back(InProcSlabTierConfig{65536U, 32U});
                 effective_tiers.push_back(
                     InProcSlabTierConfig{static_cast<std::uint32_t>(kInProcMaxPayloadBytes), 4U});
-            } catch (...) {
-                return false;
+            } else {
+                effective_tiers = cfg.slab_tiers;
             }
+        } catch (...) {
+            return false;
         }
 
         std::size_t total_arena_bytes = 0U;
@@ -378,62 +379,80 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     }
 
     /**
-     * @brief 从匹配档位借用一个空白 `FrameBlock`（支持池满超时背压等待与水位统计）。
+     * @brief 在已持有 `frame_mutex` 状态下查找 `>= start_tier` 的首个空闲档位索引。
+     *
+     * @param start_tier 最小可容纳档位索引。
+     * @return 找到返回档位索引，全部档位均满返回 `kInvalidPoolIndex`。
+     */
+    [[nodiscard]] std::uint32_t FindFreeTierLocked(std::uint32_t start_tier) const noexcept {
+        for (std::uint32_t t = start_tier; t < static_cast<std::uint32_t>(tier_count); ++t) {
+            if (tiers[t].free_head != kInvalidPoolIndex) {
+                return t;
+            }
+        }
+        return kInvalidPoolIndex;
+    }
+
+    /**
+     * @brief 从匹配档位借用一个空白 `FrameBlock`（支持跨档位池级背压等待与水位统计）。
      *
      * @param payload_size 期望写入的载荷字节数。
      * @param initial_refs 槽位的初始原子引用计数。
      * @param wait_budget 允许的最大背压等待时长（0 表示非阻塞尝试）。
-     * @param flow_ctrl_hit 若触发池满背压等待则置为 `true`。
-     * @return 成功返回借出的 `FrameBlock*`；载荷超限或各可用档位均已耗尽返回 `nullptr`。
+     * @param flow_ctrl_hit 若触发非停机态池满背压等待则置为 `true`。
+     * @param woken_by_stop 若因停机信号提前唤醒退出则置为 `true`。
+     * @return 成功返回借出的 `FrameBlock*`；载荷超限、停机或池耗尽返回 `nullptr`。
      */
     [[nodiscard]] FrameBlock* AcquireEmptyFrame(std::size_t payload_size,
                                                 std::uint32_t initial_refs,
                                                 axon::osal::Nanoseconds wait_budget,
-                                                bool& flow_ctrl_hit) noexcept {
+                                                bool& flow_ctrl_hit,
+                                                bool& woken_by_stop) noexcept {
         flow_ctrl_hit = false;
+        woken_by_stop = false;
         const std::uint32_t start_tier = SelectTier(payload_size);
         if (start_tier == kInvalidPoolIndex) {
             return nullptr;
         }
-        // 优先命中最小匹配档位；若本档暂满则允许向上借用更大预分配档位（零堆分配）
-        for (std::uint32_t t = start_tier; t < static_cast<std::uint32_t>(tier_count); ++t) {
-            axon::osal::LockGuard<axon::osal::Mutex> guard(tiers[t].mutex);
-            if (tiers[t].free_head == kInvalidPoolIndex) {
-                continue;
-            }
-            const std::uint32_t idx = tiers[t].free_head;
-            FrameBlock* slot = &frame_slots[idx];
-            tiers[t].free_head = slot->next_free;
-            slot->next_free = kInvalidPoolIndex;
-            slot->payload_size = payload_size;
-            slot->ref_count.store(initial_refs, std::memory_order_release);
-            const std::uint32_t cur = frame_in_use.fetch_add(1U, std::memory_order_relaxed) + 1U;
-            UpdateHighWatermark(frame_high_watermark, cur);
-            return slot;
+        axon::osal::UniqueLock lock(frame_mutex);
+        if (stopping_atomic.load(std::memory_order_acquire)) {
+            woken_by_stop = true;
+            return nullptr;
         }
-        if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout && wait_budget.count() > 0LL &&
-            !stopping_atomic.load(std::memory_order_acquire)) {
-            flow_ctrl_hit = true;
-            SlabTier& primary = tiers[start_tier];
-            axon::osal::UniqueLock lock(primary.mutex);
-            const bool ready = primary.cv.WaitFor(lock, wait_budget, [this, &primary]() noexcept {
-                return primary.free_head != kInvalidPoolIndex ||
-                       stopping_atomic.load(std::memory_order_acquire);
-            });
-            if (!ready || primary.free_head == kInvalidPoolIndex) {
+        std::uint32_t chosen_tier = FindFreeTierLocked(start_tier);
+        if (chosen_tier == kInvalidPoolIndex) {
+            if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout &&
+                wait_budget.count() > 0LL) {
+                const bool ready =
+                    frame_cv.WaitFor(lock, wait_budget, [this, start_tier]() noexcept {
+                        return FindFreeTierLocked(start_tier) != kInvalidPoolIndex ||
+                               stopping_atomic.load(std::memory_order_acquire);
+                    });
+                if (stopping_atomic.load(std::memory_order_acquire)) {
+                    woken_by_stop = true;
+                    return nullptr;
+                }
+                flow_ctrl_hit = true;
+                if (!ready) {
+                    return nullptr;
+                }
+                chosen_tier = FindFreeTierLocked(start_tier);
+                if (chosen_tier == kInvalidPoolIndex) {
+                    return nullptr;
+                }
+            } else {
                 return nullptr;
             }
-            const std::uint32_t idx = primary.free_head;
-            FrameBlock* slot = &frame_slots[idx];
-            primary.free_head = slot->next_free;
-            slot->next_free = kInvalidPoolIndex;
-            slot->payload_size = payload_size;
-            slot->ref_count.store(initial_refs, std::memory_order_release);
-            const std::uint32_t cur = frame_in_use.fetch_add(1U, std::memory_order_relaxed) + 1U;
-            UpdateHighWatermark(frame_high_watermark, cur);
-            return slot;
         }
-        return nullptr;
+        const std::uint32_t idx = tiers[chosen_tier].free_head;
+        FrameBlock* slot = &frame_slots[idx];
+        tiers[chosen_tier].free_head = slot->next_free;
+        slot->next_free = kInvalidPoolIndex;
+        slot->payload_size = payload_size;
+        slot->ref_count.store(initial_refs, std::memory_order_release);
+        const std::uint32_t cur = frame_in_use.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        UpdateHighWatermark(frame_high_watermark, cur);
+        return slot;
     }
 
     /**
@@ -443,16 +462,18 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
      * @param payload 待拷贝的只读载荷视图。
      * @param initial_refs 槽位的初始原子引用计数（通常等于异步订阅者数量）。
      * @param wait_budget 允许的最大背压等待时长（0 表示非阻塞尝试）。
-     * @param flow_ctrl_hit 若触发池满背压等待则置为 `true`。
-     * @return 成功返回已填充的 `FrameBlock*`；槽位不足或载荷超限返回 `nullptr`。
+     * @param flow_ctrl_hit 若触发非停机态池满背压等待则置为 `true`。
+     * @param woken_by_stop 若因停机信号提前唤醒退出则置为 `true`。
+     * @return 成功返回已填充的 `FrameBlock*`；槽位不足、停机或载荷超限返回 `nullptr`。
      */
     [[nodiscard]] FrameBlock* AcquireFrame(const FrameHeader& header,
                                            axon::core::ConstByteSpan payload,
                                            std::uint32_t initial_refs,
                                            axon::osal::Nanoseconds wait_budget,
-                                           bool& flow_ctrl_hit) noexcept {
-        FrameBlock* slot =
-            AcquireEmptyFrame(payload.Size(), initial_refs, wait_budget, flow_ctrl_hit);
+                                           bool& flow_ctrl_hit,
+                                           bool& woken_by_stop) noexcept {
+        FrameBlock* slot = AcquireEmptyFrame(payload.Size(), initial_refs, wait_budget,
+                                             flow_ctrl_hit, woken_by_stop);
         if (slot == nullptr) {
             return nullptr;
         }
@@ -504,29 +525,37 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
      * @param sub_slot 目标订阅槽位共享指针。
      * @param frame_slot 已持有引用计数的共享帧槽位指针。
      * @param wait_budget 允许的最大背压等待时长（0 表示非阻塞尝试）。
-     * @param flow_ctrl_hit 若触发池满背压等待则置为 `true`。
+     * @param flow_ctrl_hit 若触发非停机态池满背压等待则置为 `true`。
+     * @param woken_by_stop 若因停机信号提前唤醒退出则置为 `true`。
      * @return 成功返回绑定完毕的 `DispatchSlot*`；停机中或槽位池耗尽返回 `nullptr`。
      */
     [[nodiscard]] DispatchSlot* AcquireSlot(const std::shared_ptr<SubscriptionEntry>& sub_slot,
                                             FrameBlock* frame_slot,
                                             axon::osal::Nanoseconds wait_budget,
-                                            bool& flow_ctrl_hit) noexcept {
+                                            bool& flow_ctrl_hit,
+                                            bool& woken_by_stop) noexcept {
         flow_ctrl_hit = false;
+        woken_by_stop = false;
         DispatchSlot* slot = nullptr;
         std::uint32_t idx = kInvalidPoolIndex;
         {
             axon::osal::UniqueLock lock(dispatch_mutex);
             if (stopping) {
+                woken_by_stop = true;
                 return nullptr;
             }
             if (dispatch_free_head == kInvalidPoolIndex) {
                 if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout &&
                     wait_budget.count() > 0LL) {
-                    flow_ctrl_hit = true;
                     const bool ready = dispatch_cv.WaitFor(lock, wait_budget, [this]() noexcept {
                         return dispatch_free_head != kInvalidPoolIndex || stopping;
                     });
-                    if (!ready || stopping || dispatch_free_head == kInvalidPoolIndex) {
+                    if (stopping) {
+                        woken_by_stop = true;
+                        return nullptr;
+                    }
+                    flow_ctrl_hit = true;
+                    if (!ready || dispatch_free_head == kInvalidPoolIndex) {
                         return nullptr;
                     }
                 } else {
@@ -642,12 +671,10 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
             stopping = true;
         }
         dispatch_cv.NotifyAll();
-        for (std::size_t t = 0U; t < tier_count; ++t) {
-            {
-                axon::osal::LockGuard<axon::osal::Mutex> guard(tiers[t].mutex);
-            }
-            tiers[t].cv.NotifyAll();
+        {
+            axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
         }
+        frame_cv.NotifyAll();
     }
 
     /**
@@ -664,20 +691,20 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     }
 
     /**
-     * @brief 将引用计数已归零的帧槽位压回所属 Slab 档位的空闲链表头。
+     * @brief 将引用计数已归零的帧槽位压回所属 Slab 档位的空闲链表头，并唤醒可借用本档的等待者。
      *
      * @param slot 待回收的帧槽位指针。
      */
     void ReturnFrameToFreeList(FrameBlock* slot) noexcept {
-        SlabTier& tier = tiers[slot->tier_id];
         {
-            axon::osal::LockGuard<axon::osal::Mutex> guard(tier.mutex);
+            axon::osal::LockGuard<axon::osal::Mutex> guard(frame_mutex);
+            SlabTier& tier = tiers[slot->tier_id];
             slot->next_free = tier.free_head;
             tier.free_head = slot->pool_index;
         }
         frame_in_use.fetch_sub(1U, std::memory_order_relaxed);
         if (overflow_policy == PoolOverflowPolicy::kBlockWithTimeout) {
-            tier.cv.NotifyOne();
+            frame_cv.NotifyAll();
         }
     }
 
@@ -697,6 +724,8 @@ struct AsyncPools : public std::enable_shared_from_this<AsyncPools> {
     std::atomic<std::uint32_t> dispatch_in_use{0U};
     std::atomic<std::uint32_t> dispatch_high_watermark{0U};
 
+    axon::osal::Mutex frame_mutex{};
+    axon::osal::ConditionVariable frame_cv{};
     std::vector<std::uint8_t> arena{};
     std::unique_ptr<SlabTier[]> tiers{};
     std::unique_ptr<FrameBlock[]> frame_slots{};
@@ -986,11 +1015,11 @@ public:
     }
 
     /**
-     * @brief 两阶段零拷贝第一阶段：从预分配 3 档 Slab 池借用槽位（热路径零堆分配）。
+     * @brief 两阶段零拷贝第一阶段：从配置化预分配分级 Slab 池借用槽位（热路径零堆分配）。
      *
      * @param topic 目标发布主题名称（不能为空）。
-     * @param payload_size 期望写入的业务载荷字节数，上限为 `kInProcMaxPayloadBytes`。
-     * @return 成功返回独占 RAII 句柄 `LoanedBuffer`；未运行返回 `kUnavailable`，
+     * @param payload_size 期望写入的业务载荷字节数，上限为配置最大档位（最高 `kMaxFramePayloadSize`）。
+     * @return 成功返回独占 RAII 句柄 `LoanedBuffer`；未运行或停机唤醒返回 `kUnavailable`，
      *         主题为空或载荷超限返回 `kInvalidArgument`，预分配槽位耗尽返回 `kBufferTooSmall`。
      */
     [[nodiscard]] axon::core::Result<LoanedBuffer> LoanSendBuffer(
@@ -1023,11 +1052,17 @@ public:
                 ? pools_ref->overflow_timeout
                 : axon::osal::Nanoseconds(0);
         bool fc_hit = false;
-        FrameBlock* slot = pools_ref->AcquireEmptyFrame(payload_size, 1U, budget, fc_hit);
+        bool woken_by_stop = false;
+        FrameBlock* slot =
+            pools_ref->AcquireEmptyFrame(payload_size, 1U, budget, fc_hit, woken_by_stop);
         if (fc_hit) {
             flow_control_triggered_.fetch_add(1U, std::memory_order_relaxed);
         }
         if (slot == nullptr) {
+            if (woken_by_stop) {
+                return axon::core::Result<LoanedBuffer>::Err(
+                    MakeCommError(axon::core::StatusCode::kUnavailable));
+            }
             loan_failures_.fetch_add(1U, std::memory_order_relaxed);
             return axon::core::Result<LoanedBuffer>::Err(
                 MakeCommError(axon::core::StatusCode::kBufferTooSmall));
@@ -1172,14 +1207,17 @@ public:
             }
 
             bool fc_hit = false;
-            DispatchSlot* dispatch_slot =
-                pools_ref->AcquireSlot(slot, owned_frame, remaining_budget(), fc_hit);
+            bool woken_by_stop = false;
+            DispatchSlot* dispatch_slot = pools_ref->AcquireSlot(
+                slot, owned_frame, remaining_budget(), fc_hit, woken_by_stop);
             if (fc_hit) {
                 flow_control_triggered_.fetch_add(1U, std::memory_order_relaxed);
             }
             if (dispatch_slot == nullptr) {
                 frame_wait_exhausted = true;
-                dispatch_pool_exhausted_.fetch_add(1U, std::memory_order_relaxed);
+                if (!woken_by_stop) {
+                    dispatch_pool_exhausted_.fetch_add(1U, std::memory_order_relaxed);
+                }
                 pools_ref->ReleaseFrame(owned_frame);
                 continue;
             }
@@ -1308,13 +1346,19 @@ public:
         FrameBlock* shared_frame = nullptr;
         if (async_count > 0U) {
             bool frame_fc_hit = false;
+            bool frame_woken_by_stop = false;
             shared_frame = pools_ref->AcquireFrame(header, payload, async_count,
-                                                   remaining_budget(), frame_fc_hit);
+                                                   remaining_budget(), frame_fc_hit,
+                                                   frame_woken_by_stop);
             if (frame_fc_hit) {
                 flow_control_triggered_.fetch_add(1U, std::memory_order_relaxed);
             }
             if (shared_frame == nullptr) {
-                loan_failures_.fetch_add(async_count, std::memory_order_relaxed);
+                if (frame_woken_by_stop) {
+                    return axon::core::Result<void>::Err(
+                        MakeCommError(axon::core::StatusCode::kUnavailable));
+                }
+                loan_failures_.fetch_add(1U, std::memory_order_relaxed);
                 return axon::core::Result<void>::Err(
                     MakeCommError(axon::core::StatusCode::kBufferTooSmall));
             }
@@ -1334,14 +1378,17 @@ public:
             }
 
             bool slot_fc_hit = false;
-            DispatchSlot* dispatch_slot =
-                pools_ref->AcquireSlot(slot, shared_frame, remaining_budget(), slot_fc_hit);
+            bool slot_woken_by_stop = false;
+            DispatchSlot* dispatch_slot = pools_ref->AcquireSlot(
+                slot, shared_frame, remaining_budget(), slot_fc_hit, slot_woken_by_stop);
             if (slot_fc_hit) {
                 flow_control_triggered_.fetch_add(1U, std::memory_order_relaxed);
             }
             if (dispatch_slot == nullptr) {
                 frame_wait_exhausted = true;
-                dispatch_pool_exhausted_.fetch_add(1U, std::memory_order_relaxed);
+                if (!slot_woken_by_stop) {
+                    dispatch_pool_exhausted_.fetch_add(1U, std::memory_order_relaxed);
+                }
                 pools_ref->ReleaseFrame(shared_frame);
                 continue;
             }
@@ -1469,9 +1516,9 @@ public:
     }
 
     /**
-     * @brief 采样当前传输层的无锁统计计数快照（收发帧数、字节数与丢帧数）。
+     * @brief 采样当前传输层的无锁统计计数快照（收发帧/字节、分因失败计数、流控次数与池水位）。
      *
-     * @return 包含收发帧数、字节数与丢帧数的 `CommMetrics` 快照。
+     * @return 包含收发统计、细分失败原因、流控次数与 Slab/派发池水位的 `CommMetrics` 快照。
      */
     [[nodiscard]] CommMetrics SnapshotMetrics() const noexcept override {
         CommMetrics m{};
