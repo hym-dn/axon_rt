@@ -483,6 +483,7 @@ public:
  */
 struct TransportCreateContext {
     const CommConfig* config{nullptr};                      ///< 运行时总配置（非空）
+    const InProcTransportConfig* inproc_config{nullptr};    ///< 当 kind == kInProc 时传入的配置
     const IceoryxTransportConfig* iceoryx_config{nullptr};  ///< 当 kind == kIceoryx 时传入的配置
     TransportMode mode{TransportMode::kGeneral};            ///< 期望的传输工作模式
     axon::io::EventLoop* loop{nullptr};   ///< 托管事件循环（可为空，为空时回退内联派发）

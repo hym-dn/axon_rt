@@ -41,6 +41,22 @@ struct RuntimeSnapshotHub {
                 out.tx_bytes += m.tx_bytes;
                 out.rx_bytes += m.rx_bytes;
                 out.dropped_frames += m.dropped_frames;
+                out.loan_failures += m.loan_failures;
+                out.lease_pool_exhausted += m.lease_pool_exhausted;
+                out.dispatch_pool_exhausted += m.dispatch_pool_exhausted;
+                out.executor_rejected += m.executor_rejected;
+                out.header_decode_errors += m.header_decode_errors;
+                out.flow_control_triggered += m.flow_control_triggered;
+                out.lease_pool_in_use += m.lease_pool_in_use;
+                if (m.lease_pool_high_watermark > out.lease_pool_high_watermark) {
+                    out.lease_pool_high_watermark = m.lease_pool_high_watermark;
+                }
+                out.lease_pool_capacity += m.lease_pool_capacity;
+                out.dispatch_pool_in_use += m.dispatch_pool_in_use;
+                if (m.dispatch_pool_high_watermark > out.dispatch_pool_high_watermark) {
+                    out.dispatch_pool_high_watermark = m.dispatch_pool_high_watermark;
+                }
+                out.dispatch_pool_capacity += m.dispatch_pool_capacity;
             }
         }
         if (metrics != nullptr) {
@@ -219,6 +235,7 @@ axon::core::Result<void> CommRuntime::Start(const CommConfig& config) noexcept {
 
         TransportCreateContext ctx{};
         ctx.config = &config_;
+        ctx.inproc_config = &entry.inproc;
         ctx.iceoryx_config = &entry.iceoryx;
         ctx.mode = entry.mode;
         ctx.loop = event_loop_.get();
@@ -340,6 +357,7 @@ axon::core::Result<void> CommRuntime::AddTransport(
 
     TransportCreateContext ctx{};
     ctx.config = &config_;
+    ctx.inproc_config = &entry.inproc;
     ctx.iceoryx_config = &entry.iceoryx;
     ctx.mode = entry.mode;
     ctx.loop = event_loop_.get();
@@ -810,6 +828,22 @@ CommMetrics CommRuntime::SnapshotMetrics() const noexcept {
             out.tx_bytes += m.tx_bytes;
             out.rx_bytes += m.rx_bytes;
             out.dropped_frames += m.dropped_frames;
+            out.loan_failures += m.loan_failures;
+            out.lease_pool_exhausted += m.lease_pool_exhausted;
+            out.dispatch_pool_exhausted += m.dispatch_pool_exhausted;
+            out.executor_rejected += m.executor_rejected;
+            out.header_decode_errors += m.header_decode_errors;
+            out.flow_control_triggered += m.flow_control_triggered;
+            out.lease_pool_in_use += m.lease_pool_in_use;
+            if (m.lease_pool_high_watermark > out.lease_pool_high_watermark) {
+                out.lease_pool_high_watermark = m.lease_pool_high_watermark;
+            }
+            out.lease_pool_capacity += m.lease_pool_capacity;
+            out.dispatch_pool_in_use += m.dispatch_pool_in_use;
+            if (m.dispatch_pool_high_watermark > out.dispatch_pool_high_watermark) {
+                out.dispatch_pool_high_watermark = m.dispatch_pool_high_watermark;
+            }
+            out.dispatch_pool_capacity += m.dispatch_pool_capacity;
         }
     }
     if (metrics_ != nullptr) {

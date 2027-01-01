@@ -27,8 +27,8 @@ WHILE_LOOP_RE = re.compile(r"\bwhile\s*\((.+)\)\s*\{")
 SAMPLE_TAKE_RE = re.compile(r"\b(TakeSample|subscriber\.take|TryTake|Dequeue)\s*\(")
 BUDGET_GUARD_RE = re.compile(r"\b(budget|batch|max_batch|limit|quota|drained)\b", re.IGNORECASE)
 
-# 3. Dropped frames overloading
-DROPPED_FRAMES_RE = re.compile(r"\bdropped_frames\b\s*\.\s*fetch_add\s*\(")
+# 3. Dropped frames overloading (matches dropped_frames and dropped_frames_)
+DROPPED_FRAMES_RE = re.compile(r"\bdropped_frames_?\b\s*\.\s*fetch_add\s*\(")
 
 # 4. Transport implementation lacking kDegraded handling
 TRANSPORT_CLASS_RE = re.compile(r"\bclass\s+\w*Transport\b.*:\s*public\s+ITransport\b")

@@ -1382,6 +1382,120 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
         AXON_EXPECT(!iox_res.HasValue());
         AXON_EXPECT(iox_res.Error().code == axon::core::StatusCode::kUnavailable);
 #endif
+        // 跨平台配置合法性校验（无论是否启用 AXON_WITH_ICEORYX 均编译并执行）
+        {
+            axon::comm::TransportCreateContext iox_ctx{};
+            axon::comm::IceoryxTransportConfig bad_cfg{};
+            bad_cfg.rx_lease_pool_capacity = 0U;
+            iox_ctx.iceoryx_config = &bad_cfg;
+            auto r1 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r1.HasValue() &&
+                        r1.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            bad_cfg.max_batch_per_channel = 0U;
+            auto r2 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r2.HasValue() &&
+                        r2.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            bad_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+            bad_cfg.pool_overflow_timeout_ms = 0U;
+            auto r3 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r3.HasValue() &&
+                        r3.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            bad_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+            bad_cfg.pool_overflow_timeout_ms = 5000U;
+            auto r3b = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r3b.HasValue() &&
+                        r3b.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            bad_cfg.roudi_health_check_interval_ms = 1U;
+            auto r3c = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r3c.HasValue() &&
+                        r3c.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            axon::comm::IceoryxTopicConfig ov{};
+            ov.topic = "dup/topic";
+            ov.prewarm_publisher = true;
+            bad_cfg.topic_overrides.push_back(ov);
+            bad_cfg.topic_overrides.push_back(ov);
+            auto r4 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r4.HasValue() &&
+                        r4.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            bad_cfg.max_cached_publishers = 1U;
+            axon::comm::IceoryxTopicConfig ov1{};
+            ov1.topic = "prewarm/a";
+            ov1.prewarm_publisher = true;
+            axon::comm::IceoryxTopicConfig ov2{};
+            ov2.topic = "prewarm/b";
+            ov2.prewarm_publisher = true;
+            bad_cfg.topic_overrides.push_back(ov1);
+            bad_cfg.topic_overrides.push_back(ov2);
+            auto r5 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r5.HasValue() &&
+                        r5.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            bad_cfg = axon::comm::IceoryxTransportConfig{};
+            axon::comm::IceoryxTopicConfig ov_zero_q{};
+            ov_zero_q.topic = "zero/q";
+            ov_zero_q.override_subscriber_queue_capacity = true;
+            ov_zero_q.subscriber_queue_capacity = 0U;
+            bad_cfg.topic_overrides.push_back(ov_zero_q);
+            auto r6 = axon::comm::CreateIceoryxTransport(iox_ctx);
+            AXON_EXPECT(!r6.HasValue() &&
+                        r6.Error().code == axon::core::StatusCode::kInvalidArgument);
+        }
+
+        // InProcTransport 配置化 Slab（含自定义大帧档位）、背压与细分水位/失败指标验证
+        {
+            axon::comm::InProcTransportConfig bad_ip{};
+            bad_ip.dispatch_pool_capacity = 0U;
+            axon::comm::TransportCreateContext ip_ctx{};
+            ip_ctx.inproc_config = &bad_ip;
+            auto bad_ip_res = axon::comm::CreateInProcTransport(ip_ctx);
+            AXON_EXPECT(!bad_ip_res.HasValue() &&
+                        bad_ip_res.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+            axon::comm::InProcTransportConfig custom_ip{};
+            custom_ip.slab_tiers = {{256U, 2U}, {2U * 1024U * 1024U, 1U}};
+            custom_ip.dispatch_pool_capacity = 4U;
+            custom_ip.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+            custom_ip.pool_overflow_timeout_ms = 5U;
+            ip_ctx.inproc_config = &custom_ip;
+            auto ip_res = axon::comm::CreateInProcTransport(ip_ctx);
+            AXON_EXPECT(ip_res.HasValue());
+            auto ip_tr = std::move(ip_res.Value());
+            AXON_EXPECT(ip_tr->Start().HasValue());
+
+            // 支持按配置扩展 2 MiB 大帧档位
+            auto big_loan = ip_tr->LoanSendBuffer("inproc/big", 2U * 1024U * 1024U);
+            AXON_EXPECT(big_loan.HasValue());
+            // 耗尽大帧档位，触发背压等待与 loan_failures 细分计数
+            auto second_big = ip_tr->LoanSendBuffer("inproc/big", 2U * 1024U * 1024U);
+            AXON_EXPECT(!second_big.HasValue() &&
+                        second_big.Error().code == axon::core::StatusCode::kBufferTooSmall);
+            const auto ip_m = ip_tr->SnapshotMetrics();
+            AXON_EXPECT(ip_m.lease_pool_capacity == 3U);
+            AXON_EXPECT(ip_m.lease_pool_in_use == 1U);
+            AXON_EXPECT(ip_m.lease_pool_high_watermark >= 1U);
+            AXON_EXPECT(ip_m.dispatch_pool_capacity == 4U);
+            AXON_EXPECT(ip_m.loan_failures == 1U);
+            AXON_EXPECT(ip_m.flow_control_triggered >= 1U);
+            AXON_EXPECT(ip_m.dropped_frames == ip_m.loan_failures +
+                                                   ip_m.lease_pool_exhausted +
+                                                   ip_m.dispatch_pool_exhausted +
+                                                   ip_m.executor_rejected +
+                                                   ip_m.header_decode_errors);
+            big_loan.Value().Abort();
+            ip_tr->Stop();
+        }
     }
 
     // 2. Warning 2 & 3: CommMonitor::Stop() 排空在途回调（闭嘴原则）且长于 CommRuntime 生命周期无 UAF

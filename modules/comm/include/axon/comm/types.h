@@ -68,20 +68,103 @@ enum class DispatchMode : std::uint8_t {
 };
 
 /**
+ * @brief Iceoryx 订阅端队列满策略（直接映射底层 `iox::popo::QueueFullPolicy`）。
+ */
+enum class IceoryxQueueFullPolicy : std::uint8_t {
+    kDiscardOldest = 0U,  ///< 队列满时丢弃最旧样本保最新
+    kBlockProducer = 1U,  ///< 队列满时阻塞发布者等待消费（背压）
+};
+
+/**
+ * @brief Iceoryx 发布端慢消费者策略（映射 `iox::popo::ConsumerTooSlowPolicy`）。
+ */
+enum class IceoryxConsumerTooSlowPolicy : std::uint8_t {
+    kDiscardOldest = 0U,    ///< 订阅端消费过慢时丢弃最旧样本
+    kWaitForConsumer = 1U,  ///< 订阅端消费过慢时阻塞等待消费（背压）
+};
+
+/**
+ * @brief 传输后端内部异步对象池（租约池 / 派发槽位池）满时的过载策略。
+ */
+enum class PoolOverflowPolicy : std::uint8_t {
+    kDropNewest = 0U,        ///< 池满时立即丢弃当前新到达帧并计入细分失败指标
+    kBlockWithTimeout = 1U,  ///< 池满时阻塞等待空闲槽位，超时后仍无槽位则丢弃并记流控
+};
+
+/**
+ * @brief `InProcTransport` 单档 Slab 预分配缓冲池配置项。
+ */
+struct InProcSlabTierConfig {
+    std::uint32_t max_bytes{0U};  ///< 本档单帧最大承载字节数（须递增且 `<= kMaxFramePayloadSize`）
+    std::uint32_t capacity{0U};   ///< 本档预分配槽位数量（须大于 0）
+};
+
+/**
+ * @brief 内置进程内传输后端 `InProcTransport` 运行期容量与背压配置（启动期预分配，热路径零堆）。
+ *
+ * @note 当 `slab_tiers` 为空时，自动采用默认 3 档预分配（`256×4KiB` / `32×64KiB` / `4×1MiB`）；
+ *       业务可按需扩展大帧档位（最高支持单帧 `kMaxFramePayloadSize = 16 MiB`）。
+ */
+struct InProcTransportConfig {
+    std::vector<InProcSlabTierConfig> slab_tiers{};  ///< 自定义分级 Slab 档位列表（空=默认 3 档）
+    std::uint32_t dispatch_pool_capacity{512U};      ///< 启动期预分配异步派发槽位池容量
+    std::uint32_t max_subscribers_per_topic{64U};    ///< 单主题最大并发订阅者数（上限 64）
+    PoolOverflowPolicy pool_overflow_policy{
+        PoolOverflowPolicy::kDropNewest};        ///< Slab 池或派发池满过载策略
+    std::uint32_t pool_overflow_timeout_ms{5U};  ///< `kBlockWithTimeout` 单帧最大等待超时（ms）
+};
+
+/**
+ * @brief Iceoryx 单主题（Per-Topic）精细化配置覆盖项。
+ *
+ * @note 对应 `override_*` 为 `true` 时使用本条目的字段值覆盖全局默认配置（支持显式覆写为 0）；
+ *       为 `false` 时沿用 `IceoryxTransportConfig` 的全局默认配置。
+ */
+struct IceoryxTopicConfig {
+    std::string topic{};                                ///< 目标逻辑主题名（非空且不可重复）
+    bool override_subscriber_queue_capacity{false};     ///< 是否覆写订阅队列容量
+    std::uint32_t subscriber_queue_capacity{0U};        ///< 订阅队列容量（覆写生效时须大于 0）
+    bool override_history_request{false};               ///< 是否覆写订阅历史请求帧数
+    std::uint32_t history_request{0U};                  ///< 订阅时请求的历史帧数（可覆写为 0）
+    bool override_history_capacity{false};              ///< 是否覆写发布端历史保留帧数
+    std::uint32_t history_capacity{0U};                 ///< 发布端保留的历史帧数（可覆写为 0）
+    bool override_queue_full_policy{false};             ///< 是否覆写订阅端队列满策略
+    IceoryxQueueFullPolicy queue_full_policy{
+        IceoryxQueueFullPolicy::kDiscardOldest};        ///< 订阅端队列满策略
+    bool override_consumer_too_slow_policy{false};      ///< 是否覆写发布端慢消费者策略
+    IceoryxConsumerTooSlowPolicy consumer_too_slow_policy{
+        IceoryxConsumerTooSlowPolicy::kDiscardOldest};  ///< 发布端慢消费者策略
+    bool prewarm_publisher{false};  ///< `Start()` 时预建并钉住发布者（防首帧丢失与 LRU 淘汰）
+};
+
+/**
  * @brief Eclipse iceoryx 零拷贝共享内存传输后端配置（Linux / QNX）。
  *
  * @note 依赖运行面 `iox-roudi` 守护进程管理跨进程共享内存池与崩溃租约回收，天然提供
  *       Per-Topic 独立队列、无跨 Topic 误唤醒与读端数据页只读隔离（MMU FFI）。
  */
 struct IceoryxTransportConfig {
-    std::string app_name{};                        ///< Iceoryx 运行时应用名（空串自动按 PID 唯一生成）
+    std::string app_name{};                        ///< 运行时应用名（空串按 PID 唯一生成）
     std::string service_name{"AxonComm"};          ///< Iceoryx Service 分组名（通信域隔离）
     std::string instance_name{"default"};          ///< Iceoryx Instance 逻辑实例名
-    std::uint32_t subscriber_queue_capacity{64U};  ///< 单主题订阅队列容量（Per-Topic 独立）
-    std::uint32_t history_request{0U};             ///< 订阅时向发布端请求的历史帧数
-    std::uint32_t history_capacity{0U};            ///< 发布端保留的历史帧数（支持晚加入同步）
+    std::uint32_t subscriber_queue_capacity{64U};  ///< 单主题默认订阅队列容量
+    std::uint32_t history_request{0U};             ///< 订阅时向发布端请求的默认历史帧数
+    std::uint32_t history_capacity{0U};            ///< 发布端保留的默认历史帧数
     std::uint32_t max_cached_publishers{128U};     ///< 缓存 Publisher 上限（超限按 LRU 淘汰）
-    std::uint32_t poll_timeout_ms{0U};             ///< WaitSet 等待超时（0=纯事件阻塞, 0% 空闲 CPU）
+    std::uint32_t poll_timeout_ms{0U};             ///< WaitSet 等待超时（0=纯事件阻塞）
+    std::uint32_t rx_lease_pool_capacity{512U};    ///< 启动期预分配读端样本租约池容量
+    std::uint32_t rx_dispatch_pool_capacity{512U};  ///< 启动期预分配异步派发槽位池容量
+    std::uint32_t max_subscribers_per_topic{64U};  ///< 单主题最大本地并发订阅者数
+    std::uint32_t max_batch_per_channel{64U};      ///< 单通道单轮最大抽干帧数（防队头阻塞）
+    IceoryxQueueFullPolicy queue_full_policy{
+        IceoryxQueueFullPolicy::kDiscardOldest};  ///< 全局默认订阅端队列满策略
+    IceoryxConsumerTooSlowPolicy consumer_too_slow_policy{
+        IceoryxConsumerTooSlowPolicy::kDiscardOldest};  ///< 全局默认发布端慢消费者策略
+    PoolOverflowPolicy pool_overflow_policy{
+        PoolOverflowPolicy::kDropNewest};        ///< 内部异步租约/派发池满过载策略
+    std::uint32_t pool_overflow_timeout_ms{5U};  ///< `kBlockWithTimeout` 单帧总等待上限（ms）
+    std::uint32_t roudi_health_check_interval_ms{0U};  ///< RouDi 巡检间隔（ms，0=关闭，>=100）
+    std::vector<IceoryxTopicConfig> topic_overrides{};  ///< Per-Topic 队列/背压/预热覆盖列表
 };
 
 /**
@@ -124,6 +207,7 @@ struct TransportEntryConfig {
     std::string name{"default"};                  ///< 传输实例逻辑名（默认后端为 "default"）
     TransportKind kind{TransportKind::kInProc};   ///< 后端类型
     TransportMode mode{TransportMode::kGeneral};  ///< 工作模式
+    InProcTransportConfig inproc{};               ///< 当 kind == kInProc 时生效的配置
     IceoryxTransportConfig iceoryx{};             ///< 当 kind == kIceoryx 时生效的配置
 };
 
@@ -167,7 +251,19 @@ struct CommMetrics {
     std::uint64_t rx_frames{0U};                   ///< 累计接收帧数
     std::uint64_t tx_bytes{0U};                    ///< 累计发送载荷字节数
     std::uint64_t rx_bytes{0U};                    ///< 累计接收载荷字节数
-    std::uint64_t dropped_frames{0U};              ///< 因背压或通道满丢弃的帧数
+    std::uint64_t dropped_frames{0U};              ///< 累计丢弃帧数总计（各分因之和）
+    std::uint64_t loan_failures{0U};               ///< 底层共享内存/Slab 借用失败次数
+    std::uint64_t lease_pool_exhausted{0U};        ///< 读端样本租约池耗尽丢帧次数
+    std::uint64_t dispatch_pool_exhausted{0U};     ///< 异步派发槽位池耗尽丢帧次数
+    std::uint64_t executor_rejected{0U};           ///< EventLoop/ThreadPool 拒收丢帧次数
+    std::uint64_t header_decode_errors{0U};        ///< 线格式/帧头/长度校验失败丢帧次数
+    std::uint64_t flow_control_triggered{0U};      ///< 池满背压等待触发次数
+    std::uint32_t lease_pool_in_use{0U};           ///< 帧/样本租约池当前占用槽位数
+    std::uint32_t lease_pool_high_watermark{0U};   ///< 帧/样本租约池历史峰值（跨后端取最大）
+    std::uint32_t lease_pool_capacity{0U};         ///< 帧/样本租约池总容量
+    std::uint32_t dispatch_pool_in_use{0U};        ///< 异步派发池当前占用槽位数
+    std::uint32_t dispatch_pool_high_watermark{0U};  ///< 异步派发池历史峰值（跨后端取最大）
+    std::uint32_t dispatch_pool_capacity{0U};      ///< 异步派发池总容量
     std::uint64_t serialize_errors{0U};            ///< 序列化或反序列化失败次数
     std::uint64_t rpc_requests{0U};                ///< 累计发起的 RPC 请求数
     std::uint64_t rpc_timeouts{0U};                ///< RPC 超时次数

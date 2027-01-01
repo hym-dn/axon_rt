@@ -1103,6 +1103,165 @@ void TestMultiWriterContentionAndTimedWait() {
     loop.Stop();
 }
 
+void TestResiliencePoolsPrewarmAndWatermarks() {
+    axon::io::EventLoop loop{};
+    AXON_IOX_EXPECT(loop.Start().HasValue());
+
+    axon::comm::IceoryxTransportConfig cfg{};
+    cfg.service_name = "AxonIoxResil";
+    cfg.instance_name = "resil_01";
+    cfg.max_cached_publishers = 2U;
+    cfg.rx_lease_pool_capacity = 32U;
+    cfg.rx_dispatch_pool_capacity = 32U;
+    cfg.max_subscribers_per_topic = 8U;
+    cfg.max_batch_per_channel = 4U;
+    cfg.queue_full_policy = axon::comm::IceoryxQueueFullPolicy::kDiscardOldest;
+    cfg.consumer_too_slow_policy = axon::comm::IceoryxConsumerTooSlowPolicy::kDiscardOldest;
+    cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+    cfg.pool_overflow_timeout_ms = 5U;
+    cfg.roudi_health_check_interval_ms = 100U;
+
+    axon::comm::IceoryxTopicConfig prewarm_ov{};
+    prewarm_ov.topic = "iox/resil/prewarm_pinned_topic_longer_than_32_bytes";
+    prewarm_ov.override_subscriber_queue_capacity = true;
+    prewarm_ov.subscriber_queue_capacity = 16U;
+    prewarm_ov.override_history_request = true;
+    prewarm_ov.history_request = 0U;
+    prewarm_ov.prewarm_publisher = true;
+    cfg.topic_overrides.push_back(prewarm_ov);
+
+    axon::comm::TransportCreateContext ctx{};
+    ctx.iceoryx_config = &cfg;
+    ctx.loop = &loop;
+    auto tr_res = axon::comm::CreateIceoryxTransport(ctx);
+    AXON_IOX_EXPECT(tr_res.HasValue());
+    auto tr = std::move(tr_res.Value());
+    AXON_IOX_EXPECT(tr->Start().HasValue());
+
+    std::atomic<std::uint32_t> rx_count{0U};
+    AXON_IOX_EXPECT(tr->Subscribe(
+                          prewarm_ov.topic,
+                          [&](const axon::comm::FrameView&) noexcept {
+                              rx_count.fetch_add(1U, std::memory_order_acq_rel);
+                          },
+                          axon::comm::DispatchMode::kEventLoop)
+                        .HasValue());
+
+    // 触发其他临时主题的 LRU 淘汰，验证 pinned prewarm 通道不被驱逐且仍可正常零堆收发
+    const std::array<std::uint8_t, 8U> payload{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    axon::comm::FrameHeader hdr{};
+    AXON_IOX_EXPECT(
+        tr->Publish("iox/resil/ephemeral_a", hdr,
+                    axon::core::ConstByteSpan(payload.data(), payload.size()))
+            .HasValue());
+    AXON_IOX_EXPECT(
+        tr->Publish("iox/resil/ephemeral_b", hdr,
+                    axon::core::ConstByteSpan(payload.data(), payload.size()))
+            .HasValue());
+
+    PublishUntil(
+        [&]() {
+            (void)tr->Publish(prewarm_ov.topic, hdr,
+                              axon::core::ConstByteSpan(payload.data(), payload.size()));
+        },
+        [&]() { return rx_count.load(std::memory_order_acquire) >= 1U; });
+    AXON_IOX_EXPECT(rx_count.load(std::memory_order_acquire) >= 1U);
+
+    const axon::comm::CommMetrics metrics = tr->SnapshotMetrics();
+    AXON_IOX_EXPECT(metrics.lease_pool_capacity == 32U);
+    AXON_IOX_EXPECT(metrics.dispatch_pool_capacity == 32U);
+    AXON_IOX_EXPECT(metrics.lease_pool_high_watermark >= 1U);
+    AXON_IOX_EXPECT(metrics.dispatch_pool_high_watermark >= 1U);
+    AXON_IOX_EXPECT(metrics.dropped_frames ==
+                    metrics.loan_failures + metrics.lease_pool_exhausted +
+                        metrics.dispatch_pool_exhausted + metrics.executor_rejected +
+                        metrics.header_decode_errors);
+    AXON_IOX_EXPECT(tr->State() == axon::comm::EndpointState::kReady);
+
+    // 验证同进程多实例传入不同显式 app_name 时返回 kInvalidArgument（禁止静默忽略）
+    axon::comm::IceoryxTransportConfig conflict_cfg{};
+    conflict_cfg.app_name = "conflicting_explicit_app_name";
+    axon::comm::TransportCreateContext conflict_ctx{};
+    conflict_ctx.iceoryx_config = &conflict_cfg;
+    conflict_ctx.loop = &loop;
+    auto conflict_tr = axon::comm::CreateIceoryxTransport(conflict_ctx);
+    AXON_IOX_EXPECT(conflict_tr.HasValue());
+    const auto conflict_start = conflict_tr.Value()->Start();
+    AXON_IOX_EXPECT(!conflict_start.HasValue() &&
+                    conflict_start.Error().code == axon::core::StatusCode::kInvalidArgument);
+
+    tr->Stop();
+    loop.Stop();
+}
+
+void TestBackpressureExhaustionAndStopWakeup() {
+    axon::io::EventLoop loop{};
+    AXON_IOX_EXPECT(loop.Start().HasValue());
+
+    axon::comm::IceoryxTransportConfig cfg{};
+    cfg.service_name = "AxonIoxBp";
+    cfg.instance_name = "bp_01";
+    cfg.rx_lease_pool_capacity = 1U;
+    cfg.rx_dispatch_pool_capacity = 1U;
+    cfg.max_batch_per_channel = 4U;
+    cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+    cfg.pool_overflow_timeout_ms = 20U;
+
+    axon::comm::TransportCreateContext ctx{};
+    ctx.iceoryx_config = &cfg;
+    ctx.loop = &loop;
+    auto tr_res = axon::comm::CreateIceoryxTransport(ctx);
+    AXON_IOX_EXPECT(tr_res.HasValue());
+    auto tr = std::move(tr_res.Value());
+    AXON_IOX_EXPECT(tr->Start().HasValue());
+
+    std::atomic<bool> hold_gate{true};
+    std::atomic<bool> first_entered{false};
+    AXON_IOX_EXPECT(tr->Subscribe(
+                          "iox/bp/block_test",
+                          [&](const axon::comm::FrameView&) noexcept {
+                              first_entered.store(true, std::memory_order_release);
+                              while (hold_gate.load(std::memory_order_acquire)) {
+                                  axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                              }
+                          },
+                          axon::comm::DispatchMode::kEventLoop)
+                        .HasValue());
+
+    const std::array<std::uint8_t, 8U> payload{9U, 8U, 7U, 6U, 5U, 4U, 3U, 2U};
+    axon::comm::FrameHeader hdr{};
+    PublishUntil(
+        [&]() {
+            (void)tr->Publish("iox/bp/block_test", hdr,
+                              axon::core::ConstByteSpan(payload.data(), payload.size()));
+        },
+        [&]() { return first_entered.load(std::memory_order_acquire); });
+    AXON_IOX_EXPECT(first_entered.load(std::memory_order_acquire));
+
+    // 首帧卡住唯一租约槽，继续灌包触发 kBlockWithTimeout 流控与池耗尽分因统计
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+        (void)tr->Publish("iox/bp/block_test", hdr,
+                          axon::core::ConstByteSpan(payload.data(), payload.size()));
+    }
+    WaitUntil(
+        [&]() {
+            const auto m = tr->SnapshotMetrics();
+            return m.flow_control_triggered >= 1U && m.lease_pool_exhausted >= 1U;
+        },
+        1500);
+    const auto bp_m = tr->SnapshotMetrics();
+    AXON_IOX_EXPECT(bp_m.flow_control_triggered >= 1U);
+    AXON_IOX_EXPECT(bp_m.lease_pool_exhausted >= 1U);
+    AXON_IOX_EXPECT(bp_m.dropped_frames ==
+                    bp_m.loan_failures + bp_m.lease_pool_exhausted + bp_m.dispatch_pool_exhausted +
+                        bp_m.executor_rejected + bp_m.header_decode_errors);
+
+    // 放行回调并停机，验证 Stop() 及时唤醒无死锁
+    hold_gate.store(false, std::memory_order_release);
+    tr->Stop();
+    loop.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1120,6 +1279,8 @@ int main() {
     TestConcurrentExternalSubscribeAndInlineCallbacks();
     TestHotPathZeroHeapAllocations();
     TestMultiWriterContentionAndTimedWait();
+    TestResiliencePoolsPrewarmAndWatermarks();
+    TestBackpressureExhaustionAndStopWakeup();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "[FAIL] axon_iceoryx_test failed with %d error(s).\n", g_failures);

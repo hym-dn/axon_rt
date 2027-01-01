@@ -322,24 +322,40 @@ flowchart TB
     Loan == "共享内存物理页零拷贝 (发布者可写 / 订阅者只读)" ==> SubMap
 ```
 
-#### 4.3.2 关键车规工程设计要点
+#### 4.3.2 关键车规工程设计要点（v2.1 量产韧性增强）
 
-1. **Per-Topic 真零拷贝映射与 `LoanedBuffer` 零堆回滚**：
-   - 逻辑 `topic` 确定性映射为 iceoryx 三元组 `{service_name, instance_name, Event = sanitize(topic)}`（长度超 iceoryx 100B `IdString` 上限时采用固定前缀 + 16 字节十六进制哈希截断，确保合法且无冲突）；
-   - `LoanSendBuffer(topic, payload_size)` 通过 `UntypedPublisher::loan(kFrameHeaderSize + payload_size)` 直接在共享内存 Data Segment 借出连续页，将前 40B 保留给 `FrameHeader`，向调用方返回偏移后的 `ByteSpan`；
-   - 未提交即析构时，`LoanedBuffer` 经零堆函数指针 `on_abort` 直接调用 `publisher.release(chunk_ptr)`，绝不泄漏 MemPool Chunk。
-2. **读端零拷贝与生命周期保活**：
-   - `WaitSet` 线程唤醒后对就绪 `UntypedSubscriber` 执行 `take()` 获取只读载荷指针，校验 40B `FrameHeader`；
-   - 若为 `kInline` 则直接以零拷贝 `FrameView` 回调并在返回后 `release()`；若为 `kEventLoop` / `kThreadPool` 异步派发，由派发节点持有 `Subscriber` 弱/强保活句柄与只读指针，待回调执行完毕后确定性归还 `release()`（同时满足 `Stop()` 前排空全部已借出读端样本，防止 `UntypedSubscriber` 析构时仍有未归还 Sample）。
-3. **动态 RPC 回复端 `MAX_PUBLISHERS` 上限防护**：
-   - iceoryx 编译期存在全局端口容量上限（默认 `MAX_PUBLISHERS = 512`、`MAX_SUBSCRIBERS = 1024`）；
-   - 针对 `axon/rpc/rep/{client_id}` 类动态回复主题，提供可配置的 `max_cached_publishers` 与空闲 LRU 淘汰策略（或复用共享回复 Event 频道），防止客户端反复重启打满全局 Publisher 端口池。
-4. **运行面 `roudi_config.toml`、前置条件与测试环境**：
-   - 目标板运行面提供 [roudi_config.toml](file:///d:/Work/h303/20241024/qnx_sdk/axon_rt/runtime/configs/roudi_config.toml)（已随 CMake 安装至 `share/axon_rt/configs/`），按典型车载消息尺寸分 4 档规划 MemPool（`2 KiB / 8 KiB / 256 KiB / 4 MiB`，单帧最大载荷受最高档位 4 MiB 约束；如需发送 4–16 MiB 帧须在目标板配置中追加 16 MiB 档位）；默认模板省略 `reader/writer` 便于开发与 CI，实车部署时按 POSIX Group 拆段启用硬件 MMU `PROT_READ` FFI 隔离；
-   - **前置条件与不可恢复错误边界**：业务进程启动前须先启动 `iox-roudi`；`IceoryxTransport::Start()` 在调用 `PoshRuntime::initRuntime()` 前通过 `IoxIpcChannelType::isOutdated()` 静默探测 RouDi 控制通道（零未知进程心跳日志），未检测到 RouDi 时快速返回 `StatusCode::kUnavailable`（不阻塞 60s 亦不触发 FATAL 中止），但对 Iceoryx 运行期不可恢复的内部底层错误仍遵循其进程级安全边界；在 `kInline` 接收线程回调内禁止订阅尚未绑定 `WaitSet` 的全新主题（返回 `kInvalidArgument`，动态订阅请使用 `kEventLoop` / `kThreadPool` 派发模式）；
+1. **双基线能力对齐与容量配置化（启动预分配、热路径零堆）**：
+   - 取消 `kRxLeasePoolCapacity` / `kRxDispatchPoolCapacity` / `kMaxMatchedSubRoutes` 等硬编码魔法数，统一由 `IceoryxTransportConfig` 驱动并在 `Start()` 阶段一次性预分配，稳态热路径仍保持 100% 零堆分配；
+   - 支持全局默认 + `topic_overrides`（`IceoryxTopicConfig`）按主题精细覆写 `subscriber_queue_capacity`、`history_request`、`history_capacity`、原生背压策略与 `prewarm_publisher`。
+2. **Per-Topic 真零拷贝、预热发布者与低争用读锁路径**：
+   - 逻辑 `topic` 确定性映射为 iceoryx 三元组 `{service_name, instance_name, Event = sanitize(topic)}`（长度超 iceoryx 100B `IdString` 上限时采用固定前缀 + 双 64 位十六进制指纹，零堆无冲突）；
+   - `Start()` 阶段为 `prewarm_publisher = true` 的主题提前创建 `UntypedPublisher` 并钉住（LRU 淘汰永不驱逐预热通道），避免首帧发现蒸发与热路径懒创建；
+   - `pub_cache_lock_` 采用 `axon::osal::RwLock`，稳态 `LoanSendBuffer` 与 `CommitSendBuffer` 归属核验均只持共享读锁，消除跨主题全局互斥锁争用；未提交析构时 `LoanedBuffer` 经零堆 `on_abort` 直接 `release()`。
+3. **显式背压透传、防队头阻塞公平配额与读端生命周期保活**：
+   - 透传 Iceoryx 原生 `SubscriberOptions::queueFullPolicy`（`kDiscardOldest` / `kBlockProducer`）与 `PublisherOptions::subscriberTooSlowPolicy`（`kDiscardOldest` / `kWaitForConsumer`）；
+   - 读端异步池（`RxAsyncPools`）支持 `PoolOverflowPolicy`（`kDropNewest` / `kBlockWithTimeout` + `pool_overflow_timeout_ms` 上限 `1000ms`），按**单帧总等待预算 + 首次超时即终止本帧阻塞**执行，避免多订阅者扇出乘法卡死 `RxLoop`；
+   - `WaitSet` 接收线程对单通道单轮唤醒施加 `max_batch_per_channel` 批处理上限，杜绝高频大流量通道饿死低频高优先级通道与控制面 `Subscribe`/`Unsubscribe` 指令；
+   - `Stop()` 前排空全部已借出读端样本，防止 `UntypedSubscriber` 析构时仍有未归还 Sample。
+4. **细分 Monitor 指标与 `kDegraded` 故障降级语义**：
+   - `CommMetrics` 在保留 `dropped_frames` 总计（`InProc` 与 `Iceoryx` 均严格满足 `dropped_frames == 各分因之和`）的同时，拆分记录 `loan_failures`、`lease_pool_exhausted`、`dispatch_pool_exhausted`、`executor_rejected`、`header_decode_errors`、`flow_control_triggered` 以及租约/帧池与派发池的 `in_use` / `high_watermark` / `capacity`（多后端聚合时 `high_watermark` 取最大值，单后端精确水位走 `SnapshotTransportMetrics(name)`）；
+   - `RxLoop` 按 `roudi_health_check_interval_ms`（0=关闭，开启时 `>= 100ms` 防空转）周期静默探测 `IsRouDiReachable()`，失活时单向迁移至 `EndpointState::kDegraded` 并上报监听器（RouDi 重启后既有端口句柄已失效，不假恢复 `kReady`，须由上层显式 `Stop()/Start()` 重建）；
+   - 同进程多实例共享 `PoshRuntime` 时校验 `app_name` 一致性：若首个实例已按显式名或默认 `axon_iox_<pid>` 初始化，后续实例传入空串或同名可正常共享，传入不同显式 `app_name` 返回 `kInvalidArgument`（杜绝静默忽略）。
+5. **运行面 `roudi_config.toml`、前置条件与测试环境**：
+   - 目标板运行面提供 `runtime/configs/roudi_config.toml`（已随 CMake 安装至 `share/axon_rt/configs/`），按典型车载消息尺寸分 4 档规划 MemPool（`2 KiB / 8 KiB / 256 KiB / 4 MiB`，单帧最大载荷受最高档位 4 MiB 约束；如需发送 4–16 MiB 帧须在目标板配置中追加 16 MiB 档位）；默认模板省略 `reader/writer` 便于开发与 CI，实车部署时按 POSIX Group 拆段启用硬件 MMU `PROT_READ` FFI 隔离；
+   - **前置条件与不可恢复错误边界**：业务进程启动前须先启动 `iox-roudi`；`IceoryxTransport::Start()` 在调用 `PoshRuntime::initRuntime()` 前通过 `IoxIpcChannelType::isOutdated()` 静默探测 RouDi 控制通道（零未知进程心跳日志），未检测到 RouDi 时快速返回 `StatusCode::kUnavailable`；在 `kInline` 接收线程回调内禁止订阅尚未绑定 `WaitSet` 的全新主题（返回 `kInvalidArgument`）；
    - 单元测试与跨进程集成测试（`test_iceoryx.cpp`、`test_ipc_cross_process.cpp`、`test_soa_cross_process.cpp`）均通过 `TomlRouDiConfigFileProvider` 真实解析加载 `runtime/configs/roudi_config.toml`。
-5. **跨平台边界**：
+6. **跨平台边界**：
    - 仅在 Linux / QNX 启用（`AXON_WITH_ICEORYX`，CMake 在 UNIX 默认 `ON`、Windows 默认 `OFF`）；未启用编译宏时，`TransportRegistry::Create(TransportKind::kIceoryx)` 返回 `StatusCode::kNotFound`（未注册），直接调用 `CreateIceoryxTransport()` 返回 `StatusCode::kUnavailable`。
+
+#### 4.3.3 双参考基线能力对照矩阵（`InProcTransport` + `IceoryxTransport` 专项签核）
+
+| 能力域 | 双参考基线能力摘要 | AxonRT 洁净室映射 | 落地结论 | 未对齐项说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| 容量与分级配置 | 全局默认 + 按服务/主题覆写队列深度、Slab 大帧档位与池容量 | `InProcTransportConfig` + `IceoryxTransportConfig` + `IceoryxTopicConfig`（启动预分配零堆） | 完整对齐 | — |
+| 背压与过载策略 | `QueueFullPolicy`（Block/NonBlock）+ 带宽速率流控 + 拥塞窗口 | `IceoryxQueueFullPolicy` / `IceoryxConsumerTooSlowPolicy` / `PoolOverflowPolicy`（单帧总预算） | **部分对齐** | 带宽/速率流控（`bytes/s`）、拥塞窗口及发布条件（`kValueChanged`/`kCycle`/`kJitter`）待后续 Phase 补齐 |
+| 可观测性监控 | 分因失败计数、池峰值/当前水位、流控触发计数、方法级时延分布 | `CommMetrics` 细分失败计数 + 租约/派发池水位与高水位 | **部分对齐** | 按 MethodID 维度的处理时延/闭环时延直方图待后续扩展 |
+| 公平调度与预热 | 防单通道队头阻塞 + 避免热路径懒建发现抖动 | `max_batch_per_channel` + `prewarm_publisher` + `RwLock` 读锁路径 | 洁净室等价增强 | — |
+| 生命周期降级 | 底层通道失活进入降级态并上报监听器，支持重建恢复 | `roudi_health_check_interval_ms` 触发 `kReady → kDegraded` 上报（需显式 `Stop()/Start()` 重建） | **部分对齐** | 全自动透明重建 `PoshRuntime`/端口暂未实现（显式重启恢复） |
 
 ---
 
@@ -371,7 +387,7 @@ flowchart TB
 | **进程崩溃资源回收** | 无中心守护进程，裸 `ref_count` 无归属记录；进程在 `Loan` 后或 `TryAddRef` 后被 `kill -9` 将导致 Chunk 永久泄漏，长期运行必然 Slab 耗尽 | `iox-roudi` 追踪每进程租约，崩溃时自动安全回收全部 Chunk；FastDDS 节点退出自动清理对端状态 |
 | **MMU 级 FFI 隔离** | 控制块、环形队列与所有 Slab 混在同一 `PROT_READ \| PROT_WRITE` 段，QM 读端越界可破坏全局元数据与其他发布者数据 | Iceoryx 按 Segment + POSIX Group 分离权限，读端对数据页为硬件 `PROT_READ` 只读映射 |
 | **跨主题隔离** | 单全局环导致高频主题唤醒全部无关读端（惊群），溢环时数据面直接冲刷控制面/SD 心跳 | Iceoryx 与 FastDDS 均为 Per-Topic 独立队列与精准唤醒，高低频彻底隔离 |
-| **规模与内核对象** | 受 64 位位图限制硬上限 64 读端；单通道创建 65 个具名信号量，多通道时 `/dev/shm` 与句柄膨胀 | 跨进程读端无 64 硬编码上限（仅进程内单主题本地路由扇出保留定长零堆上限 `kMaxMatchedSubRoutes = 64`），控制面统一复用 |
+| **规模与内核对象** | 受 64 位位图限制硬上限 64 读端；单通道创建 65 个具名信号量，多通道时 `/dev/shm` 与句柄膨胀 | 跨进程读端无 64 硬编码上限（进程内单主题本地路由扇出上限由 `max_subscribers_per_topic` 配置，默认 64），控制面统一复用 |
 | **验证与维护成本** | 2400+ 行自研跨进程无锁栈/环槽在 ARM64 弱内存序下形式化验证与长稳审计成本极高 | 复用业界广泛量产验证的 Apache-2.0 成熟协议栈 |
 
 #### 分步演进与迁移路径（Iceoryx 优先打透 → 清退自研 SHM → 依次引入其他后端）
@@ -522,7 +538,7 @@ stateDiagram-v2
     kStopping --> kStopped: 线程汇合 + 在途回调归零 + 状态通知完成
 ```
 
-> **后端状态覆盖说明**：当前 Step 1 落地的 `InProcTransport` 与 `IceoryxTransport` 迁移路径为 `kStopped ↔ kStarting ↔ kReady ↔ kStopping ↔ kStopped`（`kDegraded` 为有状态网络/代理后端与后续 RouDi 心跳监控预留）。
+> **后端状态覆盖说明**：`InProcTransport` 迁移路径为 `kStopped ↔ kStarting ↔ kReady ↔ kStopping ↔ kStopped`；`IceoryxTransport` 在开启 `roudi_health_check_interval_ms >= 100` 时支持 `kReady → kDegraded` 故障降级上报（RouDi 重启后端口句柄失效，须由上层显式 `Stop()/Start()` 重建，不假恢复 `kReady`）。
 
 ### 6.2 全局锁序与严禁事项
 
@@ -551,8 +567,11 @@ stateDiagram-v2
 | `QosPolicy` | `e2e` | Pub/Sub 端到端 CRC32 + DataID + Alive Counter 保护 |
 | `FastDdsTransportConfig` | `domain_id` / `participant_name` / `enable_shm` / `enable_udp` / `shm_segment_size` | FastDDS 域隔离、同机 SHM 与跨机 UDP 传输描述符及内存预算配置 |
 | `FastDdsTransportConfig` | `reliable` / `transient_local` / `history_depth` / `whitelist_interfaces` / `initial_peers` / `shared_rpc_reply_topic` | QoS 可靠性/历史缓存、网卡白名单、单播初始对等列表与动态 RPC 回复通道复用开关 |
+| `InProcTransportConfig` | `slab_tiers` / `dispatch_pool_capacity` / `max_subscribers_per_topic` / `pool_overflow_policy` / `pool_overflow_timeout_ms` | 进程内分级 Slab 容量与大帧档位扩展（上限 16 MiB）、派发池容量、背压超时与水位指标 |
 | `IceoryxTransportConfig` | `app_name` / `service_name` / `instance_name` | Iceoryx `PoshRuntime` 进程唯一名与通信域分组标识 |
-| `IceoryxTransportConfig` | `subscriber_queue_capacity` / `history_request` / `history_capacity` / `max_cached_publishers` / `poll_timeout_ms` | Per-Topic 队列深度、晚加入历史帧、动态 Publisher LRU 上限与 `WaitSet` 阻塞超时 |
+| `IceoryxTransportConfig` | `subscriber_queue_capacity` / `history_request` / `history_capacity` / `max_cached_publishers` / `poll_timeout_ms` | Per-Topic 默认队列深度、晚加入历史帧、动态 Publisher LRU 上限与 `WaitSet` 阻塞超时 |
+| `IceoryxTransportConfig` | `rx_lease_pool_capacity` / `rx_dispatch_pool_capacity` / `max_subscribers_per_topic` / `max_batch_per_channel` | 启动期预分配租约池/派发槽容量、单主题路由上限与防队头阻塞单轮抽干配额 |
+| `IceoryxTransportConfig` | `queue_full_policy` / `consumer_too_slow_policy` / `pool_overflow_policy` / `pool_overflow_timeout_ms` / `roudi_health_check_interval_ms` / `topic_overrides` | 原生背压透传、异步池满背压超时、RouDi 健康巡检（驱动 `kDegraded`）与按主题独立配置/预热覆盖 |
 | `ZmqTransportConfig`（**选配**） | `pub_endpoint` / `sub_endpoints` / `bind_pub` / `bind_sub` / `enable_proxy` / `proxy_frontend_endpoint` / `proxy_backend_endpoint` / `io_threads` / `snd_hwm` / `rcv_hwm` / `poll_timeout_ms` | 仅在 `with_zmq=True` 时生效，配置点对点或内置 XSUB/XPUB 代理拓扑与高水位背压 |
 | `SomeIpTransportConfig`（**选配**） | `app_name` / `config_file` | 仅在 `with_vsomeip=True` 时生效，指定 vsomeip 应用名与 JSON 路由配置 |
 
