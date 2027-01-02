@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 namespace axon::comm {
 
@@ -78,6 +79,9 @@ struct FrameView {
     axon::core::ConstByteSpan payload{};             ///< 只读业务载荷字节视图
     E2ECheckStatus e2e_status{E2ECheckStatus::kOk};  ///< E2E 保护校验结果（未启用时固定为 kOk）
 };
+
+static_assert(std::is_trivially_copyable_v<FrameView>,
+              "FrameView must remain trivially copyable");
 
 /**
  * @brief 计算主题或服务方法名的 FNV-1a 64 位确定性哈希值。

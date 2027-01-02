@@ -5,6 +5,7 @@
 
 #include <axon/comm/frame.h>
 
+#include <axon/core/assert.h>
 #include <axon/core/crc.h>
 #include <axon/core/endian.h>
 
@@ -44,14 +45,18 @@ constexpr std::size_t kCrcCoveredBytes = 36U;
  * @param dst 目标写入缓冲区，调用方须确保长度不少于 `kCrcCoveredBytes`（36 字节）。
  */
 void SerializeHeaderPrefix(const FrameHeader& header, axon::core::ByteSpan dst) noexcept {
-    (void)axon::core::WriteLittleEndian32(dst.Subspan(0U, 4U), header.magic);
+    AXON_ASSERT(axon::core::WriteLittleEndian32(dst.Subspan(0U, 4U), header.magic).HasValue());
     dst[4] = header.version;
     dst[5] = static_cast<std::uint8_t>(header.type);
-    (void)axon::core::WriteLittleEndian16(dst.Subspan(6U, 2U), header.flags);
-    (void)axon::core::WriteLittleEndian64(dst.Subspan(8U, 8U), header.endpoint_hash);
-    (void)axon::core::WriteLittleEndian64(dst.Subspan(16U, 8U), header.correlation_id);
-    (void)axon::core::WriteLittleEndian64(dst.Subspan(24U, 8U), header.timestamp_ns);
-    (void)axon::core::WriteLittleEndian32(dst.Subspan(32U, 4U), header.payload_size);
+    AXON_ASSERT(axon::core::WriteLittleEndian16(dst.Subspan(6U, 2U), header.flags).HasValue());
+    AXON_ASSERT(
+        axon::core::WriteLittleEndian64(dst.Subspan(8U, 8U), header.endpoint_hash).HasValue());
+    AXON_ASSERT(
+        axon::core::WriteLittleEndian64(dst.Subspan(16U, 8U), header.correlation_id).HasValue());
+    AXON_ASSERT(
+        axon::core::WriteLittleEndian64(dst.Subspan(24U, 8U), header.timestamp_ns).HasValue());
+    AXON_ASSERT(
+        axon::core::WriteLittleEndian32(dst.Subspan(32U, 4U), header.payload_size).HasValue());
 }
 
 }  // namespace
@@ -86,7 +91,7 @@ axon::core::Result<void> EncodeFrameHeader(const FrameHeader& header,
     SerializeHeaderPrefix(header, dst.First(kCrcCoveredBytes));
     const std::uint32_t crc =
         axon::core::Crc32Ieee(axon::core::ConstByteSpan(dst.Data(), kCrcCoveredBytes));
-    (void)axon::core::WriteLittleEndian32(dst.Subspan(kCrcCoveredBytes, 4U), crc);
+    AXON_ASSERT(axon::core::WriteLittleEndian32(dst.Subspan(kCrcCoveredBytes, 4U), crc).HasValue());
     return axon::core::Result<void>::Ok();
 }
 
@@ -139,12 +144,12 @@ void EncodeE2EHeader(std::uint32_t data_id, std::uint32_t counter,
     if (dst_12b.Size() < kE2EHeaderBytes || dst_12b.Data() == nullptr) {
         return;
     }
-    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(0U, 4U), data_id);
-    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(4U, 4U), counter);
+    AXON_ASSERT(axon::core::WriteLittleEndian32(dst_12b.Subspan(0U, 4U), data_id).HasValue());
+    AXON_ASSERT(axon::core::WriteLittleEndian32(dst_12b.Subspan(4U, 4U), counter).HasValue());
     std::uint32_t crc = axon::core::Crc32IeeeUpdate(
         0U, axon::core::ConstByteSpan(dst_12b.Data(), 8U));
     crc = axon::core::Crc32IeeeUpdate(crc, user_payload);
-    (void)axon::core::WriteLittleEndian32(dst_12b.Subspan(8U, 4U), crc);
+    AXON_ASSERT(axon::core::WriteLittleEndian32(dst_12b.Subspan(8U, 4U), crc).HasValue());
 }
 
 E2ECheckStatus VerifyE2EPayload(const E2EConfig& cfg, std::uint16_t frame_flags,

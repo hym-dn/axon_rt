@@ -760,7 +760,12 @@ int RunDegradedWorker(int ready_fd) {
     const bool ok = degraded_notified.load(std::memory_order_acquire) &&
                     tr->State() == axon::comm::EndpointState::kDegraded;
     tr->Stop();
-    return ok ? 0 : 63;
+    // P1-1 回归：RouDi 失联后同进程再次 Start() 须快速返回 kUnavailable（不落入 iceoryx 异常）
+    const auto restart_res = tr->Start();
+    const bool restart_rejected =
+        !restart_res.HasValue() &&
+        restart_res.Error().code == axon::core::StatusCode::kUnavailable;
+    return (ok && restart_rejected) ? 0 : 63;
 }
 
 int RunRouDiDegradedTest(const char* self_exe, RouDiChildGuard& roudi_guard) {

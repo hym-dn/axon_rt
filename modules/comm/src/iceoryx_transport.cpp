@@ -28,6 +28,9 @@
 #include <vector>
 
 #if defined(AXON_WITH_ICEORYX)
+#if defined(__unix__) || defined(__QNXNTO__)
+#include <sys/stat.h>
+#endif
 #include "iceoryx_hoofs/cxx/string.hpp"
 #include "iceoryx_hoofs/error_handling/error_handling.hpp"
 #include "iceoryx_hoofs/internal/units/duration.hpp"
@@ -307,11 +310,73 @@ void UpdateHighWatermark(std::atomic<std::uint32_t>& hwm, std::uint32_t current)
     }
 }
 
+/// @brief 进程级标志：一旦检测到 RouDi 失活或代际变更即置位，阻断同进程后续假重启。
+std::atomic<bool> g_posh_runtime_lost{false};
+
+/// @brief RouDi 控制通道文件代际指纹（用于识别关闭巡检期间 RouDi 重启后的新实例代际）。
+struct RouDiGeneration {
+    bool valid{false};
+    std::uint64_t dev{0U};
+    std::uint64_t ino{0U};
+    std::int64_t mtime_sec{0};
+};
+
+/// @brief 首次成功初始化 `PoshRuntime` 时记录的 RouDi 控制通道代际指纹。
+RouDiGeneration g_initial_roudi_gen{};
+
 /**
- * @brief 进程级幂等初始化 `iox::runtime::PoshRuntime` 单例（含无 RouDi 快速失败防护）。
+ * @brief 零堆采样本地 RouDi UDS 控制通道的 `(st_dev, st_ino, st_mtime)` 代际指纹。
+ *
+ * @return 成功获取文件元数据返回 `valid == true` 的代际快照，否则返回空快照。
+ */
+[[nodiscard]] RouDiGeneration ProbeRouDiGeneration() noexcept {
+    RouDiGeneration gen{};
+#if defined(__unix__) || defined(__QNXNTO__)
+    std::array<char, 256U> sock_path{};
+    const int n = std::snprintf(sock_path.data(), sock_path.size(), "%s%s",
+                                iox::platform::IOX_UDS_SOCKET_PATH_PREFIX,
+                                iox::roudi::IPC_CHANNEL_ROUDI_NAME);
+    if (n > 0 && static_cast<std::size_t>(n) < sock_path.size()) {
+        struct stat st {};
+        if (stat(sock_path.data(), &st) == 0) {
+            gen.valid = true;
+            gen.dev = static_cast<std::uint64_t>(st.st_dev);
+            gen.ino = static_cast<std::uint64_t>(st.st_ino);
+            gen.mtime_sec = static_cast<std::int64_t>(st.st_mtime);
+        }
+    }
+#endif
+    return gen;
+}
+
+/**
+ * @brief 检查当前 RouDi 控制通道是否已发生代际变更（即 RouDi 曾重启并重建通道）。
+ *
+ * @return 若初始代际有效且当前已变更返回 `true`，否则返回 `false`。
+ */
+[[nodiscard]] bool HasRouDiGenerationChanged() noexcept {
+    if (!g_initial_roudi_gen.valid) {
+        return false;
+    }
+    const RouDiGeneration cur = ProbeRouDiGeneration();
+    if (!cur.valid) {
+        return false;
+    }
+    return cur.dev != g_initial_roudi_gen.dev || cur.ino != g_initial_roudi_gen.ino ||
+           cur.mtime_sec != g_initial_roudi_gen.mtime_sec;
+}
+
+/// @brief 标记当前进程的 Iceoryx `PoshRuntime` 已与原 RouDi 失联（须重启业务进程恢复）。
+void MarkPoshRuntimeLost() noexcept {
+    g_posh_runtime_lost.store(true, std::memory_order_release);
+}
+
+/**
+ * @brief 进程级幂等初始化 `iox::runtime::PoshRuntime` 单例（含无 RouDi 快速失败与代际失联闭锁）。
  *
  * @param requested_app_name 配置期望的应用名（为空时自动按 PID 生成唯一名）。
- * @return 成功返回 `StatusCode::kOk`；RouDi 不可达返回 `StatusCode::kUnavailable`；
+ * @return 成功返回 `StatusCode::kOk`；RouDi 不可达、代际变更或已失联返回 `StatusCode::kUnavailable`；
+ *         同进程多实例传入冲突显式 `app_name` 返回 `StatusCode::kInvalidArgument`；
  *         运行时初始化触发错误返回 `StatusCode::kInternalError`。
  */
 [[nodiscard]] axon::core::StatusCode EnsurePoshRuntimeInitialized(
@@ -320,8 +385,19 @@ void UpdateHighWatermark(std::atomic<std::uint32_t>& hwm, std::uint32_t current)
     static bool g_initialized = false;
     static std::string g_initialized_app_name{};
 
+    if (g_posh_runtime_lost.load(std::memory_order_acquire)) {
+        return axon::core::StatusCode::kUnavailable;
+    }
+
     axon::osal::LockGuard<axon::osal::Mutex> guard(g_init_mutex);
+    if (g_posh_runtime_lost.load(std::memory_order_acquire)) {
+        return axon::core::StatusCode::kUnavailable;
+    }
     if (g_initialized) {
+        if (!IsRouDiReachable() || HasRouDiGenerationChanged()) {
+            g_posh_runtime_lost.store(true, std::memory_order_release);
+            return axon::core::StatusCode::kUnavailable;
+        }
         if (!requested_app_name.empty() && requested_app_name != g_initialized_app_name) {
             return axon::core::StatusCode::kInvalidArgument;
         }
@@ -358,6 +434,7 @@ void UpdateHighWatermark(std::atomic<std::uint32_t>& hwm, std::uint32_t current)
         if (iox_error_triggered.load(std::memory_order_acquire) || rt.getInstanceName().empty()) {
             return axon::core::StatusCode::kInternalError;
         }
+        g_initial_roudi_gen = ProbeRouDiGeneration();
         g_initialized_app_name = std::string(final_name);
         g_initialized = true;
         return axon::core::StatusCode::kOk;
@@ -1836,8 +1913,14 @@ private:
             return axon::core::Result<void>::Ok();
         }
 
+        constexpr std::int64_t kRxCommandTimeoutNs = 5000LL * 1000000LL;
         axon::osal::UniqueLock lock(cmd->mutex);
-        cmd->cv.Wait(lock, [&cmd]() noexcept { return cmd->done; });
+        const bool completed =
+            cmd->cv.WaitFor(lock, axon::osal::Nanoseconds(kRxCommandTimeoutNs),
+                            [&cmd]() noexcept { return cmd->done; });
+        if (!completed) {
+            return axon::core::Result<void>::Err(MakeCommError(axon::core::StatusCode::kTimeout));
+        }
         if (!cmd->ok) {
             return axon::core::Result<void>::Err(cmd->result_error);
         }
@@ -2503,8 +2586,10 @@ private:
             static_cast<std::uint64_t>(config_.roudi_health_check_interval_ms) * 1000000ULL;
         std::uint64_t last_health_check_ns = axon::osal::MonotonicNowNs();
 
-        // 检测到 RouDi 失活时单向迁移至 kDegraded 并上报；RouDi 重启后既有端口句柄已失效，
-        // 严禁假恢复为 kReady，须由上层收到 kDegraded 后显式 Stop()/Start() 重建通道。
+        // 检测到 RouDi 失活（连续 3 次探活失败去抖，防偶发抖动永久闭锁）或代际变更（立即闭锁）
+        // 时置位进程级失联标志并单向迁移至 kDegraded 上报；须重启业务进程恢复。
+        constexpr std::uint32_t kDegradedDebounceThreshold = 3U;
+        std::uint32_t consecutive_health_failures = 0U;
         auto check_roudi_health = [&]() noexcept {
             if (health_interval_ns == 0U || stop_requested_.load(std::memory_order_acquire)) {
                 return;
@@ -2515,12 +2600,23 @@ private:
                 return;
             }
             last_health_check_ns = now_ns;
-            if (!IsRouDiReachable()) {
-                EndpointState expected = EndpointState::kReady;
-                if (state_.compare_exchange_strong(expected, EndpointState::kDegraded,
-                                                   std::memory_order_acq_rel)) {
-                    NotifyState(EndpointState::kDegraded);
+            const bool gen_changed = HasRouDiGenerationChanged();
+            const bool reachable = !gen_changed && IsRouDiReachable();
+            if (reachable) {
+                consecutive_health_failures = 0U;
+                return;
+            }
+            if (!gen_changed) {
+                ++consecutive_health_failures;
+                if (consecutive_health_failures < kDegradedDebounceThreshold) {
+                    return;
                 }
+            }
+            MarkPoshRuntimeLost();
+            EndpointState expected = EndpointState::kReady;
+            if (state_.compare_exchange_strong(expected, EndpointState::kDegraded,
+                                               std::memory_order_acq_rel)) {
+                NotifyState(EndpointState::kDegraded);
             }
         };
 

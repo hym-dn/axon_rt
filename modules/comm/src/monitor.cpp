@@ -5,6 +5,7 @@
 
 #include <axon/comm/monitor.h>
 
+#include <axon/core/assert.h>
 #include <axon/io/event_loop.h>
 #include <axon/osal/sync.h>
 
@@ -82,7 +83,7 @@ axon::core::Result<void> CommMonitor::Start(axon::osal::Milliseconds period,
         gate = std::make_shared<CallbackGate>();
     } catch (const std::bad_alloc&) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
 
     auto provider_copy = provider_;
@@ -123,7 +124,7 @@ axon::core::Result<void> CommMonitor::Start(axon::osal::Milliseconds period,
             });
     } catch (const std::bad_alloc&) {
         return axon::core::Result<void>::Err(
-            MakeCommError(axon::core::StatusCode::kBufferTooSmall));
+            MakeCommError(axon::core::StatusCode::kInternalError));
     }
 
     if (!res.HasValue()) {
@@ -148,7 +149,10 @@ void CommMonitor::Stop() noexcept {
 
     auto loop = loop_.lock();
     if (loop != nullptr && timer_handle_.Valid()) {
-        (void)loop->CancelTimer(timer_handle_);
+        const auto cancel_res = loop->CancelTimer(timer_handle_);
+        AXON_ASSERT(cancel_res.HasValue() ||
+                    cancel_res.Error().code == axon::core::StatusCode::kNotFound ||
+                    cancel_res.Error().code == axon::core::StatusCode::kUnavailable);
     }
 
     // 在非 EventLoop 线程上同步等待在途周期回调排空（闭嘴原则）；回调内自停则跳过等待防死锁

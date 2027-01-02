@@ -333,19 +333,19 @@ flowchart TB
    - `pub_cache_lock_` 采用 `axon::osal::RwLock`，稳态 `LoanSendBuffer` 与 `CommitSendBuffer` 归属核验均只持共享读锁，消除跨主题全局互斥锁争用；未提交析构时 `LoanedBuffer` 经零堆 `on_abort` 直接 `release()`。
 3. **显式背压透传、防队头阻塞公平配额与读端生命周期保活**：
    - 透传 Iceoryx 原生 `SubscriberOptions::queueFullPolicy`（`kDiscardOldest` / `kBlockProducer`）与 `PublisherOptions::subscriberTooSlowPolicy`（`kDiscardOldest` / `kWaitForConsumer`）；
-   - 读端异步池（`RxAsyncPools`）支持 `PoolOverflowPolicy`（`kDropNewest` / `kBlockWithTimeout` + `pool_overflow_timeout_ms` 上限 `1000ms`），按**单帧总等待预算 + 首次超时即终止本帧阻塞**执行，避免多订阅者扇出乘法卡死 `RxLoop`；
-   - `WaitSet` 接收线程对单通道单轮唤醒施加 `max_batch_per_channel` 批处理上限，杜绝高频大流量通道饿死低频高优先级通道与控制面 `Subscribe`/`Unsubscribe` 指令；
+   - 读端异步池（`RxAsyncPools`）支持 `PoolOverflowPolicy`（默认 `kDropNewest` 零阻塞；可选 `kBlockWithTimeout` + `pool_overflow_timeout_ms` 上限 `1000ms`），按**单帧总等待预算 + 首次超时即终止本帧阻塞**执行；**适用边界**：开启 `kBlockWithTimeout` 时单帧最多在 `axon_iox_rx` 线程阻塞至 `pool_overflow_timeout_ms`（期间延迟同实例其他 topic 与控制命令），高实时控制通道建议保持 `kDropNewest` 或独立传输实例；
+   - `WaitSet` 接收线程对单通道单轮唤醒施加 `max_batch_per_channel` 批处理上限，控制面 `SendRxCommand()` 同步等待受 5s `WaitFor` 超时保护（超时返回 `kTimeout`）；
    - `Stop()` 前排空全部已借出读端样本，防止 `UntypedSubscriber` 析构时仍有未归还 Sample。
 4. **细分 Monitor 指标与 `kDegraded` 故障降级语义**：
-   - `CommMetrics` 在保留 `dropped_frames` 总计（`InProc` 与 `Iceoryx` 均严格满足 `dropped_frames == 各分因之和`）的同时，拆分记录 `loan_failures`、`lease_pool_exhausted`、`dispatch_pool_exhausted`、`executor_rejected`、`header_decode_errors`、`flow_control_triggered` 以及租约/帧池与派发池的 `in_use` / `high_watermark` / `capacity`（多后端聚合时 `high_watermark` 取最大值，单后端精确水位走 `SnapshotTransportMetrics(name)`）；
-   - `RxLoop` 按 `roudi_health_check_interval_ms`（0=关闭，开启时 `>= 100ms` 防空转）周期静默探测 `IsRouDiReachable()`，失活时单向迁移至 `EndpointState::kDegraded` 并上报监听器（该回调在 `axon_iox_rx` 线程触发，严禁在接收线程或本实例派发回调栈内直接调用 `Start()`，会返回 `kInvalidArgument`；可异步投递至外部线程或非本回调栈的 `EventLoop` 执行 `Stop()/Start()` 重建）；
+   - `CommMetrics` 在保留 `dropped_frames` 总计（`InProc` 与 `Iceoryx` 均严格满足 `dropped_frames == 各分因之和`）的同时，拆分记录 `loan_failures`、`lease_pool_exhausted`、`dispatch_pool_exhausted`、`executor_rejected`、`header_decode_errors`、`flow_control_triggered` 以及租约/帧池与派发池的 `in_use` / `high_watermark` / `capacity`（多后端聚合时 `high_watermark` 取最大值，单后端精确水位走 `SnapshotTransportMetrics(name)`）；注：当前池/端口上限错误复用 `StatusCode::kBufferTooSmall`（后续跨模块在 `axon::core` 引入 `kResourceExhausted` 后再细拆）；
+   - `RxLoop` 按 `roudi_health_check_interval_ms`（默认 `0`=关闭以保持 0% 空闲 CPU；开启时须 `>= 100ms`，按该周期执行低频 UDS 静默探测）探测 `IsRouDiReachable()` 与控制通道代际指纹 `(st_dev, st_ino, st_mtime)`：连续 3 次探活失败（去抖防偶发抖动误锁）或检测到 RouDi 代际变更（含关闭巡检期间 RouDi 重启后再次 `Start()`）时，置位进程级失联闭锁标志 `g_posh_runtime_lost` 并单向迁移至 `EndpointState::kDegraded` 上报监听器；由于 iceoryx `PoshRuntime` 为不可重注册的进程级单例，**失联后同进程后续 `Start()` 直接返回 `kUnavailable`，须由运维/看门狗重启业务进程恢复**；
    - 同进程多实例共享 `PoshRuntime` 时校验 `app_name` 一致性：若首个实例已按显式名或默认 `axon_iox_<pid>` 初始化，后续实例传入空串或同名可正常共享，传入不同显式 `app_name` 返回 `kInvalidArgument`（杜绝静默忽略）。
 5. **运行面 `roudi_config.toml`、前置条件与测试环境**：
    - 目标板运行面提供 `runtime/configs/roudi_config.toml`（已随 CMake 安装至 `share/axon_rt/configs/`），按典型车载消息尺寸分 4 档规划 MemPool（`2 KiB / 8 KiB / 256 KiB / 4 MiB`，单帧最大载荷受最高档位 4 MiB 约束；如需发送 4–16 MiB 帧须在目标板配置中追加 16 MiB 档位）；默认模板省略 `reader/writer` 便于开发与 CI，实车部署时按 POSIX Group 拆段启用硬件 MMU `PROT_READ` FFI 隔离；
    - **前置条件与不可恢复错误边界**：业务进程启动前须先启动 `iox-roudi`；`IceoryxTransport::Start()` 在调用 `PoshRuntime::initRuntime()` 前通过 `IoxIpcChannelType::isOutdated()` 静默探测 RouDi 控制通道（零未知进程心跳日志），未检测到 RouDi 时快速返回 `StatusCode::kUnavailable`；在 `kInline` 接收线程回调内禁止订阅尚未绑定 `WaitSet` 的全新主题（返回 `kInvalidArgument`）；
    - 单元测试与跨进程集成测试（`test_iceoryx.cpp`、`test_ipc_cross_process.cpp`、`test_soa_cross_process.cpp`）均通过 `TomlRouDiConfigFileProvider` 真实解析加载 `runtime/configs/roudi_config.toml`。
-6. **跨平台边界**：
-   - 仅在 Linux / QNX 启用（`AXON_WITH_ICEORYX`，CMake 在 UNIX 默认 `ON`、Windows 默认 `OFF`）；未启用编译宏时，`TransportRegistry::Create(TransportKind::kIceoryx)` 返回 `StatusCode::kNotFound`（未注册），直接调用 `CreateIceoryxTransport()` 返回 `StatusCode::kUnavailable`。
+6. **跨平台边界与目标平台验收状态**：
+   - 仅在 Linux / QNX（QNX 当前为**待目标板实测验证**状态）启用（`AXON_WITH_ICEORYX`，CMake 在 UNIX 默认 `ON`、Windows 默认 `OFF`）；未启用编译宏时，`TransportRegistry::Create(TransportKind::kIceoryx)` 返回 `StatusCode::kNotFound`（未注册），直接调用 `CreateIceoryxTransport()` 返回 `StatusCode::kUnavailable`。
 
 #### 4.3.3 双参考基线能力对照矩阵（`InProcTransport` + `IceoryxTransport` 专项签核）
 
@@ -355,7 +355,7 @@ flowchart TB
 | 背压与过载策略 | `QueueFullPolicy`（Block/NonBlock）+ 带宽速率流控 + 拥塞窗口 | `IceoryxQueueFullPolicy` / `IceoryxConsumerTooSlowPolicy` / `PoolOverflowPolicy`（单帧总预算） | **部分对齐** | 带宽/速率流控（`bytes/s`）、拥塞窗口及发布条件（`kValueChanged`/`kCycle`/`kJitter`）待后续 Phase 补齐 |
 | 可观测性监控 | 分因失败计数、池峰值/当前水位、流控触发计数、方法级时延分布 | `CommMetrics` 细分失败计数 + 租约/派发池水位与高水位 | **部分对齐** | 按 MethodID 维度的处理时延/闭环时延直方图待后续扩展 |
 | 公平调度与预热 | 防单通道队头阻塞 + 避免热路径懒建发现抖动 | `max_batch_per_channel` + `prewarm_publisher` + `RwLock` 读锁路径 | 洁净室等价增强 | — |
-| 生命周期降级 | 底层通道失活进入降级态并上报监听器，支持重建恢复 | `roudi_health_check_interval_ms` 触发 `kReady → kDegraded` 上报（需显式 `Stop()/Start()` 重建） | **部分对齐** | 全自动透明重建 `PoshRuntime`/端口暂未实现（显式重启恢复） |
+| 生命周期降级 | 底层通道失活进入降级态并上报监听器，支持故障恢复 | `roudi_health_check_interval_ms` 触发 `kReady → kDegraded` 上报 + 进程级 `g_posh_runtime_lost` 闭锁（后续 `Start()` 返回 `kUnavailable`） | **部分对齐** | iceoryx `PoshRuntime` 单例不可重注册，RouDi 失活/重启后须重启业务进程恢复（不支持进程内无重启重连） |
 
 ---
 
@@ -538,7 +538,7 @@ stateDiagram-v2
     kStopping --> kStopped: 线程汇合 + 在途回调归零 + 状态通知完成
 ```
 
-> **后端状态覆盖说明**：`InProcTransport` 迁移路径为 `kStopped ↔ kStarting ↔ kReady ↔ kStopping ↔ kStopped`；`IceoryxTransport` 在开启 `roudi_health_check_interval_ms >= 100` 时支持 `kReady → kDegraded` 故障降级上报（RouDi 重启后端口句柄失效，须由上层显式 `Stop()/Start()` 重建，不假恢复 `kReady`）。
+> **后端状态覆盖说明**：`InProcTransport` 迁移路径为 `kStopped ↔ kStarting ↔ kReady ↔ kStopping ↔ kStopped`；`IceoryxTransport` 在开启 `roudi_health_check_interval_ms >= 100` 时支持 `kReady → kDegraded` 故障降级上报并置位进程级 `g_posh_runtime_lost`（iceoryx `PoshRuntime` 单例不可重注册，同进程后续 `Start()` 直接返回 `kUnavailable`，须重启业务进程恢复）。
 
 ### 6.2 全局锁序与严禁事项
 
