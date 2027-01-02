@@ -1528,7 +1528,9 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
             xtier_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
             xtier_cfg.pool_overflow_timeout_ms = 500U;
             ip_ctx.inproc_config = &xtier_cfg;
-            auto xtr = axon::comm::CreateInProcTransport(ip_ctx).Value();
+            auto xtr_res = axon::comm::CreateInProcTransport(ip_ctx);
+            AXON_EXPECT(xtr_res.HasValue());
+            auto xtr = std::move(xtr_res.Value());
             AXON_EXPECT(xtr->Start().HasValue());
             auto hold_t0 = xtr->LoanSendBuffer("inproc/xt", 128U);
             auto hold_t1 = xtr->LoanSendBuffer("inproc/xt", 1024U);
@@ -1543,7 +1545,7 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
             borrowed_from_t1.Value().Abort();
             hold_t0.Value().Abort();
 
-            // P2-3 回归：阻塞等待中被 RequestStopAsync() 唤醒应返回 kUnavailable 且不污染过载指标
+            // P2-3 回归：LoanSendBuffer 阻塞等待中被 RequestStopAsync() 唤醒返回 kUnavailable
             auto stop_t0 = xtr->LoanSendBuffer("inproc/stop", 128U);
             auto stop_t1 = xtr->LoanSendBuffer("inproc/stop", 1024U);
             AXON_EXPECT(stop_t0.HasValue() && stop_t1.HasValue());
@@ -1563,6 +1565,45 @@ void TestWarningsMultiRuntimeClientIdAndMonitorDrain() {
             stop_t0.Value().Abort();
             stop_t1.Value().Abort();
             xtr->Stop();
+
+            // P3 回归：Publish() 阻塞等待中被 RequestStopAsync() 唤醒返回 kUnavailable 且不计 tx_frames
+            axon::io::EventLoop pub_loop{};
+            AXON_EXPECT(pub_loop.Start().HasValue());
+            axon::comm::TransportCreateContext pub_ctx{};
+            pub_ctx.inproc_config = &xtier_cfg;
+            pub_ctx.loop = &pub_loop;
+            auto pub_tr_res = axon::comm::CreateInProcTransport(pub_ctx);
+            AXON_EXPECT(pub_tr_res.HasValue());
+            auto pub_tr = std::move(pub_tr_res.Value());
+            AXON_EXPECT(pub_tr->Start().HasValue());
+            AXON_EXPECT(pub_tr->Subscribe(
+                                  "inproc/pub_stop", [](const axon::comm::FrameView&) noexcept {},
+                                  axon::comm::DispatchMode::kEventLoop)
+                            .HasValue());
+            auto pt0 = pub_tr->LoanSendBuffer("inproc/pub_stop", 128U);
+            auto pt1 = pub_tr->LoanSendBuffer("inproc/pub_stop", 1024U);
+            AXON_EXPECT(pt0.HasValue() && pt1.HasValue());
+            const auto before_pub_m = pub_tr->SnapshotMetrics();
+            std::thread pub_stopper([&]() {
+                axon::osal::SleepFor(axon::osal::Milliseconds(15));
+                pub_tr->RequestStopAsync();
+            });
+            const std::array<std::uint8_t, 8U> pdata{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+            axon::comm::FrameHeader phdr{};
+            auto pub_woken = pub_tr->Publish(
+                "inproc/pub_stop", phdr, axon::core::ConstByteSpan(pdata.data(), pdata.size()));
+            pub_stopper.join();
+            AXON_EXPECT(!pub_woken.HasValue() &&
+                        pub_woken.Error().code == axon::core::StatusCode::kUnavailable);
+            const auto after_pub_m = pub_tr->SnapshotMetrics();
+            AXON_EXPECT(after_pub_m.tx_frames == before_pub_m.tx_frames);
+            AXON_EXPECT(after_pub_m.loan_failures == before_pub_m.loan_failures);
+            AXON_EXPECT(after_pub_m.flow_control_triggered ==
+                        before_pub_m.flow_control_triggered);
+            pt0.Value().Abort();
+            pt1.Value().Abort();
+            pub_tr->Stop();
+            pub_loop.Stop();
         }
     }
 

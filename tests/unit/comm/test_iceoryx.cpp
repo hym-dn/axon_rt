@@ -1284,15 +1284,106 @@ void TestBackpressureExhaustionAndStopWakeup() {
                     bp_m.loan_failures + bp_m.lease_pool_exhausted + bp_m.dispatch_pool_exhausted +
                         bp_m.executor_rejected + bp_m.header_decode_errors);
 
-    // P2-3/P2-4 回归：保持 hold_gate 阻塞期间再灌包让 RX 线程进入 WaitFor，随后直接触发
-    // RequestStopAsync() 验证 NotifyStop() 立刻唤醒 RX 线程，再放行回调完成 Stop()
-    (void)tr->Publish("iox/bp/block_test", hdr,
-                      axon::core::ConstByteSpan(payload.data(), payload.size()));
-    axon::osal::SleepFor(axon::osal::Milliseconds(5));
-    tr->RequestStopAsync();
+    // 先释放首用例回调并停止 tr，避免复用被 hold_gate 占满的 EventLoop 线程造成死锁
     hold_gate.store(false, std::memory_order_release);
     tr->Stop();
     loop.Stop();
+
+    // P2-3/P3 回归：独立 EventLoop + 较长超时(500ms)卡住唯一租约槽后触发 RequestStopAsync()，
+    // 断言 NotifyStop() 在远低于 500ms 内完成停机唤醒（非等待超时结束）
+    axon::io::EventLoop wloop{};
+    AXON_IOX_EXPECT(wloop.Start().HasValue());
+    axon::comm::IceoryxTransportConfig wakeup_cfg{};
+    wakeup_cfg.service_name = "AxonIoxBpWake";
+    wakeup_cfg.instance_name = "bp_wake_01";
+    wakeup_cfg.rx_lease_pool_capacity = 1U;
+    wakeup_cfg.rx_dispatch_pool_capacity = 1U;
+    wakeup_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kBlockWithTimeout;
+    wakeup_cfg.pool_overflow_timeout_ms = 500U;
+    axon::comm::TransportCreateContext wctx{};
+    wctx.iceoryx_config = &wakeup_cfg;
+    wctx.loop = &wloop;
+    auto wtr_res = axon::comm::CreateIceoryxTransport(wctx);
+    AXON_IOX_EXPECT(wtr_res.HasValue());
+    auto wtr = std::move(wtr_res.Value());
+    AXON_IOX_EXPECT(wtr->Start().HasValue());
+
+    std::atomic<bool> wake_hold{true};
+    std::atomic<bool> wake_entered{false};
+    AXON_IOX_EXPECT(wtr->Subscribe(
+                           "iox/bp/wake_stop",
+                           [&](const axon::comm::FrameView&) noexcept {
+                               wake_entered.store(true, std::memory_order_release);
+                               while (wake_hold.load(std::memory_order_acquire)) {
+                                   axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                               }
+                           },
+                           axon::comm::DispatchMode::kEventLoop)
+                        .HasValue());
+    PublishUntil(
+        [&]() {
+            (void)wtr->Publish("iox/bp/wake_stop", hdr,
+                               axon::core::ConstByteSpan(payload.data(), payload.size()));
+        },
+        [&]() { return wake_entered.load(std::memory_order_acquire); });
+    AXON_IOX_EXPECT(wake_entered.load(std::memory_order_acquire));
+
+    // 发送第二帧让 RX 线程卡在 500ms AcquireLease WaitFor，随后异步触发停机并计时
+    (void)wtr->Publish("iox/bp/wake_stop", hdr,
+                       axon::core::ConstByteSpan(payload.data(), payload.size()));
+    axon::osal::SleepFor(axon::osal::Milliseconds(20));
+    const std::uint64_t t_stop_begin_ns = axon::osal::MonotonicNowNs();
+    wtr->RequestStopAsync();
+    wake_hold.store(false, std::memory_order_release);
+    wtr->Stop();
+    const std::uint64_t stop_elapsed_ms =
+        (axon::osal::MonotonicNowNs() - t_stop_begin_ns) / 1000000ULL;
+    AXON_IOX_EXPECT(stop_elapsed_ms < 250U);
+    wloop.Stop();
+
+    // P3 回归：独立 EventLoop 定向触发 dispatch_pool_exhausted（租约充足但派发槽仅 1 个）
+    axon::io::EventLoop dploop{};
+    AXON_IOX_EXPECT(dploop.Start().HasValue());
+    axon::comm::IceoryxTransportConfig dp_cfg{};
+    dp_cfg.service_name = "AxonIoxDp";
+    dp_cfg.instance_name = "dp_01";
+    dp_cfg.rx_lease_pool_capacity = 8U;
+    dp_cfg.rx_dispatch_pool_capacity = 1U;
+    dp_cfg.pool_overflow_policy = axon::comm::PoolOverflowPolicy::kDropNewest;
+    axon::comm::TransportCreateContext dp_ctx{};
+    dp_ctx.iceoryx_config = &dp_cfg;
+    dp_ctx.loop = &dploop;
+    auto dp_tr_res = axon::comm::CreateIceoryxTransport(dp_ctx);
+    AXON_IOX_EXPECT(dp_tr_res.HasValue());
+    auto dp_tr = std::move(dp_tr_res.Value());
+    AXON_IOX_EXPECT(dp_tr->Start().HasValue());
+    std::atomic<bool> dp_hold{true};
+    std::atomic<bool> dp_entered{false};
+    AXON_IOX_EXPECT(dp_tr->Subscribe(
+                             "iox/bp/dp_exhaust",
+                             [&](const axon::comm::FrameView&) noexcept {
+                                 dp_entered.store(true, std::memory_order_release);
+                                 while (dp_hold.load(std::memory_order_acquire)) {
+                                     axon::osal::SleepFor(axon::osal::Milliseconds(1));
+                                 }
+                             },
+                             axon::comm::DispatchMode::kEventLoop)
+                        .HasValue());
+    AXON_IOX_EXPECT(dp_tr->Subscribe(
+                             "iox/bp/dp_exhaust", [](const axon::comm::FrameView&) noexcept {},
+                             axon::comm::DispatchMode::kEventLoop)
+                        .HasValue());
+    PublishUntil(
+        [&]() {
+            (void)dp_tr->Publish("iox/bp/dp_exhaust", hdr,
+                                 axon::core::ConstByteSpan(payload.data(), payload.size()));
+        },
+        [&]() { return dp_entered.load(std::memory_order_acquire); });
+    WaitUntil([&]() { return dp_tr->SnapshotMetrics().dispatch_pool_exhausted >= 1U; }, 1000);
+    AXON_IOX_EXPECT(dp_tr->SnapshotMetrics().dispatch_pool_exhausted >= 1U);
+    dp_hold.store(false, std::memory_order_release);
+    dp_tr->Stop();
+    dploop.Stop();
 }
 
 }  // namespace

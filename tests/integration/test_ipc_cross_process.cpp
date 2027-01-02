@@ -32,6 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -229,6 +230,16 @@ public:
             kill(pid_, SIGTERM);
             int code = -1;
             (void)WaitPidTimeout(pid_, 5000U, code);
+            pid_ = -1;
+        }
+    }
+
+    /// @brief 强杀 `--roudi` 子进程（不触发 ~RouDi 卸载共享内存段，模拟真实守护进程崩溃）。
+    void KillNow() noexcept {
+        if (pid_ > 0) {
+            kill(pid_, SIGKILL);
+            int st = 0;
+            waitpid(pid_, &st, 0);
             pid_ = -1;
         }
     }
@@ -695,6 +706,109 @@ int RunCrashReclaimTest(const char* self_exe) {
     return 0;
 }
 
+// =================================================================================================
+// 场景 4：RouDi 强杀崩溃后健康巡检触发单向 kReady -> kDegraded 迁移与状态监听器上报
+// =================================================================================================
+
+int RunDegradedWorker(int ready_fd) {
+    iox::log::LogManager::GetLogManager().SetDefaultLogLevel(
+        iox::log::LogLevel::kWarn, iox::log::LogLevelOutput::kHideLogLevel);
+
+    axon::comm::IceoryxTransportConfig cfg{};
+    cfg.app_name = "ipc_degraded_" + std::to_string(axon::osal::CurrentPid());
+    cfg.service_name = "AxonIpcDeg";
+    cfg.instance_name = "Degraded";
+    cfg.roudi_health_check_interval_ms = 100U;
+
+    axon::comm::TransportCreateContext ctx{};
+    ctx.iceoryx_config = &cfg;
+    auto tr_res = axon::comm::CreateIceoryxTransport(ctx);
+    if (!tr_res.HasValue()) {
+        return 60;
+    }
+    auto tr = std::move(tr_res.Value());
+
+    std::atomic<bool> degraded_notified{false};
+    tr->SetStateListener([&](axon::comm::EndpointState st) noexcept {
+        if (st == axon::comm::EndpointState::kDegraded) {
+            degraded_notified.store(true, std::memory_order_release);
+        }
+    });
+    if (!tr->Start().HasValue() || tr->State() != axon::comm::EndpointState::kReady) {
+        return 61;
+    }
+
+    if (ready_fd >= 0) {
+        const char ready_byte = 'R';
+        const ssize_t wr = write(ready_fd, &ready_byte, 1U);
+        close(ready_fd);
+        if (wr != 1) {
+            tr->Stop();
+            return 62;
+        }
+    }
+
+    // 等待父进程 SIGKILL RouDi 后健康巡检触发单向 kReady -> kDegraded
+    for (int elapsed = 0; elapsed < 3000; elapsed += 10) {
+        if (degraded_notified.load(std::memory_order_acquire) &&
+            tr->State() == axon::comm::EndpointState::kDegraded) {
+            break;
+        }
+        axon::osal::SleepFor(axon::osal::Milliseconds(10));
+    }
+
+    const bool ok = degraded_notified.load(std::memory_order_acquire) &&
+                    tr->State() == axon::comm::EndpointState::kDegraded;
+    tr->Stop();
+    return ok ? 0 : 63;
+}
+
+int RunRouDiDegradedTest(const char* self_exe, RouDiChildGuard& roudi_guard) {
+    int fds[2]{-1, -1};
+    if (pipe(fds) != 0) {
+        return 1;
+    }
+    const pid_t child = fork();
+    if (child == 0) {
+        close(fds[0]);
+        const std::string fd_arg = std::to_string(fds[1]);
+        std::vector<char*> argv{const_cast<char*>(self_exe),
+                                const_cast<char*>("--degraded-worker"),
+                                const_cast<char*>(fd_arg.c_str()), nullptr};
+        execv(self_exe, argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    if (child < 0) {
+        close(fds[0]);
+        return 1;
+    }
+
+    char ready = 0;
+    struct pollfd pfd{};
+    pfd.fd = fds[0];
+    pfd.events = POLLIN;
+    const int pr = poll(&pfd, 1U, 5000);
+    const ssize_t n = (pr > 0) ? read(fds[0], &ready, 1U) : -1;
+    close(fds[0]);
+    if (n != 1 || ready != 'R') {
+        kill(child, SIGKILL);
+        int st = 0;
+        waitpid(child, &st, 0);
+        return 1;
+    }
+
+    // 强杀独立的 --roudi 子进程：共享内存页在 worker 进程仍保持映射，控制通道 socket 消失
+    roudi_guard.KillNow();
+
+    int rc = -1;
+    if (!WaitPidTimeout(child, 5000U, rc) || rc != 0) {
+        std::fprintf(stderr, "[DEGRADED_PARENT] degraded worker failed (rc=%d)\n", rc);
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -714,6 +828,10 @@ int main(int argc, char* argv[]) {
     if (argc >= 3 && std::strcmp(argv[1], "--crash-loan-worker") == 0) {
         const int ready_fd = (argc >= 4) ? std::atoi(argv[3]) : -1;
         return RunCrashLoanWorker(argv[2], ready_fd);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--degraded-worker") == 0) {
+        const int ready_fd = (argc >= 3) ? std::atoi(argv[2]) : -1;
+        return RunDegradedWorker(ready_fd);
     }
 
     // 场景 0（P1-3 回归）：无 RouDi 运行时，Start() 须在 <1.5s 内返回 kUnavailable 而不阻塞 60s/abort
@@ -741,8 +859,11 @@ int main(int argc, char* argv[]) {
     if (RunCrashReclaimTest(argv[0]) != 0) {
         return 1;
     }
+    if (RunRouDiDegradedTest(argv[0], roudi_guard) != 0) {
+        return 1;
+    }
 
     std::printf("[PASS] axon_ipc_test (no-RouDi fast-fail + dual-process + 21-process fanout + "
-                "SIGKILL 16-chunk reclaim) all passed.\n");
+                "SIGKILL 16-chunk reclaim + RouDi SIGKILL kDegraded) all passed.\n");
     return 0;
 }

@@ -338,7 +338,7 @@ flowchart TB
    - `Stop()` 前排空全部已借出读端样本，防止 `UntypedSubscriber` 析构时仍有未归还 Sample。
 4. **细分 Monitor 指标与 `kDegraded` 故障降级语义**：
    - `CommMetrics` 在保留 `dropped_frames` 总计（`InProc` 与 `Iceoryx` 均严格满足 `dropped_frames == 各分因之和`）的同时，拆分记录 `loan_failures`、`lease_pool_exhausted`、`dispatch_pool_exhausted`、`executor_rejected`、`header_decode_errors`、`flow_control_triggered` 以及租约/帧池与派发池的 `in_use` / `high_watermark` / `capacity`（多后端聚合时 `high_watermark` 取最大值，单后端精确水位走 `SnapshotTransportMetrics(name)`）；
-   - `RxLoop` 按 `roudi_health_check_interval_ms`（0=关闭，开启时 `>= 100ms` 防空转）周期静默探测 `IsRouDiReachable()`，失活时单向迁移至 `EndpointState::kDegraded` 并上报监听器（该回调在 `axon_iox_rx` 线程触发，上层须异步投递至外部线程执行 `Stop()/Start()` 重建；在接收/回调线程内直接调用 `Start()` 返回 `kInvalidArgument`）；
+   - `RxLoop` 按 `roudi_health_check_interval_ms`（0=关闭，开启时 `>= 100ms` 防空转）周期静默探测 `IsRouDiReachable()`，失活时单向迁移至 `EndpointState::kDegraded` 并上报监听器（该回调在 `axon_iox_rx` 线程触发，严禁在接收线程或本实例派发回调栈内直接调用 `Start()`，会返回 `kInvalidArgument`；可异步投递至外部线程或非本回调栈的 `EventLoop` 执行 `Stop()/Start()` 重建）；
    - 同进程多实例共享 `PoshRuntime` 时校验 `app_name` 一致性：若首个实例已按显式名或默认 `axon_iox_<pid>` 初始化，后续实例传入空串或同名可正常共享，传入不同显式 `app_name` 返回 `kInvalidArgument`（杜绝静默忽略）。
 5. **运行面 `roudi_config.toml`、前置条件与测试环境**：
    - 目标板运行面提供 `runtime/configs/roudi_config.toml`（已随 CMake 安装至 `share/axon_rt/configs/`），按典型车载消息尺寸分 4 档规划 MemPool（`2 KiB / 8 KiB / 256 KiB / 4 MiB`，单帧最大载荷受最高档位 4 MiB 约束；如需发送 4–16 MiB 帧须在目标板配置中追加 16 MiB 档位）；默认模板省略 `reader/writer` 便于开发与 CI，实车部署时按 POSIX Group 拆段启用硬件 MMU `PROT_READ` FFI 隔离；

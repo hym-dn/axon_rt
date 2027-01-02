@@ -1315,10 +1315,9 @@ public:
             }
         }
 
-        tx_frames_.fetch_add(1U, std::memory_order_relaxed);
-        tx_bytes_.fetch_add(payload.Size(), std::memory_order_relaxed);
-
         if (inline_slots.Empty()) {
+            tx_frames_.fetch_add(1U, std::memory_order_relaxed);
+            tx_bytes_.fetch_add(payload.Size(), std::memory_order_relaxed);
             return axon::core::Result<void>::Ok();
         }
 
@@ -1363,6 +1362,10 @@ public:
                     MakeCommError(axon::core::StatusCode::kBufferTooSmall));
             }
         }
+
+        // 帧槽申请成功后计入 TX 统计，避免 kUnavailable / kBufferTooSmall 早退污染发送计数
+        tx_frames_.fetch_add(1U, std::memory_order_relaxed);
+        tx_bytes_.fetch_add(payload.Size(), std::memory_order_relaxed);
 
         // 第三阶段：无锁按各订阅者的 DispatchMode 派发
         for (std::size_t i = 0U; i < inline_slots.Size(); ++i) {

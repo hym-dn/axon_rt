@@ -1068,8 +1068,10 @@ public:
      *         运行时或线程启动失败返回 `kInternalError`。
      */
     [[nodiscard]] axon::core::Result<void> Start() noexcept override {
-        // 严禁在接收线程或受管回调线程内重入 Start()（防止对自身 rx_thread_ 自 join 异常）
-        if (IsInTransportThread() || IsOnCallbackThread()) {
+        // 严禁在接收线程或本实例派发的回调栈内重入 Start()（防自 join 异常）；
+        // 允许在外部线程或非本回调栈的托管 EventLoop/ThreadPool 线程上异步重建。
+        const RxAsyncPools* my_pools = active_pools_ptr_.load(std::memory_order_acquire);
+        if (IsInTransportThread() || (my_pools != nullptr && IsOnOwnPoolsThread(my_pools))) {
             return axon::core::Result<void>::Err(
                 MakeCommError(axon::core::StatusCode::kInvalidArgument));
         }
